@@ -660,6 +660,28 @@ class EngineAdapter(ABC):
                 f"({'quarantined' if mode == 'quarantine' else 'kept'}, not deduplicated)"
             )
 
+    # ── Superseded rows (`deduplicate: {superseded: keep}`) ──────────────────────────
+    # The rows a deduplicate ranks below the first in each key. With `keep`, each engine hands
+    # them here instead of discarding them; the processor masks them like quarantine rows and
+    # writes them through the quarantine writer to `superseded_{table}`. They failed nothing,
+    # so they are never quarantine. Spec: docs/specs/superseded-rows.md.
+
+    SUPERSEDED_RANK_COLUMN = "_lakelogic_superseded_rank"
+    SUPERSEDED_BY_COLUMN = "_lakelogic_superseded_by"
+    SUPERSEDED_AT_COLUMN = "_lakelogic_superseded_at"
+
+    @staticmethod
+    def _keeps_superseded(cfg: Any) -> bool:
+        return str(getattr(cfg, "superseded", "drop") or "drop").lower() == "keep"
+
+    def _record_superseded(self, frame: Any) -> None:
+        """Hold one deduplicate's superseded rows (engine-native frame) for the processor."""
+        held = getattr(self, "dedup_superseded", None)
+        if held is None:
+            held = []
+            self.dedup_superseded = held
+        held.append(frame)
+
     def get_dataset_rules(self) -> List[QualityRule]:
         """
         Returns all rules that are aggregate/metric based, plus the uniqueness check

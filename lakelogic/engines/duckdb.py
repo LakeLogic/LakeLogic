@@ -579,6 +579,7 @@ class DuckDBAdapter(EngineAdapter):
         """Apply filters, renames, and derived columns before schema enforcement."""
         current = table_name
         self.dedup_blank_keys = None
+        self.dedup_superseded = []
         for trans in self.contract.transformations:
             trans_phase = (trans.phase or "post").lower()
 
@@ -794,6 +795,28 @@ class DuckDBAdapter(EngineAdapter):
                 except Exception:
                     n_blank = None
                 self._record_blank_dedup_keys(n_blank, dedupe_cfg)
+                if self._keeps_superseded(dedupe_cfg):
+                    # Read now, before later steps replace the views this one rests on.
+                    window = f"(PARTITION BY {on_cols} ORDER BY {order_by})"
+                    by_parts = [
+                        f"'{c}=' || COALESCE(CAST(FIRST_VALUE(\"{c}\") OVER {window} AS VARCHAR), 'null')"
+                        for c in (dedupe_cfg.sort_by or [])
+                    ]
+                    by_sql = f"concat_ws('; ', {', '.join(by_parts)})" if by_parts else "CAST(NULL AS VARCHAR)"
+                    try:
+                        self._record_superseded(
+                            self._to_output_df(
+                                self.con.sql(
+                                    f"SELECT * FROM (SELECT *, ROW_NUMBER() OVER {window} AS "
+                                    f'"{self.SUPERSEDED_RANK_COLUMN}", {by_sql} AS "{self.SUPERSEDED_BY_COLUMN}", '
+                                    f'current_timestamp AS "{self.SUPERSEDED_AT_COLUMN}" '
+                                    f"FROM {current} WHERE NOT {blank}) "
+                                    f'WHERE "{self.SUPERSEDED_RANK_COLUMN}" > 1'
+                                )
+                            )
+                        )
+                    except Exception as e:
+                        raise TransformationFailed(f"Pre-Transform [Deduplicate] superseded rows failed: {e}") from e
                 try:
                     self.con.sql(
                         f"CREATE OR REPLACE VIEW {view_name} AS "

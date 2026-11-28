@@ -1275,6 +1275,7 @@ class PolarsAdapter(EngineAdapter):
         current_lf = lf
         existing = set(current_lf.collect_schema().names())
         self.dedup_blank_keys = None
+        self.dedup_superseded = []
         for trans in self.contract.transformations:
             trans_phase = (trans.phase or "post").lower()
             if trans.sql and (trans.phase or "post").lower() == "pre":
@@ -1532,6 +1533,28 @@ class PolarsAdapter(EngineAdapter):
                     except Exception:
                         _n_blank = None
                     self._record_blank_dedup_keys(_n_blank, dedupe_cfg)
+                    if self._keeps_superseded(dedupe_cfg):
+                        from datetime import datetime, timezone
+
+                        # The frame is sorted, so position within the key is the rank.
+                        _on = list(dedupe_cfg.on)
+                        _by = [
+                            pl.concat_str(
+                                [pl.lit(f"{c}="), pl.col(c).first().over(_on).cast(pl.Utf8).fill_null("null")]
+                            )
+                            for c in (dedupe_cfg.sort_by or [])
+                        ]
+                        _ranked = current_lf.filter(~_blank).with_columns(
+                            (pl.int_range(pl.len()).over(_on) + 1).alias(self.SUPERSEDED_RANK_COLUMN),
+                            (pl.concat_str(_by, separator="; ") if _by else pl.lit(None, dtype=pl.Utf8)).alias(
+                                self.SUPERSEDED_BY_COLUMN
+                            ),
+                        )
+                        self._record_superseded(
+                            _ranked.filter(pl.col(self.SUPERSEDED_RANK_COLUMN) > 1)
+                            .with_columns(pl.lit(datetime.now(timezone.utc)).alias(self.SUPERSEDED_AT_COLUMN))
+                            .collect()
+                        )
                     current_lf = pl.concat(
                         [
                             current_lf.filter(~_blank).unique(subset=dedupe_cfg.on, maintain_order=True),

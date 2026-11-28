@@ -418,6 +418,7 @@ class SparkAdapter(EngineAdapter):
         current_df = df
         existing = set(current_df.columns)
         self.dedup_blank_keys = None
+        self.dedup_superseded = []
         for trans in self.contract.transformations:
             trans_phase = (trans.phase or "post").lower()
 
@@ -617,6 +618,23 @@ class SparkAdapter(EngineAdapter):
                         w = Window.partitionBy(*dd.on)
                         order_cols = [F.col(col).desc() if order == "desc" else F.col(col).asc() for col in sort_by]
                         w = w.orderBy(*order_cols)
+                        if self._keeps_superseded(dd):
+                            _by = [
+                                F.concat(
+                                    F.lit(f"{c}="),
+                                    F.coalesce(F.first(F.col(c)).over(w).cast("string"), F.lit("null")),
+                                )
+                                for c in (dd.sort_by or [])
+                            ]
+                            self._record_superseded(
+                                _keyed_df.withColumn(self.SUPERSEDED_RANK_COLUMN, F.row_number().over(w))
+                                .withColumn(
+                                    self.SUPERSEDED_BY_COLUMN,
+                                    F.concat_ws("; ", *_by) if _by else F.lit(None).cast("string"),
+                                )
+                                .filter(F.col(self.SUPERSEDED_RANK_COLUMN) > 1)
+                                .withColumn(self.SUPERSEDED_AT_COLUMN, F.current_timestamp())
+                            )
                         _keyed_df = (
                             _keyed_df.withColumn("_rn", F.row_number().over(w)).filter(F.col("_rn") == 1).drop("_rn")
                         )

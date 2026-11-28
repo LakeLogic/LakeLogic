@@ -2478,8 +2478,23 @@ class DataProcessor:
         # trip has already been paid.
         self._set_defer_fetch(materialize, materialize_target)
 
+        # Superseded rows (`deduplicate: {superseded: keep}`) are collected by the in-frame
+        # engines. A warehouse engine dedups inside its own SQL and cannot hand them back yet:
+        # refused, so `keep` never silently means `drop`.
+        from lakelogic.core.superseded import keeps_superseded
+
+        _keep_superseded = keeps_superseded(self.contract)
+        if _keep_superseded and self.engine_name not in ("polars", "duckdb", "spark"):
+            raise ValueError(
+                f"`deduplicate: {{superseded: keep}}` is not supported on the {self.engine_name} engine yet "
+                "(supported: polars, duckdb, spark). Use `superseded: drop`, or run this contract on one of those."
+            )
+        self._superseded_frames = []
+
         # Execute via adapter (pre/post-transforms, schema bounds, and row rules)
         good_df, bad_df = self.adapter.execute(df)
+        if _keep_superseded:
+            self._superseded_frames = list(getattr(self.adapter, "dedup_superseded", None) or [])
 
         # Merge adapter trace if present
         if hasattr(self.adapter, "trace") and self.adapter.trace:
@@ -2551,6 +2566,11 @@ class DataProcessor:
             self.pipeline_run_id,
             source_path,
         )
+        # The same run id and source on the superseded rows, so they join to this run.
+        self._superseded_frames = [
+            inject_lineage(sf, sf, self.contract, self.engine_name, self.last_run_id, self.pipeline_run_id, source_path)[0]
+            for sf in self._superseded_frames
+        ]
         self._active_trace_steps.append(
             TraceStep(
                 step="Lineage Injection",
@@ -2594,6 +2614,10 @@ class DataProcessor:
                 )
                 good_df = engine.apply(good_df, user_groups=user_groups)
                 bad_df = self._mask_quarantine(engine, bad_df, user_groups, pii_fields)
+                # Superseded rows carry the same personal data as quarantine rows: masked alike.
+                self._superseded_frames = [
+                    self._mask_quarantine(engine, sf, user_groups, pii_fields) for sf in self._superseded_frames
+                ]
 
                 # Extract PII vault DataFrame for dual-write if any fields
                 # specify pii_vault
@@ -2664,6 +2688,15 @@ class DataProcessor:
         _blank_keys = getattr(getattr(self, "adapter", None), "dedup_blank_keys", None)
         if _blank_keys is not None:
             counts["dedup_blank_keys"] = int(_blank_keys)
+        if _keep_superseded:
+            # Measured, not inferred: the rows the dedups removed are in hand. This is the
+            # figure the superseded table must reconcile to.
+            try:
+                counts["deduplicated"] = sum(
+                    int(sf.count()) if hasattr(sf, "sparkSession") else int(len(sf)) for sf in self._superseded_frames
+                )
+            except Exception as _sup_exc:  # pragma: no cover - a frame we cannot count
+                logger.warning(f"Could not count superseded rows: {_sup_exc}")
         source_total = counts.get("source")
         total = counts.get("total")
         bad = counts.get("quarantined")
@@ -7439,6 +7472,33 @@ class DataProcessor:
                     )
             except Exception as _sec_exc:
                 logger.debug(f"Quarantine secondary fan-out skipped: {_sec_exc}")
+
+        # ── Superseded rows (`deduplicate: {superseded: keep}`) ──────────────
+        # Only the last run's own rows, and only when these frames ARE that run's result (the
+        # same guard as the batch-quarantine flag): materializing other, combined data must not
+        # write a stale run's superseded rows.
+        _sup = getattr(self, "_superseded_frames", None) or []
+        _last = getattr(self, "last_result", None)
+        if _sup and (_last is None or good_df is _last.good):
+            from lakelogic.core.superseded import materialize_superseded
+
+            try:
+                written_sup = materialize_superseded(
+                    _sup, self.contract, engine_name=self.engine_name, batch_key=_batch_key
+                )
+                if isinstance(result, dict):
+                    result["superseded"] = written_sup
+            except Exception as s_err:
+                # Same weight as a failed quarantine write: a stream must not commit past rows
+                # it was told to keep.
+                if getattr(self, "quarantine_must_persist", False):
+                    raise RuntimeError(
+                        f"Superseded rows write failed, so this micro-batch was not committed: {s_err}"
+                    ) from s_err
+                logger.warning(f"Superseded rows write failed (pipeline continues): {s_err}. They were NOT saved.")
+                if isinstance(result, dict):
+                    result["superseded_error"] = str(s_err)
+            self._superseded_frames = []
 
         return result
 

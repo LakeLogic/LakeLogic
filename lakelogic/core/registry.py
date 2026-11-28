@@ -232,6 +232,10 @@ class RegistryStorage(BaseModel):
     # estates keep their tables; a domain-centric estate sets quarantine_root to the domain's own
     # schema and this to "quarantine_{table}" (rejects sort together, apart from the data tables).
     quarantine_table_name: str = "{domain}_{table}"
+    # Name of a contract's superseded table (rows a `deduplicate: {superseded: keep}` removed),
+    # beside the quarantine table under the same root/path. Same placeholders. Not quarantine:
+    # those rows failed nothing (docs/specs/superseded-rows.md).
+    superseded_table_name: str = "superseded_{table}"
     run_log_table: Optional[str] = None  # e.g. "`catalog`.domain._run_logs"
     external_location_root: Optional[str] = None  # e.g. "abfss://domain@acct.dfs.core.windows.net"
     # Databricks Volume / operational roots

@@ -415,6 +415,11 @@
           ],
           "default": null,
           "title": "Slo Checks Table"
+        },
+        "superseded_table_name": {
+          "default": "superseded_{table}",
+          "title": "Superseded Table Name",
+          "type": "string"
         }
       },
       "title": "RegistryStorage",
