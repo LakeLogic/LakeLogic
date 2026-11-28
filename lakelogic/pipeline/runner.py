@@ -183,22 +183,38 @@ class PipelineRunSummary:
             payload["restatement_impact"] = self.restatement_impact
         return payload
 
+    #: Outcomes where the contract ran but its data did not survive: every row, or more rows
+    #: than were kept, went to quarantine. They FAIL the run. The run log already marked them
+    #: `partial`, but `has_failures` counted only `failed`, so the notebook did not raise and
+    #: the job reported success: on Fabric, Stripe charges quarantined all 1,247,517 rows and
+    #: the pipeline said Completed (2026-11-28).
+    QUARANTINE_FAILURES = ("all_rows_quarantined", "mostly_quarantined")
+
+    def _failed(self) -> list:
+        return [r for r in self.results if r.get("status") in ("failed", *self.QUARANTINE_FAILURES)]
+
     def has_failures(self) -> bool:
-        """True if any contract in this run failed."""
-        return any(r.get("status") == "failed" for r in self.results)
+        """True if any contract failed, or kept less than it rejected (see QUARANTINE_FAILURES)."""
+        return bool(self._failed())
 
     def failure_details(self) -> str:
         """One line per failed contract with its error message — meant to be put
         INTO a raised exception. Databricks (and most job runners) don't return
         notebook stdout, so a generic 'a contract failed' leaves operators blind;
         this makes the actual per-contract error travel with the exception."""
-        fails = [r for r in self.results if r.get("status") == "failed"]
+        fails = self._failed()
         if not fails:
             return ""
         parts = []
         for r in fails:
             name = r.get("contract") or r.get("table_name") or "?"
             layer = r.get("layer") or "?"
+            if r.get("status") in self.QUARANTINE_FAILURES:
+                parts.append(
+                    f"{name} [{layer}]: quarantined {r.get('rows_bad')} row(s) and kept {r.get('rows_good') or 0} "
+                    f"— the quarantine table carries the reasons"
+                )
+                continue
             err = [ln.strip() for ln in str(r.get("error") or "no error captured").strip().splitlines() if ln.strip()]
             # A Spark error's first line is Py4J's "An error occurred while calling o8806.start.";
             # the exception that says why is the next one.
@@ -639,6 +655,29 @@ class LakehousePipeline:
             # (default "{domain}_{table}", so tables from different domains don't collide in a
             # shared quarantine schema; "quarantine_{table}" for a domain's own schema).
             quar = contract_dict.get("quarantine") or {}
+            # Superseded rows sit beside the quarantine table: same root/path, own name.
+            _sup_wanted = any(
+                isinstance(t, dict)
+                and isinstance(t.get("deduplicate"), dict)
+                and str(t["deduplicate"].get("superseded", "drop")).lower() == "keep"
+                for t in (contract_dict.get("transformations") or [])
+            )
+            if _sup_wanted and not quar.get("target"):
+                from lakelogic.core.superseded import superseded_table_name
+
+                _s_table = superseded_table_name(storage, info, table_name)
+                _s_meta = contract_dict.setdefault("metadata", {})
+                if _is_direct:
+                    _q_path = getattr(storage, "quarantine_path", None)
+                    if _q_path:
+                        _s_meta.setdefault("superseded_target", f"{_q_path}/{_s_table}")
+                    elif _layer_root:
+                        _s_meta.setdefault("superseded_target", f"{_layer_root}/_quarantine/{_s_table}")
+                elif storage.quarantine_root:
+                    _s_meta.setdefault("superseded_target", f"{storage.quarantine_root}.{_s_table}")
+                    _q_path = getattr(storage, "quarantine_path", None)
+                    if _q_path:
+                        _s_meta.setdefault("superseded_location", f"{_q_path}/{_s_table}")
             if _is_direct:
                 if quar.get("enabled") and not quar.get("target"):
                     _q_table = quarantine_table_name(storage, info, table_name)
@@ -1069,6 +1108,54 @@ class LakehousePipeline:
         except Exception as _rl_exc:  # pragma: no cover
             logger.warning(f"  Could not clear run log for '{entity_name}': {_rl_exc}")  # pragma: no cover
 
+    @staticmethod
+    def _stream_checkpoint(contract_dict: Dict[str, Any]) -> str:
+        src = contract_dict.get("source") or {}
+        if not isinstance(src, dict) or str(src.get("type") or "").lower() != "stream":
+            return ""
+        return str((src.get("options") or {}).get("checkpoint") or "")
+
+    def _clear_stream_checkpoints(self, active_contracts: List[RegistryContract], reset_layers: Set[str]) -> List[str]:
+        """Delete the checkpoints a reset makes stale. Returns the paths cleared.
+
+        A reset DROPS tables. A stream that reads a dropped table, or whose own table is dropped
+        and rebuilt from scratch, still holds a checkpoint naming the old table: Spark then
+        refuses with DIFFERENT_DELTA_TABLE_READ_BY_STREAMING_SOURCE (RideFlow on Fabric,
+        2026-11-28: silver trip_requests and driver_telemetry after a bronze+silver reset).
+        Cleared: every stream in a reset layer, and every active stream whose source table is
+        in a reset layer. Reload (TRUNCATE) keeps the table, so its checkpoints stay valid.
+        """
+        if not reset_layers:
+            return []
+        reset_tables = {
+            str((c.contract_dict or {}).get("info", {}).get("table_name") or "").lower()
+            for c in active_contracts if c.layer in reset_layers
+        } - {""}
+        cleared = []
+        for c in active_contracts:
+            cd = c.contract_dict or {}
+            ckpt = self._stream_checkpoint(cd)
+            if not ckpt:
+                continue
+            src_path = str((cd.get("source") or {}).get("path") or "").lower()
+            reads_reset = any(t and src_path.endswith(t) for t in reset_tables)
+            if c.layer not in reset_layers and not reads_reset:
+                continue
+            try:
+                if self.spark is not None:
+                    jvm = self.spark._jvm
+                    p = jvm.org.apache.hadoop.fs.Path(ckpt)
+                    p.getFileSystem(self.spark._jsc.hadoopConfiguration()).delete(p, True)
+                else:
+                    import shutil
+
+                    shutil.rmtree(ckpt, ignore_errors=True)
+                cleared.append(ckpt)
+                logger.info(f"  Cleared stream checkpoint for {c.entity}: {ckpt}")
+            except Exception as exc:  # pragma: no cover - a checkpoint we cannot reach
+                logger.warning(f"  Could not clear stream checkpoint {ckpt} for {c.entity}: {exc}")
+        return cleared
+
     def _execute_resets(
         self, active_contracts: List[RegistryContract], reset_layers: Set[str], reload_layers: Set[str], dry_run: bool
     ) -> None:
@@ -1082,6 +1169,7 @@ class LakehousePipeline:
         `_delta_log` transaction log so the subsequent per-entity DELETE failed
         with "no log files"). Resetting one entity must leave the rest intact.
         """
+        self._clear_stream_checkpoints(active_contracts, reset_layers)
         for c in active_contracts:
             layer = c.layer
             name = c.entity
