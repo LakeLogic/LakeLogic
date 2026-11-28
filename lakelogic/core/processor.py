@@ -2568,7 +2568,9 @@ class DataProcessor:
         )
         # The same run id and source on the superseded rows, so they join to this run.
         self._superseded_frames = [
-            inject_lineage(sf, sf, self.contract, self.engine_name, self.last_run_id, self.pipeline_run_id, source_path)[0]
+            inject_lineage(
+                sf, sf, self.contract, self.engine_name, self.last_run_id, self.pipeline_run_id, source_path
+            )[0]
             for sf in self._superseded_frames
         ]
         self._active_trace_steps.append(

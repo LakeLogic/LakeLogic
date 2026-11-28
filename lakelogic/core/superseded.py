@@ -59,8 +59,9 @@ def _swap_leaf(ref: Optional[str], leaf: str) -> Optional[str]:
     is_path = "/" in text.replace("table:", "", 1) or "\\" in text or "://" in text
     m = re.match(r"^(.*[/\\])[^/\\]+[/\\]?$" if is_path else r"^(.*\.)[^.]+$", text)
     if not m:
-        raise ValueError(f"Cannot place the superseded table beside quarantine target {text!r}; "
-                         "set metadata.superseded_table.")
+        raise ValueError(
+            f"Cannot place the superseded table beside quarantine target {text!r}; set metadata.superseded_table."
+        )
     return f"{m.group(1)}{leaf}"
 
 
@@ -80,7 +81,12 @@ def superseded_contract(contract: Any) -> Any:
     if named and getattr(q, "target", None) and str(q.target).startswith("table:") and "." not in str(named):
         # A bare name sits beside the quarantine table.
         target = _swap_leaf(q.target, str(named))
-    if target and getattr(q, "target", None) and str(q.target).startswith("table:") and not str(target).startswith("table:"):
+    if (
+        target
+        and getattr(q, "target", None)
+        and str(q.target).startswith("table:")
+        and not str(target).startswith("table:")
+    ):
         target = f"table:{target}"
 
     update: Dict[str, Any] = {
@@ -99,7 +105,9 @@ def superseded_contract(contract: Any) -> Any:
     elif str(getattr(q, "format", "") or "").lower() in ("database", "dlt"):
         update["table"] = f"quarantine.{named or leaf}"
     fields = set(type(q).model_fields)
-    return contract.model_copy(update={"quarantine": q.model_copy(update={k: v for k, v in update.items() if k in fields})})
+    return contract.model_copy(
+        update={"quarantine": q.model_copy(update={k: v for k, v in update.items() if k in fields})}
+    )
 
 
 def materialize_superseded(
@@ -122,8 +130,7 @@ def materialize_superseded(
         return {"rows_written": 0, "saved": False}
     target_contract = superseded_contract(contract)
     results = [
-        materialize_quarantine(frame, target_contract, engine_name=engine_name, batch_key=batch_key)
-        for frame in frames
+        materialize_quarantine(frame, target_contract, engine_name=engine_name, batch_key=batch_key) for frame in frames
     ]
     rows = sum(int(r.get("rows_written") or 0) for r in results if isinstance(r, dict))
     return {"target": target_contract.quarantine.target, "rows_written": rows, "results": results}

@@ -42,15 +42,18 @@ def _contract(tmp_path, *, superseded="keep", quarantine=None, mask=False) -> di
     return {
         "version": "1.0.0",
         "info": {"title": "Trips", "table_name": "trips"},
-        "model": {"fields": [
-            {"name": "trip_id", "type": "string"},
-            {"name": "updated_at", "type": "string"},
-            email,
-            {"name": "status", "type": "string"},
-        ]},
+        "model": {
+            "fields": [
+                {"name": "trip_id", "type": "string"},
+                {"name": "updated_at", "type": "string"},
+                email,
+                {"name": "status", "type": "string"},
+            ]
+        },
         "transformations": [{"phase": "pre", "deduplicate": dedup}],
         "materialization": {"strategy": "append", "format": "parquet", "target_path": str(tmp_path / "target")},
-        "quarantine": quarantine if quarantine is not None
+        "quarantine": quarantine
+        if quarantine is not None
         else {"target": str(tmp_path / "quarantine"), "format": "parquet"},
     }
 
@@ -74,10 +77,12 @@ def _sup(tmp_path) -> pl.DataFrame:
 @pytest.mark.parametrize("engine", ENGINES)
 def test_kept_rows_are_written_beside_quarantine_with_rank_and_winner(engine, tmp_path):
     proc, result, written = _run(engine, _contract(tmp_path))
-    sup = _sup(tmp_path).sort([ "trip_id", RANK])
+    sup = _sup(tmp_path).sort(["trip_id", RANK])
     # Trip 1: 2 losers ranked 2 and 3; trip 2: 1 loser. Trip 3 and the blank key: none.
     assert sup.select("trip_id", RANK, "status").rows() == [
-        ("1", 2, "accepted"), ("1", 3, "requested"), ("2", 2, "requested"),
+        ("1", 2, "accepted"),
+        ("1", 3, "requested"),
+        ("2", 2, "requested"),
     ]
     assert set(sup[BY].to_list()) == {"updated_at=2026-01-03", "updated_at=2026-01-05"}
     assert sup["_lakelogic_superseded_at"].null_count() == 0
@@ -122,9 +127,14 @@ def test_superseded_rows_are_masked_like_quarantine(engine, tmp_path):
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_they_never_fail_a_run_set_to_fail_on_quarantine(engine, tmp_path):
-    contract = _contract(tmp_path, quarantine={
-        "target": str(tmp_path / "quarantine"), "format": "parquet", "fail_on_quarantine": True,
-    })
+    contract = _contract(
+        tmp_path,
+        quarantine={
+            "target": str(tmp_path / "quarantine"),
+            "format": "parquet",
+            "fail_on_quarantine": True,
+        },
+    )
     contract["model"]["fields"][0]["required"] = False
     contract["transformations"][0]["deduplicate"]["blank_keys"] = "keep"  # nothing quarantined
     proc, result, _ = _run(engine, contract)
@@ -148,16 +158,25 @@ def test_without_a_quarantine_target_they_are_reported_not_lost_silently(tmp_pat
 
 # ── where the table goes ─────────────────────────────────────────────────────────────────────
 def _dc(quarantine, metadata=None) -> DataContract:
-    return DataContract(**{
-        "version": "1.0.0", "info": {"title": "T", "table_name": "trips"},
-        "model": {"fields": [{"name": "a", "type": "string"}]},
-        "quarantine": quarantine, "metadata": metadata or {},
-    })
+    return DataContract(
+        **{
+            "version": "1.0.0",
+            "info": {"title": "T", "table_name": "trips"},
+            "model": {"fields": [{"name": "a", "type": "string"}]},
+            "quarantine": quarantine,
+            "metadata": metadata or {},
+        }
+    )
 
 
 def test_name_follows_the_quarantine_table_and_keeps_its_storage():
-    q = {"target": "table:cat.quarantine.quarantine_trips", "format": "delta", "write_mode": "append",
-         "notifications": [{"type": "slack", "target": "#dq"}], "fail_on_quarantine": True}
+    q = {
+        "target": "table:cat.quarantine.quarantine_trips",
+        "format": "delta",
+        "write_mode": "append",
+        "notifications": [{"type": "slack", "target": "#dq"}],
+        "fail_on_quarantine": True,
+    }
     s = superseded_contract(_dc(q)).quarantine
     assert s.target == "table:cat.quarantine.superseded_trips"
     assert (s.format, s.write_mode) == ("delta", "append")
@@ -165,7 +184,9 @@ def test_name_follows_the_quarantine_table_and_keeps_its_storage():
 
 
 def test_a_path_target_and_overrides():
-    assert superseded_contract(_dc({"target": "/lake/q/quarantine_trips"})).quarantine.target == "/lake/q/superseded_trips"
+    assert (
+        superseded_contract(_dc({"target": "/lake/q/quarantine_trips"})).quarantine.target == "/lake/q/superseded_trips"
+    )
     named = superseded_contract(_dc({"target": "table:c.s.quarantine_trips"}, {"superseded_table": "trip_versions"}))
     assert named.quarantine.target == "table:c.s.trip_versions"
     runner = superseded_contract(_dc({"target": "c.q.quarantine_trips"}, {"superseded_target": "c.q.superseded_trips"}))
@@ -223,7 +244,9 @@ def test_spark_keeps_ranks_and_reconciles(spark, tmp_path):
     written = proc.materialize(result.good, result.bad)
     sup = _spark_read(tmp_path / "superseded_trips.parquet").sort(["trip_id", RANK])
     assert sup.select("trip_id", RANK, "status").rows() == [
-        ("1", 2, "accepted"), ("1", 3, "requested"), ("2", 2, "requested"),
+        ("1", 2, "accepted"),
+        ("1", 3, "requested"),
+        ("2", 2, "requested"),
     ]
     assert set(sup[BY].to_list()) == {"updated_at=2026-01-03", "updated_at=2026-01-05"}
     counts = proc.last_report["counts"]

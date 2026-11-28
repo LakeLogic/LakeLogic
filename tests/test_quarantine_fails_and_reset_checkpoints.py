@@ -6,6 +6,7 @@
 2. A reset clears the stream checkpoints it makes stale. It dropped the tables but kept the
    checkpoints, so the next run died with DIFFERENT_DELTA_TABLE_READ_BY_STREAMING_SOURCE.
 """
+
 from types import SimpleNamespace
 
 from lakelogic.pipeline.runner import LakehousePipeline, PipelineRunSummary
@@ -20,7 +21,9 @@ def _summary(*rows):
 
 
 def test_every_row_quarantined_fails_the_run_with_the_counts():
-    s = _summary(("silver_stripe_charges", "all_rows_quarantined", 0, 1247517), ("silver_stripe_refunds", "success", 10, 0))
+    s = _summary(
+        ("silver_stripe_charges", "all_rows_quarantined", 0, 1247517), ("silver_stripe_refunds", "success", 10, 0)
+    )
     assert s.has_failures()
     msg = s.failure_details()
     assert "silver_stripe_charges [silver]: quarantined 1247517 row(s) and kept 0" in msg
@@ -58,8 +61,10 @@ def _clear(contracts, layers):
 def test_resetting_a_streams_layer_clears_its_checkpoint(tmp_path):
     ck = tmp_path / "_checkpoints" / "silver_trips"
     (ck / "offsets").mkdir(parents=True)
-    contracts = [_contract("bronze_trips", "bronze", "bronze_trips"),
-                 _contract("silver_trips", "silver", "silver_trips", ckpt=ck)]
+    contracts = [
+        _contract("bronze_trips", "bronze", "bronze_trips"),
+        _contract("silver_trips", "silver", "silver_trips", ckpt=ck),
+    ]
     assert _clear(contracts, {"bronze", "silver"}) == [str(ck)]
     assert not ck.exists()
 
@@ -67,16 +72,20 @@ def test_resetting_a_streams_layer_clears_its_checkpoint(tmp_path):
 def test_a_stream_reading_a_reset_table_is_cleared_even_if_its_layer_is_not_reset(tmp_path):
     ck = tmp_path / "silver_trips"
     ck.mkdir()
-    contracts = [_contract("bronze_trips", "bronze", "bronze_trips"),
-                 _contract("silver_trips", "silver", "silver_trips", ckpt=ck)]
+    contracts = [
+        _contract("bronze_trips", "bronze", "bronze_trips"),
+        _contract("silver_trips", "silver", "silver_trips", ckpt=ck),
+    ]
     assert _clear(contracts, {"bronze"}) == [str(ck)]
 
 
 def test_unrelated_streams_and_reloads_keep_their_checkpoints(tmp_path):
     ck = tmp_path / "silver_payments"
     ck.mkdir()
-    contracts = [_contract("bronze_trips", "bronze", "bronze_trips"),
-                 _contract("silver_payments", "silver", "silver_payments", ckpt=ck, src="table:cat.bronze.bronze_payments")]
+    contracts = [
+        _contract("bronze_trips", "bronze", "bronze_trips"),
+        _contract("silver_payments", "silver", "silver_payments", ckpt=ck, src="table:cat.bronze.bronze_payments"),
+    ]
     assert _clear(contracts, {"bronze"}) == []
     assert _clear(contracts, set()) == []
     assert ck.exists()

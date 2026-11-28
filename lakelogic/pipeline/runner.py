@@ -1129,7 +1129,8 @@ class LakehousePipeline:
             return []
         reset_tables = {
             str((c.contract_dict or {}).get("info", {}).get("table_name") or "").lower()
-            for c in active_contracts if c.layer in reset_layers
+            for c in active_contracts
+            if c.layer in reset_layers
         } - {""}
         cleared = []
         for c in active_contracts:
