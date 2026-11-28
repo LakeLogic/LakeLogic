@@ -97,3 +97,37 @@ def test_a_contract_without_transformations_never_touches_either(merge_spy):
 
     assert not df.persist_attempted
     assert len(merge_spy) == 1
+
+
+class _FabricFrame:
+    """A frame on Fabric: localCheckpoint would 'work' but loses blocks when executors scale down."""
+
+    def __init__(self):
+        self.columns = ["id", "country_code"]
+        self.sparkSession = types.SimpleNamespace()
+        self.persisted = self.unpersisted = False
+
+    def localCheckpoint(self, eager=True):  # pragma: no cover - must never be called
+        raise AssertionError("localCheckpoint drops lineage: a released executor loses the block")
+
+    def persist(self):
+        self.persisted = True
+        return self
+
+    def count(self):
+        return 2
+
+    def unpersist(self):
+        self.unpersisted = True
+
+
+def test_the_merge_caches_instead_of_local_checkpointing(merge_spy):
+    """Fabric, 2026-11-28: CHECKPOINT_RDD_BLOCK_ID_NOT_FOUND in HubSpot and Checkr gold. A local
+    checkpoint has no lineage, so a block on a released executor is gone; a cached frame is
+    recomputed. The frame is cached, merged and then released."""
+    df = _FabricFrame()
+
+    mat._materialize_spark_dataframe(df, _contract(), mat.URIPath("table:cat.sch.trips"), "delta")
+
+    assert df.persisted and df.unpersisted
+    assert len(merge_spy) == 1

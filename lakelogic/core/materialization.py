@@ -4114,30 +4114,26 @@ def _materialize_spark_dataframe(  # pragma: no cover
         # GATE: only when the contract has transformations — trivial pass-through
         # contracts have a short lineage that never explodes and shouldn't pay for
         # an extra materialisation pass.
+        # persist()+count(), NOT localCheckpoint(): a local checkpoint keeps its blocks on the
+        # executors and drops the lineage, so when Fabric's dynamic allocation releases an idle
+        # executor the merge fails with CHECKPOINT_RDD_BLOCK_ID_NOT_FOUND (RideFlow on Fabric,
+        # 2026-11-28: HubSpot and Checkr gold). A cached frame keeps its lineage, so a lost
+        # block is recomputed, and the plan still collapses to a cache scan.
         _merge_ckpt = None
         if getattr(contract, "transformations", None):
             try:
-                df = df.localCheckpoint(eager=True)
+                df = df.persist()
+                df.count()
                 _merge_ckpt = df
-                logger.debug("incoming_df checkpointed before merge (lineage truncated)")
-            except Exception as _ck_err:  # pragma: no cover - no local checkpoint dirs
-                logger.debug(f"localCheckpoint unavailable; using persist()+count(): {_ck_err}")
-                try:
-                    df = df.persist()
-                    df.count()
-                    _merge_ckpt = df
-                except Exception as _persist_err:
-                    # Databricks SERVERLESS rejects BOTH: localCheckpoint needs an RDD, and
-                    # persist raises "[NOT_SUPPORTED_WITH_SERVERLESS] PERSIST TABLE is not
-                    # supported on serverless compute". This is an optimisation against plan
-                    # explosion, not a requirement, so the merge proceeds without it rather
-                    # than failing the contract — which is what it used to do, killing every
-                    # silver/gold merge on serverless.
-                    logger.debug(
-                        f"Neither localCheckpoint nor persist is available ({_persist_err}); "
-                        f"merging without truncating the plan."
-                    )
-                    _merge_ckpt = None
+                logger.debug("incoming_df cached before merge (plan collapsed to a cache scan)")
+            except Exception as _persist_err:
+                # Databricks SERVERLESS raises "[NOT_SUPPORTED_WITH_SERVERLESS] PERSIST TABLE is
+                # not supported on serverless compute". This is an optimisation against plan
+                # explosion, not a requirement, so the merge proceeds without it rather than
+                # failing the contract — which is what it used to do, killing every silver/gold
+                # merge on serverless.
+                logger.debug(f"persist is not available ({_persist_err}); merging without collapsing the plan.")
+                _merge_ckpt = None
 
         result = _spark_merge_dataframe(
             spark,
