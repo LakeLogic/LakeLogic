@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.8.2] — 2026-11-29
+
+### Documentation
+
+- Update changelog for v2.8.1
+
+### Fixed
+
+- Lenient Spark date parsing on DuckDB/Polars, OCR-readable fallback font for image documents, typed Spark run-log rows
 ## [2.8.1] — 2026-11-29
 
 ### Documentation
@@ -1378,6 +1387,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
+[2.8.2]: https://github.com/lakelogic/LakeLogic/compare/v2.8.1...v2.8.2
 [2.8.1]: https://github.com/lakelogic/LakeLogic/compare/v2.8.0...v2.8.1
 [2.8.0]: https://github.com/lakelogic/LakeLogic/compare/v2.7.0...v2.8.0
 [2.7.0]: https://github.com/lakelogic/LakeLogic/compare/v2.6.3...v2.7.0
