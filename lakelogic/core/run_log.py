@@ -38,6 +38,33 @@ _CLOUD_PREFIXES = ("abfss://", "abfs://", "s3://", "s3a://", "gs://", "gcs://")
 MEASUREMENT_VERSION = 1
 
 
+def _coerce_to_schema(record: Dict[str, Any], schema: Any) -> Dict[str, Any]:
+    """Each value as its Spark column's Python type.
+
+    Spark's ``createDataFrame`` verifies types strictly: ``DoubleType()`` refuses the int ``0``
+    (a clean run's ``quarantine_ratio``), so the WHOLE run-log row was lost on Dataproc — logged
+    as a warning, the run itself green (2026-11-29). Strings are left to the schema check.
+    """
+    out = dict(record)
+    for field in getattr(schema, "fields", None) or []:
+        if not hasattr(field, "dataType"):
+            continue
+        value = out.get(field.name)
+        if value is None or isinstance(value, bool):
+            continue
+        kind = type(field.dataType).__name__
+        try:
+            if kind in ("DoubleType", "FloatType") and isinstance(value, (int, float)):
+                out[field.name] = float(value)
+            elif kind in ("LongType", "IntegerType") and isinstance(value, float) and value.is_integer():
+                out[field.name] = int(value)
+            elif kind == "StringType" and not isinstance(value, str):
+                out[field.name] = str(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def _rule_attr(rule, key):
     return rule.get(key) if isinstance(rule, dict) else getattr(rule, key, None)
 
@@ -878,7 +905,7 @@ def _write_run_log_table(report: Dict[str, Any], contract, engine_name: Optional
 
         # Pass dict directly so createDataFrame maps by key name,
         # avoiding positional mapping errors that occur with Row(**kwargs).
-        df = spark.createDataFrame([_typed_record], schema=_run_log_schema)
+        df = spark.createDataFrame([_coerce_to_schema(_typed_record, _run_log_schema)], schema=_run_log_schema)
         merge_on_run_id = metadata.get("run_log_merge_on_run_id", True)
         table_format = metadata.get("run_log_table_format") or "delta"
 
@@ -1839,7 +1866,7 @@ def _write_slo_checks_table(
                 StructField("details_json", StringType(), True),
             ]
         )
-        df = spark.createDataFrame(records, schema=schema)
+        df = spark.createDataFrame([_coerce_to_schema(r, schema) for r in records], schema=schema)
         # Same format as the run log beside it: Iceberg on Dataproc / Glue, Delta elsewhere.
         table_format = metadata.get("slo_checks_table_format") or metadata.get("run_log_table_format") or "delta"
         if spark.catalog.tableExists(table_name):

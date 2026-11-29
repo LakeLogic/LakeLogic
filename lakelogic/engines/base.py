@@ -238,6 +238,19 @@ def null_means_no_rows(sql: str, run, dialect: str = "duckdb") -> bool:
         return False
 
 
+def _spark_lenient_parsing(sql: str) -> str:
+    """Keep Spark's parse semantics after transpiling a derive to DuckDB/Polars SQL.
+
+    Spark's ``to_timestamp(x, fmt)`` / ``to_date(x, fmt)`` return NULL for a value that does
+    not match; sqlglot writes ``STRPTIME``, which RAISES — so one off-format row failed the
+    whole table (``COALESCE(to_timestamp(cover_start, 'd MMMM yyyy'), CAST(cover_start AS
+    TIMESTAMP))`` on RideFlow onboarding, 2026-11-29). Spark's TIMESTAMP is also written as
+    ``TIMESTAMPTZ``, which Polars SQL cannot evaluate at all; contracts hold naive timestamps.
+    """
+    sql = re.sub(r"(?<![A-Za-z_])STRPTIME\s*\(", "TRY_STRPTIME(", sql, flags=re.IGNORECASE)
+    return re.sub(r"\bTIMESTAMPTZ\b", "TIMESTAMP", sql, flags=re.IGNORECASE)
+
+
 class TransformationFailed(RuntimeError):
     """A contract transformation errored. The run stops: the output would not be what the contract says.
 
@@ -818,7 +831,7 @@ class EngineAdapter(ABC):
                     def _date_repl(m):
                         arg1, fmt = m.group(1), m.group(2)
                         fmt = fmt.replace("yyyy", "%Y").replace("MM", "%m").replace("dd", "%d")
-                        return f"strptime({arg1}, '{fmt}')::DATE"
+                        return f"try_strptime({arg1}, '{fmt}')::DATE"
 
                     raw_sql = re.sub(
                         r"try_to_date\s*\(\s*(.*?)\s*,\s*'(.*?)'\s*\)",
@@ -828,6 +841,8 @@ class EngineAdapter(ABC):
                     )
 
                 transpiled = sqlglot.transpile(raw_sql, read="spark", write=target)
+                if transpiled and target == "duckdb":
+                    transpiled = [_spark_lenient_parsing(transpiled[0])]
                 if transpiled and transpiled[0] != derive.sql:
                     logger.debug(f"Auto-transpiled derive SQL: {derive.sql!r} → {transpiled[0]!r}")
                     return transpiled[0]

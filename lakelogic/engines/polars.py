@@ -1360,7 +1360,7 @@ class PolarsAdapter(EngineAdapter):
                         )
                         raise RuntimeError(
                             f"Pre-Transform [Derive] '{field_name}' failed in both Polars SQL and DuckDB. "
-                            f"SQL: {derive_sql}"
+                            f"SQL: {derive_sql} | DuckDB said: {str(e2).splitlines()[0][:300]}"
                         ) from e2
                 continue
 

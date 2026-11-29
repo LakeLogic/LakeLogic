@@ -631,7 +631,14 @@ def _write_image(stem: Path, title: str, lines: List[str], ext: str = "png") -> 
                 return ImageFont.truetype(name, size)
             except OSError:
                 continue
-        return ImageFont.load_default()
+        # A slim Linux image has none of the fonts above, and the bare default is a ~10px
+        # bitmap: OCR dropped "VAT incl. GBP" and the merchant line from every receipt, so the
+        # writer was blamed for a correct contract (RideFlow driver expenses, 2026-11-29).
+        # Pillow 10.1+ ships a scalable default; use it at full size.
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:  # Pillow < 10.1
+            return ImageFont.load_default()
 
     rows = [title, *lines]
     img = Image.new("RGB", (1400, 90 * len(rows) + 80), "white")
