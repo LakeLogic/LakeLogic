@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.8.1] — 2026-11-29
+
+### Documentation
+
+- Update changelog for v2.8.0
+
+### Fixed
+
+- **spark**: Iceberg on Dataproc and Glue: deterministic merge dedup, append on first write, typed NULL lineage, SLO log follows the run-log format
 ## [2.8.0] — 2026-11-28
 
 ### Added
@@ -1369,6 +1378,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
+[2.8.1]: https://github.com/lakelogic/LakeLogic/compare/v2.8.0...v2.8.1
 [2.8.0]: https://github.com/lakelogic/LakeLogic/compare/v2.7.0...v2.8.0
 [2.7.0]: https://github.com/lakelogic/LakeLogic/compare/v2.6.3...v2.7.0
 [2.6.3]: https://github.com/lakelogic/LakeLogic/compare/v2.6.2...v2.6.3
