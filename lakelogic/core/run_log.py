@@ -1840,15 +1840,17 @@ def _write_slo_checks_table(
             ]
         )
         df = spark.createDataFrame(records, schema=schema)
+        # Same format as the run log beside it: Iceberg on Dataproc / Glue, Delta elsewhere.
+        table_format = metadata.get("slo_checks_table_format") or metadata.get("run_log_table_format") or "delta"
         if spark.catalog.tableExists(table_name):
             # mergeSchema: this table is APPEND-ONLY and long-lived, so a table
             # created before a column existed is the normal case, not an edge one.
             # Without it, adding `produced_by_run_id` would make every append fail
             # against the 92 rows already written under the older schema — the
             # check would run, produce a correct verdict, and lose it on write.
-            (df.write.mode("append").format("delta").option("mergeSchema", "true").saveAsTable(table_name))
+            (df.write.mode("append").format(table_format).option("mergeSchema", "true").saveAsTable(table_name))
         else:
-            df.write.mode("overwrite").format("delta").saveAsTable(table_name)
+            df.write.mode("overwrite").format(table_format).saveAsTable(table_name)
         logger.info(f"Wrote {len(records)} SLO check rows to Spark table {table_name}")
         return table_name
 

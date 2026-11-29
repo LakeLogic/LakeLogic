@@ -381,6 +381,11 @@ def add_columns(df: Any, columns: Dict[str, Any], engine_name: str) -> Any:
 
                         # We cast to TimestampType directly because Spark 3.x to_timestamp is strict
                         updated = updated.withColumn(name, F.lit(value).cast(TimestampType()))
+                    elif value is None:
+                        # A bare NULL is Spark's void type, which Iceberg v2 cannot store ("unknown
+                        # is not supported until v3"): every stream wrote `_lakelogic_source` empty
+                        # and its silver merge failed (Spark + Iceberg, 2026-11-29). Typed text.
+                        updated = updated.withColumn(name, F.lit(None).cast("string"))
                     else:
                         updated = updated.withColumn(name, F.lit(value))
             # Drop the temporary _source_file column if present

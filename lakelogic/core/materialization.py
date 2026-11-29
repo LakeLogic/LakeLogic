@@ -2842,6 +2842,22 @@ def _with_scd1_surrogate_key_spark(df, primary_key: List[str], scd1_cfg: Optiona
     return df.select(sk_column, *[c for c in df.columns if c != sk_column])
 
 
+def _merge_dedup_order(df):  # pragma: no cover - needs Spark
+    """The ORDER BY the merge dedup guard keeps the first row of: newest first, deterministic.
+
+    It was ``monotonically_increasing_id().desc()`` - "the last row read wins" - which is not
+    deterministic, and Iceberg's ``MERGE INTO`` refuses a non-deterministic source
+    (``INVALID_NON_DETERMINISTIC_EXPRESSIONS``, seen on Spark + Iceberg 2026-11-29). Now: the
+    newest ``_lakelogic_processed_at`` / source file first, then a hash of the whole row as the
+    tie-break, so the same input keeps the same row on every engine and every run.
+    """
+    from pyspark.sql import functions as F
+
+    cols = list(df.columns)
+    order = [F.col(c).desc_nulls_last() for c in ("_lakelogic_processed_at", "_lakelogic_source") if c in cols]
+    return order + [F.xxhash64(*[F.col(c) for c in cols]).desc()]
+
+
 def _spark_iceberg_merge(  # pragma: no cover
     spark,
     incoming_df,
@@ -2884,7 +2900,7 @@ def _spark_iceberg_merge(  # pragma: no cover
     if merge_dedup_guard:
         from pyspark.sql.window import Window as _W
 
-        _w = _W.partitionBy(*primary_key).orderBy(F.monotonically_increasing_id().desc())
+        _w = _W.partitionBy(*primary_key).orderBy(*_merge_dedup_order(incoming_df))
         incoming_df = (
             incoming_df.withColumn("_dedup_rn", F.row_number().over(_w))
             .filter(F.col("_dedup_rn") == 1)
@@ -3088,7 +3104,7 @@ def _spark_merge_dataframe(  # pragma: no cover
                 if merge_dedup_guard:
                     from pyspark.sql.window import Window as _W
 
-                    _dedup_w = _W.partitionBy(*primary_key).orderBy(F.monotonically_increasing_id().desc())
+                    _dedup_w = _W.partitionBy(*primary_key).orderBy(*_merge_dedup_order(incoming_df))
                     _pre_count = incoming_df.count()
                     incoming_df = (
                         incoming_df.withColumn("_dedup_rn", F.row_number().over(_dedup_w))
@@ -3245,7 +3261,7 @@ def _spark_merge_dataframe(  # pragma: no cover
     if merge_dedup_guard:
         from pyspark.sql.window import Window as _W
 
-        _dedup_w = _W.partitionBy(*primary_key).orderBy(F.monotonically_increasing_id().desc())
+        _dedup_w = _W.partitionBy(*primary_key).orderBy(*_merge_dedup_order(incoming_df))
         incoming_df = (
             incoming_df.withColumn("_dedup_rn", F.row_number().over(_dedup_w))
             .filter(F.col("_dedup_rn") == 1)
@@ -4266,7 +4282,11 @@ def _materialize_spark_dataframe(  # pragma: no cover
         # already exist. On first run, create it with overwrite — only when the CATALOG says the
         # table is not there. Treating "could not read it" (a permission or transient error) as
         # "not there" overwrote a table that held data.
-        if mode == "append" and not spark.catalog.tableExists(table_name):
+        # Not on Iceberg: an append to a missing Iceberg table creates it (CREATE TABLE AS SELECT,
+        # an `append` snapshot). An overwrite there is an `overwrite` snapshot, which an Iceberg
+        # streaming reader refuses ("Cannot process overwrite snapshot"): every stream reading
+        # a bronze table failed on its first run (Spark + Iceberg, 2026-11-29).
+        if mode == "append" and output_format != "iceberg" and not spark.catalog.tableExists(table_name):
             logger.info(f"Initialize `{table_name}` (overwrite mode)")
             mode = "overwrite"
         _spark_save_as_table(writer, table_name, mode, location)

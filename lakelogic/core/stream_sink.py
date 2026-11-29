@@ -1494,7 +1494,15 @@ class SparkStreamSink:
         from pyspark.sql import functions as F
 
         received = batch_df.count()
-        order = [F.col(c).desc() for c in kafka_cols] or [F.monotonically_increasing_id().desc()]
+        # Kafka's own order when there is one; else the batch merge's DETERMINISTIC order (newest
+        # processed first, a row hash to break ties). `monotonically_increasing_id()` was not
+        # deterministic, and Iceberg's MERGE INTO refused the batch it fed (Glue, 2026-11-29).
+        if kafka_cols:
+            order = [F.col(c).desc() for c in kafka_cols]
+        else:
+            from lakelogic.core.materialization import _merge_dedup_order
+
+            order = _merge_dedup_order(batch_df.drop(*[c for c in (UNREADABLE_COLUMN,) if c in cols]))
         keyed = F.lit(True)
         for k in keys:
             keyed = keyed & F.col(k).isNotNull()
