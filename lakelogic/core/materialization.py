@@ -408,7 +408,8 @@ def _deltars_partition_columns(existing_dt: Any, partition_by: List[str], label:
 
 
 def _spark_cluster_path_table(spark, target: str, output_format: str, contract) -> None:  # pragma: no cover
-    """Reconcile ``cluster_by`` on a Delta table Spark just wrote BY PATH.
+    """Apply the contract's descriptions, then reconcile ``cluster_by``, on a Delta table Spark
+    just wrote BY PATH.
 
     ``_spark_apply_table_metadata`` covers catalog (``table:``) targets only, so a Delta table
     written to a storage path never got its declared clustering. Spark-written tables only: a
@@ -417,6 +418,10 @@ def _spark_cluster_path_table(spark, target: str, output_format: str, contract) 
     """
     if str(output_format or "").lower() != "delta" or not contract:
         return
+    # A path table (every Fabric lakehouse table) never got the contract's descriptions.
+    from lakelogic.core.table_descriptions import apply_spark_descriptions
+
+    apply_spark_descriptions(spark, f"delta.`{target}`", contract, label=target)
     mat = getattr(contract, "materialization", None)
     cluster_by = list(getattr(mat, "cluster_by", None) or []) if mat else []
     if cluster_by:
@@ -442,17 +447,10 @@ def _spark_apply_table_metadata(spark, table_name: str, contract) -> None:  # pr
         table_name: Fully qualified table name.
         contract: DataContract instance.
     """
-    # ── Column comments ─────────────────────────────────────────────────────
-    if contract.model and contract.model.fields:
-        for field in contract.model.fields:
-            desc = getattr(field, "description", None)
-            if desc:
-                escaped = desc.replace("'", "\\'")
-                sql = f"ALTER TABLE {table_name} ALTER COLUMN {field.name} COMMENT '{escaped}'"
-                try:
-                    spark.sql(sql)
-                except Exception as exc:
-                    logger.debug(f"Could not set column comment on {table_name}.{field.name}: {exc}")
+    # ── Table description + column comments (only what differs) ────────────
+    from lakelogic.core.table_descriptions import apply_spark_descriptions
+
+    apply_spark_descriptions(spark, table_name, contract)
 
     # ── Table properties ────────────────────────────────────────────────────
     mat = getattr(contract, "materialization", None)
@@ -4698,7 +4696,7 @@ def _partition_aware_merge(
             )
 
         logger.info(f"Partition-aware {strategy} (delta): materialized {total_rows} rows → {base_dir}")
-        _maybe_compact_delta(str(base_dir), contract)
+        _after_deltars_write(str(base_dir), contract)
         return {
             "target": str(base_dir),
             "rows_written": total_rows,
@@ -6013,7 +6011,7 @@ def _materialize_primary(
                 f"Materialized {rows_written} rows to Delta table: {resolved_target} "
                 f"(strategy={strategy}, pk={primary_key})"
             )
-            _maybe_compact_delta(target_str, contract)
+            _after_deltars_write(target_str, contract)
             _result = {
                 "target": target_str,
                 "rows_written": rows_written,
@@ -6110,7 +6108,7 @@ def _materialize_primary(
             f"Materialized {rows_written} rows to Delta table: {resolved_target} "
             f"(strategy={strategy}, mode={delta_mode})"
         )
-        _maybe_compact_delta(target_str, contract)
+        _after_deltars_write(target_str, contract)
         _result = {
             "target": target_str,
             "rows_written": rows_written,
@@ -6603,6 +6601,16 @@ def optimize_delta(
         result["error"] = str(exc)
 
     return result
+
+
+def _after_deltars_write(target: str, contract) -> None:
+    """Every delta-rs write ends here: the contract's descriptions, then any auto-compaction."""
+    if contract is not None:
+        from lakelogic.core.table_descriptions import apply_deltars_descriptions
+
+        opts = _build_storage_options() if _is_remote_path(target) else None
+        apply_deltars_descriptions(target, contract, storage_options=opts)
+    _maybe_compact_delta(target, contract)
 
 
 def _maybe_compact_delta(target: str, contract) -> Optional[Dict[str, Any]]:

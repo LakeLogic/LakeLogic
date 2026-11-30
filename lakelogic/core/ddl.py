@@ -1083,23 +1083,32 @@ def _init_delta_table_from_contract(contract: DataContract) -> None:
             )
             return
 
+    from lakelogic.core.table_descriptions import apply_deltars_descriptions, arrow_field_metadata
+
     # Check if already initialized
     try:
         DeltaTable(target, storage_options=storage_opts)
+        exists = True
+    except Exception:
+        exists = False  # Table doesn't exist yet — proceed with creation
+    if exists:
         table_label = _resolve_table_name(contract) or target
         logger.info(
             f"Delta table already exists at {table_label} — schema evolution "
             "will be applied during the next data write."
         )
+        # Descriptions edited in the contract still reach an existing table.
+        apply_deltars_descriptions(target, contract, storage_options=storage_opts, label=table_label)
         return
-    except Exception:
-        pass  # Table doesn't exist yet — proceed with creation
 
-    # Build PyArrow schema from contract fields
+    # Build PyArrow schema from contract fields; each column carries its description.
+    col_meta = arrow_field_metadata(contract)
     pa_fields = []
     for field in fields:
         arrow_type = _resolve_arrow_type(field.type)
-        pa_fields.append(pa.field(field.name, arrow_type, nullable=not field.required))
+        pa_fields.append(
+            pa.field(field.name, arrow_type, nullable=not field.required, metadata=col_meta.get(field.name))
+        )
 
     # Add lineage system columns if enabled
     lineage_cfg = getattr(contract, "lineage", None)
@@ -1154,6 +1163,8 @@ def _init_delta_table_from_contract(contract: DataContract) -> None:
         write_deltalake(target, empty_table, **wdl_kwargs_init)
 
         logger.info(f"Initialized Delta table schema for {table_label} ({len(fields)} columns, 0 rows) at {target}")
+        # The table description, and any column comment the create did not keep.
+        apply_deltars_descriptions(target, contract, storage_options=storage_opts, label=table_label)
     except TypeError:
         # Older deltalake versions may not have DeltaTable.create()
         # Fall back to write_deltalake with an empty table
@@ -1290,6 +1301,13 @@ def create_table(
                 from lakelogic.core.clustering import reconcile_delta_clustering
 
                 reconcile_delta_clustering(spark, _resolved, _cluster_by)
+
+            # Same for descriptions: the inline COMMENTs reach a NEW table only, and the table
+            # description never did. Sets only what differs, so a fresh table costs nothing.
+            if _resolved:
+                from lakelogic.core.table_descriptions import apply_spark_descriptions
+
+                apply_spark_descriptions(spark, _resolved, contract)
         except ImportError:
             raise ValueError("Spark backend requires pyspark installed.")
 

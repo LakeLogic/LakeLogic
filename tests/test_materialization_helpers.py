@@ -1138,7 +1138,14 @@ def test_spark_save_as_table_and_apply_metadata(monkeypatch):
     mat._spark_save_as_table(writer, "catalog.schema.orders", "append", location=None)
     assert saved == [("mode", "append"), ("saveAsTable", "catalog.schema.orders")]
 
-    spark = types.SimpleNamespace(sql=lambda stmt: sql_calls.append(stmt))
+    # The table exists with no comments yet, so every described column is set.
+    _no_comments = types.SimpleNamespace(
+        fields=[types.SimpleNamespace(name=n, metadata={}) for n in ("order_id", "note")]
+    )
+    spark = types.SimpleNamespace(
+        sql=lambda stmt: sql_calls.append(stmt),
+        table=lambda ref: types.SimpleNamespace(schema=_no_comments),
+    )
     contract = types.SimpleNamespace(
         model=types.SimpleNamespace(
             fields=[
@@ -1149,8 +1156,8 @@ def test_spark_save_as_table_and_apply_metadata(monkeypatch):
         materialization=types.SimpleNamespace(table_properties={"quality": "gold", "owner": "analytics"}),
     )
     mat._spark_apply_table_metadata(spark, "catalog.schema.orders", contract)
-    assert "ALTER TABLE catalog.schema.orders ALTER COLUMN order_id COMMENT 'Order identifier'" in sql_calls
-    assert "ALTER TABLE catalog.schema.orders ALTER COLUMN note COMMENT 'Owner\\'s note'" in sql_calls
+    assert "ALTER TABLE catalog.schema.orders ALTER COLUMN `order_id` COMMENT 'Order identifier'" in sql_calls
+    assert "ALTER TABLE catalog.schema.orders ALTER COLUMN `note` COMMENT 'Owner\\'s note'" in sql_calls
     assert any(call.startswith("ALTER TABLE catalog.schema.orders SET TBLPROPERTIES") for call in sql_calls)
 
 
