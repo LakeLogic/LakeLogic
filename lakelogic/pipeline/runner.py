@@ -1109,11 +1109,38 @@ class LakehousePipeline:
             logger.warning(f"  Could not clear run log for '{entity_name}': {_rl_exc}")  # pragma: no cover
 
     @staticmethod
-    def _stream_checkpoint(contract_dict: Dict[str, Any]) -> str:
+    def _stream_checkpoint(contract_dict: Dict[str, Any], contract_path: str = "") -> str:
+        """Where the processor keeps this stream's checkpoint - the same rule as
+        ``DataProcessor._stream_checkpoint``: ``options.checkpoint``, else
+        ``$LAKELOGIC_CHECKPOINT_ROOT/<dataset>``, else ``_checkpoints/<dataset>`` beside the
+        contract. Only the explicit option used to be honoured, so a reset left the default
+        checkpoint behind and the rebuilt stream read nothing (LakeWell-Retail, 2026-12-01)."""
         src = contract_dict.get("source") or {}
         if not isinstance(src, dict) or str(src.get("type") or "").lower() != "stream":
             return ""
-        return str((src.get("options") or {}).get("checkpoint") or "")
+        options = src.get("options") or {}
+        explicit = str(options.get("checkpoint") or "")
+        folder = str(src.get("path") or "")
+        if not explicit:
+            name = contract_dict.get("dataset") or (contract_dict.get("info") or {}).get("title")
+            if not name:
+                name = folder.rstrip("/").rsplit("/", 1)[-1]
+            if not name:
+                return ""
+            root = os.environ.get("LAKELOGIC_CHECKPOINT_ROOT", "").rstrip("/")
+            if root:
+                explicit = f"{root}/{name}"
+            elif contract_path:
+                base = Path(contract_path).resolve()
+                base = base.parent if base.suffix else base
+                explicit = str(base / "_checkpoints" / str(name))
+            else:
+                return ""
+        if str(options.get("kind") or "").lower() == "files" and folder:
+            from lakelogic.core.processor import _spark_checkpoint
+
+            explicit = _spark_checkpoint(explicit, folder)
+        return explicit
 
     def _clear_stream_checkpoints(self, active_contracts: List[RegistryContract], reset_layers: Set[str]) -> List[str]:
         """Delete the checkpoints a reset makes stale. Returns the paths cleared.
@@ -1135,7 +1162,7 @@ class LakehousePipeline:
         cleared = []
         for c in active_contracts:
             cd = c.contract_dict or {}
-            ckpt = self._stream_checkpoint(cd)
+            ckpt = self._stream_checkpoint(cd, getattr(c, "resolved_path", None) or getattr(c, "path", None) or "")
             if not ckpt:
                 continue
             src_path = str((cd.get("source") or {}).get("path") or "").lower()
@@ -1143,7 +1170,9 @@ class LakehousePipeline:
             if c.layer not in reset_layers and not reads_reset:
                 continue
             try:
-                if self.spark is not None:
+                # A default checkpoint beside the contract is a local path (on Databricks,
+                # /Workspace/...); Hadoop would resolve it against DBFS and miss it.
+                if self.spark is not None and not os.path.exists(ckpt):
                     jvm = self.spark._jvm
                     p = jvm.org.apache.hadoop.fs.Path(ckpt)
                     p.getFileSystem(self.spark._jsc.hadoopConfiguration()).delete(p, True)

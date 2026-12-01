@@ -89,3 +89,28 @@ def test_unrelated_streams_and_reloads_keep_their_checkpoints(tmp_path):
     assert _clear(contracts, {"bronze"}) == []
     assert _clear(contracts, set()) == []
     assert ck.exists()
+
+
+def test_a_default_checkpoint_beside_the_contract_is_cleared(tmp_path, monkeypatch):
+    # No options.checkpoint: the processor keeps it at <contract dir>/_checkpoints/<dataset>.
+    # A reset used to skip it, so the rebuilt stream treated every file as read (2026-12-01).
+    monkeypatch.delenv("LAKELOGIC_CHECKPOINT_ROOT", raising=False)
+    contract_file = tmp_path / "bronze" / "bronze_pos_line.yaml"
+    contract_file.parent.mkdir()
+    contract_file.write_text("x")
+    ck = tmp_path / "bronze" / "_checkpoints" / "bronze_pos_line"
+    (ck / "offsets").mkdir(parents=True)
+    cd = {
+        "dataset": "bronze_pos_line",
+        "info": {"table_name": "bronze_pos_line"},
+        "source": {"type": "stream", "path": "/landing/pos_line", "options": {"kind": "files"}},
+    }
+    c = SimpleNamespace(entity="bronze_pos_line", layer="bronze", contract_dict=cd, path=str(contract_file))
+    assert _clear([c], {"bronze"}) == [str(ck)]
+    assert not ck.exists()
+
+
+def test_a_default_checkpoint_under_the_checkpoint_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("LAKELOGIC_CHECKPOINT_ROOT", str(tmp_path / "ckpts"))
+    cd = {"dataset": "bronze_x", "source": {"type": "stream", "path": "/landing/x"}}
+    assert LakehousePipeline._stream_checkpoint(cd, "") == f"{tmp_path / 'ckpts'}/bronze_x"
