@@ -2219,3 +2219,44 @@ def test_a_contract_file_is_read_as_utf8_whatever_the_platform(tmp_path, monkeyp
     yaml_path.write_text("version: '1.0.0'\ninfo:\n  title: \"Silver — Rideflow Trips\"\n", encoding="utf-8")
     processor = proc_mod.DataProcessor(contract=str(yaml_path), engine="polars")
     assert processor.contract.info.title == "Silver — Rideflow Trips"
+
+
+def _partitioned_full_processor(tmp_path, lookback=None):
+    processor = object.__new__(proc_mod.DataProcessor)
+    processor.engine_name = "polars"
+    processor._active_trace_steps = []
+    processor.contract = types.SimpleNamespace(
+        source=types.SimpleNamespace(
+            type="landing",
+            path="landing",
+            load_mode="full",
+            format="csv",
+            partition=types.SimpleNamespace(
+                format="y_%Y/m_%m/d_%d", lookback_days=lookback, start_date=None, end_date=None
+            ),
+        ),
+        materialization=None,
+        server=None,
+        lineage=None,
+    )
+    processor._resolve_source_path = lambda value: str(tmp_path / "landing")
+    processor._is_uri_path = lambda path: False
+    calls = []
+    processor._expand_source_files = lambda path: calls.append(("all", path)) or []
+    processor._expand_partitioned_paths = lambda path, cfg, **kw: calls.append(("window", cfg)) or []
+    processor._write_empty_run_log = lambda stage="no_new_data": None
+    processor._empty_frame = lambda: pl.DataFrame(schema={"id": pl.Int64})
+    return processor, calls
+
+
+def test_full_mode_partitioned_source_scans_every_partition(tmp_path):
+    # It used to scan only the last 30 days, dropping older history (LakeWell-Retail, 2026-12-01).
+    processor, calls = _partitioned_full_processor(tmp_path)
+    processor.run_source()
+    assert calls and all(kind == "all" for kind, _ in calls)
+
+
+def test_full_mode_with_lookback_days_keeps_the_window(tmp_path):
+    processor, calls = _partitioned_full_processor(tmp_path, lookback=7)
+    processor.run_source()
+    assert [kind for kind, _ in calls] == ["window"]

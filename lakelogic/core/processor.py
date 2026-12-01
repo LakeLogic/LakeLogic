@@ -3615,7 +3615,21 @@ class DataProcessor:
                             "scanning all partitions (set lookback_days to limit)"
                         )
 
-            if _is_initial_load:
+            # Full mode with nothing that bounds the scan (no lookback, no start/end, no
+            # reprocess range) reads every partition. It used to fall back to the last 30 days,
+            # which silently dropped older history (LakeWell-Retail on Databricks, 2026-12-01:
+            # 25 of ~4,800 member cards after a 2-year load).
+            _full_unbounded = (
+                load_mode != "incremental"
+                and not _is_reprocess
+                and not (lookback_days or getattr(partition_cfg, "lookback_days", None))
+                and not getattr(partition_cfg, "start_date", None)
+                and not getattr(partition_cfg, "end_date", None)
+            )
+            if _full_unbounded:
+                logger.info("Full load of a partitioned source - scanning all partitions (set lookback_days to limit)")
+
+            if _is_initial_load or _full_unbounded:
                 _effective_lookback = lookback_days or getattr(partition_cfg, "lookback_days", None)
                 if _effective_lookback:
                     # Use the partition scanner with the lookback constraint
