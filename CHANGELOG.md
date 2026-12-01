@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.9.1] — 2026-12-01
+
+### Fixed
+
+- Reset_layers clears a stream's default checkpoint, not only an explicit options.checkpoint
+- A full load of a partitioned landing source reads every partition instead of the last 30 days
 ## [2.9.0] — 2026-11-30
 
 ### Added
@@ -1472,6 +1478,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
+[2.9.1]: https://github.com/lakelogic/LakeLogic/compare/v2.9.0...v2.9.1
 [2.9.0]: https://github.com/lakelogic/LakeLogic/compare/v2.8.2...v2.9.0
 [2.8.2]: https://github.com/lakelogic/LakeLogic/compare/v2.8.1...v2.8.2
 [2.8.1]: https://github.com/lakelogic/LakeLogic/compare/v2.8.0...v2.8.1
