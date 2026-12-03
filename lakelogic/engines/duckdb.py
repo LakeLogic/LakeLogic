@@ -15,7 +15,7 @@ import os
 
 import time
 from pathlib import Path
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Tuple
 
 from loguru import logger
 
@@ -505,8 +505,31 @@ class DuckDBAdapter(EngineAdapter):
             self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS {sql}")
             return view_name
         except Exception as e:
+            # Contracts are written in Spark SQL: `SHA2(x, 256)` and `x RLIKE '...'` do not exist
+            # in DuckDB, so a contract that runs on Databricks errored here (LakeWell member match
+            # and customer feedback, 2026-12-03). Only SQL DuckDB refused is translated, so
+            # anything that already ran keeps running exactly as written.
+            translated = self._spark_to_duckdb(sql)
+            if translated and translated != sql:
+                try:
+                    self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS {translated}")
+                    logger.info("DuckDB SQL transform ran after translating Spark SQL to DuckDB")
+                    return view_name
+                except Exception as e2:
+                    logger.warning(f"DuckDB SQL transform failed, also after translation: {e2}")
             logger.warning(f"DuckDB SQL transform failed: {e}")
             raise
+
+    @staticmethod
+    def _spark_to_duckdb(sql: str) -> Optional[str]:
+        """``sql`` read as Spark SQL and written as DuckDB, or None when sqlglot cannot."""
+        try:
+            import sqlglot
+
+            out = sqlglot.transpile(sql, read="spark", write="duckdb")
+            return out[0] if len(out) == 1 else None
+        except Exception:  # noqa: BLE001 - no translation is the same as before
+            return None
 
     @staticmethod
     def _normalize_spark_sql(sql: str) -> str:
