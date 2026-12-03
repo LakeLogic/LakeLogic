@@ -513,6 +513,33 @@ class PolarsAdapter(EngineAdapter):
                 pl.col(col_name).cast(pl.Utf8, strict=False).str.to_date(format=py_fmt, strict=False).alias(field_name)
             )
 
+        # ── Pattern 1b: CAST / TRY_CAST(col AS DATE) ─────────────────────────
+        # The transpiler turns CAST into TRY_CAST, and Polars SQL's TRY_CAST of a timestamp
+        # STRING to DATE returns null without raising — so the DuckDB fallback never ran and
+        # `event_date = CAST(event_ts AS DATE)` was null on every row where Spark and DuckDB
+        # give the date (LakeWell silver_pos_transaction, 2026-12-02). Read it the way they do.
+        m = _re.match(r"^(?:TRY_)?CAST\s*\(\s*(\w+)\s+AS\s+DATE\s*\)$", sql, _re.IGNORECASE)
+        if m:
+            col_name = m.group(1)
+            schema = lf.collect_schema()
+            if col_name not in schema.names():
+                return None
+            dtype = schema[col_name]
+            col = pl.col(col_name)
+            if dtype == pl.Date:
+                expr = col
+            elif isinstance(dtype, pl.Datetime):
+                expr = col.dt.date()
+            elif dtype in (pl.Utf8, pl.String):
+                # An explicit ISO format: inferring one raises ("could not find an appropriate
+                # format") on a column whose first values do not settle it, even non-strict.
+                # The date part of `2026-11-11`, `2026-11-11T14:52:56` and `2026-11-11 14:52`.
+                expr = col.str.strip_chars().str.slice(0, 10).str.to_date(format="%Y-%m-%d", strict=False)
+            else:
+                return None
+            logger.debug(f"Native Polars derive: CAST({col_name} AS DATE) → date of {dtype}")
+            return lf.with_columns(expr.alias(field_name))
+
         # ── Pattern 2: timestamp_micros(col) ─────────────────────────────────
         m = _re.match(
             r"timestamp_micros\s*\(\s*(\w+)\s*\)",
