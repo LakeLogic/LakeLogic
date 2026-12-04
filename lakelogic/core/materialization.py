@@ -3874,11 +3874,20 @@ def _spark_scd2_dataframe(  # pragma: no cover
                 .drop("_existed")
             )
 
-        # Unchanged and already_closed rows get NULL for change_reason
-        unchanged = unchanged.withColumn(change_reason_col, F.lit(None).cast("string"))
-        already_closed = already_closed.withColumn(change_reason_col, F.lit(None).cast("string"))
-        closed_records = closed_records.withColumn(change_reason_col, F.lit(None).cast("string"))
-        retained_current = retained_current.withColumn(change_reason_col, F.lit(None).cast("string"))
+        # A version carried forward keeps the reason it was opened with, as the pandas and
+        # polars engines do. Blanking it erased `unknown_member`, the marker the unknown-member
+        # injection checks, so every re-run of an unchanged dimension added another unknown
+        # member (LakeWell gold_dim_crm_member, 2026-12-04). NULL only where the stored table
+        # has no reason column yet.
+        def _keep_reason(frame):
+            if change_reason_col in frame.columns:
+                return frame
+            return frame.withColumn(change_reason_col, F.lit(None).cast("string"))
+
+        unchanged = _keep_reason(unchanged)
+        already_closed = _keep_reason(already_closed)
+        closed_records = _keep_reason(closed_records)
+        retained_current = _keep_reason(retained_current)
 
     # New PKs (first-ever version) begin at the beginning-of-time default, matching
     # the pandas/polars engines; UPDATED PKs keep their change_date as the open date.
@@ -3939,13 +3948,18 @@ def _spark_scd2_dataframe(  # pragma: no cover
             F.col(effective_from).cast("string"),
         )
         if sk_strategy == "uuid":
-            result = result.withColumn(sk_column, F.expr("substring(uuid(), 1, 16)"))
+            new_sk = F.expr("substring(uuid(), 1, 16)")
         else:
             # Default: hash (deterministic, vectorized)
-            result = result.withColumn(
-                sk_column,
-                F.substring(F.sha2(pk_concat, 256), 1, 16),
-            )
+            new_sk = F.substring(F.sha2(pk_concat, 256), 1, 16)
+        # The unknown member keeps its configured key ('-1'): facts point at it, and
+        # re-hashing it here hid it from the unknown-member injection below, which then
+        # added a second one on every re-run.
+        _unknown_cfg = scd2_cfg.get("unknown_member")
+        if _unknown_cfg is not None and _unknown_cfg.get("enabled", True) and sk_column in result.columns:
+            _unknown_sk = str(_unknown_cfg.get("surrogate_key_value", "-1"))
+            new_sk = F.when(F.col(sk_column).cast("string") == F.lit(_unknown_sk), F.col(sk_column)).otherwise(new_sk)
+        result = result.withColumn(sk_column, new_sk)
 
     # ── Version number injection (Spark) ────────────────────────
     version_column = scd2_cfg.get("version_column", "_version")
