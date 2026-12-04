@@ -782,11 +782,15 @@ def test_cast_to_date_reads_the_date_of_a_timestamp_like_value():
     from lakelogic.engines.polars import PolarsAdapter
 
     adapter = PolarsAdapter(DataContract(version="1.0.0", info={"title": "t"}))
-    text = pl.DataFrame({"ts": ["2026-11-11T14:52:56.469177", "2026-12-02 09:06:26", "2026-12-03", None, "junk"]}).lazy()
+    text = pl.DataFrame(
+        {"ts": ["2026-11-11T14:52:56.469177", "2026-12-02 09:06:26", "2026-12-03", None, "junk"]}
+    ).lazy()
     for sql in ("CAST(ts AS DATE)", "TRY_CAST(ts AS DATE)"):
         out = adapter._try_native_polars_derive(sql, "d", text).collect()["d"].to_list()
         assert out == [date(2026, 11, 11), date(2026, 12, 2), date(2026, 12, 3), None, None]
     typed = pl.DataFrame({"ts": [datetime(2026, 11, 11, 14, 52)]}).lazy()
-    assert adapter._try_native_polars_derive("CAST(ts AS DATE)", "d", typed).collect()["d"].to_list() == [date(2026, 11, 11)]
+    assert adapter._try_native_polars_derive("CAST(ts AS DATE)", "d", typed).collect()["d"].to_list() == [
+        date(2026, 11, 11)
+    ]
     # A column the frame does not have: not this pattern's business.
     assert adapter._try_native_polars_derive("CAST(missing AS DATE)", "d", typed) is None
