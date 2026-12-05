@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.9.4] — 2026-12-05
+
+### Documentation
+
+- Update changelog for v2.9.3
 ## [2.9.3] — 2026-12-04
 
 ### Documentation
@@ -1421,6 +1426,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
+[2.9.4]: https://github.com/lakelogic/LakeLogic/compare/v2.9.3...v2.9.4
 [2.9.3]: https://github.com/lakelogic/LakeLogic/compare/v2.9.2...v2.9.3
 [2.9.2]: https://github.com/lakelogic/LakeLogic/compare/v2.9.1...v2.9.2
 [2.9.1]: https://github.com/lakelogic/LakeLogic/compare/v2.9.0...v2.9.1
