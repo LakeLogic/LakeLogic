@@ -1,10 +1,10 @@
 [project]
 name = "lakelogic"
-version = "2.9.3"
+version = "2.9.4"
 description = "Run YAML data contracts with Polars, DuckDB or Spark. Validate data, apply transformations and quarantine failed rows."
 readme = "README.md"
 requires-python = ">=3.11.5"
-# authors = [{ name = "LakeLogic Team", email = "lakelogic@gmail.com" }]
+authors = [{ name = "LakeLogic", email = "hello@lakelogic.io" }]
 license = { text = "Apache-2.0" }
 keywords = [
     "data-contracts",
@@ -362,9 +362,9 @@ lakelogic = "lakelogic.cli.main:app"
 lakelogic-driver = "lakelogic.cli.driver:main"
 
 [project.urls]
-Homepage = "https://www.lakelogic.io"
+Homepage = "https://github.com/LakeLogic/LakeLogic"
+Website = "https://www.lakelogic.io"
 Documentation = "https://docs.lakelogic.io/"
-Source = "https://github.com/LakeLogic/LakeLogic"
 Changelog = "https://github.com/LakeLogic/LakeLogic/blob/main/CHANGELOG.md"
 Issues = "https://github.com/LakeLogic/LakeLogic/issues"
 
@@ -457,7 +457,7 @@ dev = [
 # ---------------------------------------------------------------------------
 [tool.commitizen]
 name            = "cz_conventional_commits"
-version         = "2.9.3"
+version         = "2.9.4"
 version_scheme  = "pep440"
 tag_format      = "v$version"
 update_changelog_on_bump = false
