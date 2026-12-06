@@ -168,3 +168,45 @@ def flush(
         typer.echo(
             "Some logs remain buffered — the endpoint may still be unreachable. Re-run this command once it's back."
         )
+
+
+@observatory_app.command("backfill")
+def backfill(
+    table: str = typer.Option(..., "--table", help="Run-log table (or Delta path for --backend delta)."),
+    environment: str = typer.Option(..., "--env", help="Environment whose runs to import, e.g. dev."),
+    backend: str = typer.Option("spark", "--backend", help="spark | duckdb | sqlite | delta"),
+    database: Optional[str] = typer.Option(None, "--database", help="DuckDB / SQLite file."),
+    since: str = typer.Option("30d", "--since", help="History window, e.g. 30d (default)."),
+    endpoint: Optional[str] = typer.Option(
+        None, "--endpoint", help="Ingest endpoint (default: LAKELOGIC_CLOUD_ENDPOINT)."
+    ),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key (default LAKELOGIC_CLOUD_API_KEY)."),
+) -> None:
+    """Import past runs from the run-log table into the LakeLogic platform.
+
+    Sends only the runs the platform does not hold yet, so it is safe to run again. Imported runs
+    fill history and trends; they open no incidents and send no notifications, except each
+    contract's newest run, which is its current state.
+    """
+    from lakelogic.core.telemetry_replay import backfill as _backfill
+
+    days = since.strip().lower().rstrip("d")
+    if not days.isdigit() or int(days) < 1:
+        raise typer.BadParameter("--since takes a number of days, e.g. 30d.")
+    try:
+        r = _backfill(
+            backend=backend.lower(),
+            table=table,
+            environment=environment,
+            endpoint=endpoint,
+            api_key=api_key,
+            since_days=int(days),
+            database=database,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(
+        f"{r['listed']} runs in the last {days} days; {r['missing']} missing from the platform; "
+        f"{r['sent']} imported ({r['current']} as current state)"
+        + (f"; {r['left']} not sent, run again." if r["left"] else ".")
+    )

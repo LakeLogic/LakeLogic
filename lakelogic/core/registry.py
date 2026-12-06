@@ -475,13 +475,10 @@ def _validate_observatory_config(
         return cfg  # remaining fields don't matter when disabled
 
     # -- Resolve environment variables ------------------------------------
-    import os
+    # The same resolution the run log uses, so the check and the push cannot disagree.
+    from lakelogic.core.observatory_spool import resolve_observatory_config
 
-    for key in ("endpoint", "api_key"):
-        val = cfg.get(key)
-        if isinstance(val, str) and val.startswith("${") and val.endswith("}"):
-            env_var = val[2:-1]
-            cfg[key] = os.environ.get(env_var, "")
+    cfg = resolve_observatory_config(cfg)
 
     # -- endpoint ---------------------------------------------------------
     endpoint = cfg.get("endpoint")

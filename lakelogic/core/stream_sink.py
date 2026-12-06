@@ -655,6 +655,10 @@ class StreamSink:
                 bad_count=result.bad_count,
             )
             self.checkpoint.commit(self.checkpoint_key, ckpt)
+            # A source that confirms delivery to its service (Pub/Sub acknowledgements) does it
+            # only now, after the write and the commit: a crash before this redelivers the batch.
+            if hasattr(self.source, "after_commit"):
+                self.source.after_commit()
 
             summary.batches += 1
             summary.source_count += received
@@ -920,6 +924,229 @@ class KafkaOffsetSource:
             self.consumer.close()
         except Exception:
             pass
+
+
+def _decode_json_message(value: Any, where: str = "") -> Dict[str, Any]:
+    """One message's bytes as an event dict, or an unreadable row the contract quarantines."""
+    try:
+        decoded = json.loads(bytes(value).decode("utf-8")) if isinstance(value, (bytes, bytearray)) else value
+    except Exception as exc:  # noqa: BLE001 - any decode failure is one bad message
+        return _unreadable(f"Message is not valid JSON ({type(exc).__name__})", value, where)
+    if not isinstance(decoded, dict):
+        return _unreadable(f"Message is not a JSON object (got {type(decoded).__name__})", value, where)
+    return decoded
+
+
+class PubSubAckSource:
+    """Google Pub/Sub subscription for StreamSink, without Spark.
+
+    Pub/Sub keeps the position itself: a message stays in the subscription until it is
+    acknowledged. So nothing is acknowledged when it is read; StreamSink calls
+    ``after_commit()`` once a batch is written and committed, and only then are that batch's
+    messages acknowledged. A crash before that redelivers them (at-least-once: use ``merge``).
+    While a batch fills, its messages' ack deadline is extended so they are not redelivered
+    mid-batch. ``drain`` (AvailableNow) stops after ``drain_empty_pulls`` empty pulls in a row:
+    Pub/Sub has no end offset to snapshot. ``subscriber`` is injectable for tests.
+    """
+
+    def __init__(
+        self,
+        subscription: str,
+        *,
+        project: Optional[str] = None,
+        credentials_info: Optional[Dict[str, Any]] = None,
+        max_messages: int = 500,
+        pull_timeout_s: float = 10.0,
+        ack_deadline_s: int = 600,
+        drain_empty_pulls: int = 2,
+        drain: bool = False,
+        subscriber: Any = None,
+    ):
+        if "/" in subscription:
+            self.path = subscription
+        else:
+            if not project:
+                raise ValueError("PubSubAckSource needs project (or a full projects/.../subscriptions/... path)")
+            self.path = f"projects/{project}/subscriptions/{subscription}"
+        self.max_messages = max_messages
+        self.pull_timeout_s = pull_timeout_s
+        self.ack_deadline_s = ack_deadline_s
+        self.drain_empty_pulls = drain_empty_pulls
+        self.drain = drain
+        self._pending: List[str] = []  # read, not yet acknowledged
+        self._acked = 0
+        if subscriber is not None:
+            self.subscriber = subscriber
+        else:  # pragma: no cover - needs google-cloud-pubsub and a project
+            try:
+                from google.cloud import pubsub_v1
+            except ImportError as exc:
+                raise ImportError(
+                    "kind: pubsub without Spark needs google-cloud-pubsub. "
+                    "Install with `pip install 'lakelogic[gcp_messaging]'`."
+                ) from exc
+            creds = None
+            if credentials_info:
+                from google.oauth2 import service_account
+
+                creds = service_account.Credentials.from_service_account_info(credentials_info)
+            self.subscriber = pubsub_v1.SubscriberClient(credentials=creds)
+
+    # Offset-aware protocol: Pub/Sub holds the position, so seek is a no-op and the cursor is
+    # only a running count of acknowledged messages (for the run log), never a skip.
+    def seek(self, cursor: Any) -> None:
+        self._acked = int(cursor.get("acked", 0)) if isinstance(cursor, dict) else 0
+
+    def current_cursor(self) -> Dict[str, int]:
+        return {"acked": self._acked + len(self._pending)}
+
+    def after_commit(self) -> None:
+        ids, self._pending = self._pending, []
+        for i in range(0, len(ids), 1000):  # the service takes at most a few thousand ids a call
+            self.subscriber.acknowledge(request={"subscription": self.path, "ack_ids": ids[i : i + 1000]})
+        self._acked += len(ids)
+
+    def stream(self) -> Iterator[Dict[str, Any]]:
+        empty = 0
+        while True:
+            try:
+                resp = self.subscriber.pull(
+                    request={"subscription": self.path, "max_messages": self.max_messages}, timeout=self.pull_timeout_s
+                )
+            except Exception as exc:  # noqa: BLE001 - narrowed below
+                # An empty subscription answers a pull with DEADLINE_EXCEEDED, not an empty list
+                # (found against real Pub/Sub, 2026-12-05): that is an empty pull, not a failure.
+                if type(exc).__name__ != "DeadlineExceeded":
+                    raise
+                resp = None
+            received = list(getattr(resp, "received_messages", None) or [])
+            if not received:
+                empty += 1
+                if self.drain and empty >= self.drain_empty_pulls:
+                    return
+                continue
+            empty = 0
+            ids = [m.ack_id for m in received]
+            # Held until the batch commits: keep them from being redelivered meanwhile.
+            self.subscriber.modify_ack_deadline(
+                request={"subscription": self.path, "ack_ids": ids, "ack_deadline_seconds": self.ack_deadline_s}
+            )
+            for m in received:
+                self._pending.append(m.ack_id)
+                msg = m.message
+                yield _decode_json_message(msg.data, f" (message {getattr(msg, 'message_id', '?')})")
+
+    def close(self) -> None:  # pragma: no cover - trivial
+        try:
+            self.subscriber.close()
+        except Exception:
+            pass
+
+
+class KinesisShardSource:
+    """Amazon Kinesis data stream for StreamSink, without Spark.
+
+    The cursor is ``{shard_id: last sequence number read}``, committed to LakeLogic's checkpoint
+    after each written batch; a restart reads each shard ``AFTER_SEQUENCE_NUMBER`` of it. A shard
+    with no stored position starts at ``starting_position`` (``earliest`` = TRIM_HORIZON, or
+    ``latest``). ``drain`` (AvailableNow) stops once every shard is caught up
+    (``MillisBehindLatest == 0`` with no records) or closed. Shards are read in the order the
+    service lists them (parents before children after a reshard), round-robin, so order holds
+    within a shard only. ``client`` is injectable for tests.
+    """
+
+    def __init__(
+        self,
+        stream: str,
+        *,
+        region: Optional[str] = None,
+        starting_position: str = "earliest",
+        role_arn: Optional[str] = None,
+        access_key_id: Optional[str] = None,
+        secret_access_key: Optional[str] = None,
+        limit: int = 1000,
+        idle_sleep_s: float = 1.0,
+        drain: bool = False,
+        client: Any = None,
+    ):
+        self.stream_name = stream
+        self.starting_position = "LATEST" if str(starting_position).lower() == "latest" else "TRIM_HORIZON"
+        self.limit = limit
+        self.idle_sleep_s = idle_sleep_s
+        self.drain = drain
+        self._positions: Dict[str, str] = {}
+        if client is not None:
+            self.client = client
+        else:  # pragma: no cover - needs boto3 and AWS
+            try:
+                import boto3
+            except ImportError as exc:
+                raise ImportError(
+                    "kind: kinesis without Spark needs boto3. Install with `pip install 'lakelogic[aws_messaging]'`."
+                ) from exc
+            kw: Dict[str, Any] = {"region_name": region}
+            if role_arn:
+                creds = boto3.client("sts", region_name=region).assume_role(
+                    RoleArn=role_arn, RoleSessionName="lakelogic-stream"
+                )["Credentials"]
+                kw.update(
+                    aws_access_key_id=creds["AccessKeyId"],
+                    aws_secret_access_key=creds["SecretAccessKey"],
+                    aws_session_token=creds["SessionToken"],
+                )
+            elif access_key_id:
+                kw.update(aws_access_key_id=access_key_id, aws_secret_access_key=secret_access_key)
+            self.client = boto3.client("kinesis", **kw)
+
+    def seek(self, cursor: Optional[Dict[str, str]]) -> None:
+        self._positions = {str(k): str(v) for k, v in (cursor or {}).items()}
+
+    def current_cursor(self) -> Dict[str, str]:
+        return dict(self._positions)
+
+    def _shards(self) -> List[str]:
+        out: List[str] = []
+        kw: Dict[str, Any] = {"StreamName": self.stream_name}
+        while True:
+            resp = self.client.list_shards(**kw)
+            out.extend(s["ShardId"] for s in resp.get("Shards", []))
+            token = resp.get("NextToken")
+            if not token:
+                return out
+            kw = {"NextToken": token}  # the service refuses StreamName beside NextToken
+
+    def _iterator(self, shard: str) -> Optional[str]:
+        seq = self._positions.get(shard)
+        kw: Dict[str, Any] = {"StreamName": self.stream_name, "ShardId": shard}
+        if seq:
+            kw.update(ShardIteratorType="AFTER_SEQUENCE_NUMBER", StartingSequenceNumber=seq)
+        else:
+            kw["ShardIteratorType"] = self.starting_position
+        return self.client.get_shard_iterator(**kw).get("ShardIterator")
+
+    def stream(self) -> Iterator[Dict[str, Any]]:
+        iters: Dict[str, Optional[str]] = {s: self._iterator(s) for s in self._shards()}
+        while True:
+            live = {s: it for s, it in iters.items() if it}
+            if not live:
+                return  # every shard closed and read to its end
+            caught_up = True
+            for shard, it in live.items():
+                resp = self.client.get_records(ShardIterator=it, Limit=self.limit)
+                records = resp.get("Records", [])
+                iters[shard] = resp.get("NextShardIterator")
+                for r in records:
+                    self._positions[shard] = r["SequenceNumber"]
+                    yield _decode_json_message(r["Data"], f" (shard {shard}, sequence {r['SequenceNumber']})")
+                if records or int(resp.get("MillisBehindLatest", 0) or 0) > 0:
+                    caught_up = False
+            if self.drain and caught_up:
+                return
+            if caught_up:
+                time.sleep(self.idle_sleep_s)  # continuous: nothing new; respect the per-shard read limit
+
+    def close(self) -> None:  # pragma: no cover - trivial
+        pass
 
 
 def _confluent_available() -> bool:

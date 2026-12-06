@@ -352,7 +352,7 @@ def test_kinesis_settings_take_secrets_from_the_environment_only(monkeypatch):
     }
 
 
-def test_kinesis_says_plainly_it_needs_spark_on_databricks():
+def test_kinesis_is_a_cloud_stream_kind():
     from lakelogic.core import processor as p
 
     assert "kinesis" in p.CLOUD_STREAM_KINDS

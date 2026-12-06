@@ -12,7 +12,7 @@ resumability model that the current `fetch_size` path lacks.
 ### Implementation status
 
 **Stream kinds a contract can declare** (`source.type: stream` + `options.kind`, 2026-10-27):
-`eventhubs` and `kafka` (any engine), `kinesis` and `pubsub` (Spark on Databricks only, its built-in sources),
+`eventhubs` and `kafka` (any engine), `kinesis` and `pubsub` (Spark on Databricks via its built-in sources; Polars / DuckDB via a Python reader — Pub/Sub acknowledged after each committed batch, Kinesis sequence numbers per shard in the checkpoint),
 `files` (a landing folder, each new file once: Auto Loader on Databricks, Spark's file stream
 elsewhere, an incremental folder read on Polars/DuckDB), `delta` and `iceberg` (a table read by
 position: Silver over a streaming Bronze). Spark runs go through `SparkStreamSink`: one run id per

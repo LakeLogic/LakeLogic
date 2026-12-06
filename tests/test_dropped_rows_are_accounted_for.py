@@ -159,11 +159,11 @@ def test_the_telemetry_payload_carries_the_drop_counts():
     free-form dict on both ends, so this reaches the platform without needing a
     migration first.
     """
-    payload_block = re.search(r"payload = \{(.*?)\n                \}", SOURCE, re.S)
-    assert payload_block, "could not locate the telemetry payload"
-    body = payload_block.group(1)
-    for key in ('"rows_dropped"', '"rows_deduplicated"', '"rows_filtered"'):
-        assert key in body, f"{key} is not sent to the platform"
+    from lakelogic.core.run_log import build_observatory_payload
+
+    report = {"counts": {"source": 10, "good": 6, "pre_transform_dropped": 2, "deduplicated": 1, "filtered": 1}}
+    meta = build_observatory_payload(report, None, "success", {})["metadata"]
+    assert (meta["rows_dropped"], meta["rows_deduplicated"], meta["rows_filtered"]) == (2, 1, 1)
 
 
 # ── build provenance ─────────────────────────────────────────────────────────

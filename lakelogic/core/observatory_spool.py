@@ -67,6 +67,25 @@ _DEFAULT_TIMEOUT = 3.0
 DEFAULT_CLOUD_ENDPOINT = "https://api.lakelogic.io/api/v1/operations/run-logs/ingest"
 ENV_API_KEY = "LAKELOGIC_CLOUD_API_KEY"
 ENV_ENDPOINT = "LAKELOGIC_CLOUD_ENDPOINT"
+# Names used before 2.9.4. Still read, with a warning, so delivered projects keep working.
+LEGACY_ENV = {ENV_ENDPOINT: "LAKELOGIC_OBSERVATORY_ENDPOINT", ENV_API_KEY: "LAKELOGIC_API_KEY"}
+_warned_legacy: set = set()
+
+
+def cloud_env(name: str) -> Optional[str]:
+    """The one lookup for LAKELOGIC_CLOUD_ENDPOINT / LAKELOGIC_CLOUD_API_KEY, falling back to
+    the deprecated name. Every reader (spool, registry check, rule check, CLI) uses this."""
+    val = (os.getenv(name) or "").strip()
+    if val:
+        return val
+    old = LEGACY_ENV.get(name)
+    legacy = (os.getenv(old) or "").strip() if old else ""
+    if legacy:
+        if old not in _warned_legacy:
+            _warned_legacy.add(old)
+            logger.warning(f"{old} is deprecated; set {name} instead.")
+        return legacy
+    return None
 
 _ENV_REF = re.compile(r"\$\{(\w+)\}")
 
@@ -75,7 +94,14 @@ def _interpolate_env(value: str) -> str:
     """Expand ``${VAR}`` references from the environment. An unset var expands to
     empty, so a committed ``api_key: ${LAKELOGIC_CLOUD_API_KEY}`` is inert (and
     safe) until the env var is present — keeping secrets out of git."""
-    return _ENV_REF.sub(lambda m: os.getenv(m.group(1), ""), value)
+    def _one(m: "re.Match[str]") -> str:
+        var = m.group(1)
+        for new, old in LEGACY_ENV.items():
+            if var in (new, old):
+                return cloud_env(new) or ""
+        return os.getenv(var, "")
+
+    return _ENV_REF.sub(_one, value)
 
 
 def resolve_observatory_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -99,16 +125,16 @@ def resolve_observatory_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     # Track provenance: was the KEY supplied by env (the convenience path) rather
     # than declared in YAML? That's what distinguishes a frictionless connection.
     key_from_env = False
-    env_key = os.getenv(ENV_API_KEY)
+    env_key = cloud_env(ENV_API_KEY)
     if not cfg.get("api_key") and env_key:
-        cfg["api_key"] = env_key.strip()
+        cfg["api_key"] = env_key
         key_from_env = True
 
     endpoint_from_env = False
     if not cfg.get("endpoint"):
-        env_ep = os.getenv(ENV_ENDPOINT)
+        env_ep = cloud_env(ENV_ENDPOINT)
         if env_ep:
-            cfg["endpoint"] = env_ep.strip()
+            cfg["endpoint"] = env_ep
             endpoint_from_env = True
         elif cfg.get("api_key"):
             cfg["endpoint"] = DEFAULT_CLOUD_ENDPOINT

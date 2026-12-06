@@ -2529,6 +2529,232 @@ def emit_slo_report(
     return accepted
 
 
+def build_observatory_payload(
+    report: Dict[str, Any], contract: Any, status: str, observatory_cfg: Dict[str, Any]
+) -> Dict[str, Any]:
+    """The ``POST /run-logs/ingest`` payload for one run report.
+
+    One builder for the live send and the replay from the run-log table
+    (``telemetry_replay``), so an imported run carries exactly what a live one would.
+    ``contract`` may be None on replay: the rule counts, per-rule results and the contract
+    fingerprint are then omitted (not reported), never zeroed.
+    """
+    # ── Map engine report → RunLogIngest schema ──────────────
+    _counts = report.get("counts") or {}
+    _counts_good = _counts.get("good") or report.get("counts_good", 0) or 0
+    _counts_source = _counts.get("source") or report.get("counts_source", 0) or 0
+    _counts_quarantined = _counts.get("quarantined") or report.get("counts_quarantined", 0) or 0
+    _counts_total = _counts.get("total") or report.get("counts_total", 0) or 0
+
+    _quality_score = float(_counts_good) / float(_counts_source) if _counts_source > 0 else 1.0
+
+    # Rule attribution: which rules failed and how often. Built from the
+    # rule-annotation columns only — name, SQL, category, count. Failing
+    # source rows are never captured or transmitted. The payload field is
+    # named `quarantined_rows` for wire compatibility; it holds no rows.
+    #
+    # Sent by DEFAULT. It used to be gated behind `include_quarantine_sample`,
+    # whose name implied it carried records — so it was defaulted off, and the
+    # SaaS's whole failure-attribution path was dead for a default install:
+    # a run reported "150 rows quarantined" with nothing saying which rule.
+    # An explicit `include_quarantine_sample: false` is still honoured for
+    # anyone who set it; the key is deprecated, not removed, because it ships
+    # in existing _domain.yaml files.
+    _raw_failures = report.get("row_rule_failures") or []
+    _opted_out = observatory_cfg.get("include_quarantine_sample") is False
+    _rule_failures = None if _opted_out else (_raw_failures[:50] or None)
+    _rule_failures_truncated = bool(_rule_failures) and len(_raw_failures) > 50
+
+    # Dataset-level rule outcomes carry their own pass/fail.
+    _dataset_rules = report.get("dataset_rules") or []
+    _drift = report.get("schema_drift") or {}
+
+    _rules_evaluated = _rules_passed = _rules_failed = None
+    try:
+        _quality_cfg = getattr(contract, "quality", None)
+        _row_rules = list(getattr(_quality_cfg, "row_rules", None) or []) if _quality_cfg else []
+        _cfg_dataset_rules = (
+            list(getattr(_quality_cfg, "dataset_rules", None) or []) if _quality_cfg else []
+        )
+        _rules_evaluated, _rules_passed, _rules_failed = compute_rule_counts(
+            _row_rules, _cfg_dataset_rules, _dataset_rules, _raw_failures
+        )
+    except Exception:  # pragma: no cover - counts are best-effort, never fatal
+        _rules_evaluated = _rules_passed = _rules_failed = None
+
+    # Per-rule results (#570): every declared rule's own verdict, so the platform
+    # can keep a history per rule — the failures list alone made a passing rule
+    # invisible. Best-effort: absent rather than wrong.
+    _rule_results = _rules_fp = None
+    try:
+        _q = getattr(contract, "quality", None)
+        _rr = list(getattr(_q, "row_rules", None) or []) if _q else []
+        _dr = list(getattr(_q, "dataset_rules", None) or []) if _q else []
+        _checked = (_counts_good + _counts_quarantined) if (_counts_good or _counts_quarantined) else None
+        _rule_results = (
+            build_rule_results(
+                _rr,
+                _dr,
+                _dataset_rules,
+                _raw_failures,
+                _checked,
+                run_failed=(status == "failed" and not _raw_failures and not _counts_good),
+            )
+            or None
+        )
+        _rules_fp = rules_fingerprint(_rr, _dr)
+    except Exception:  # pragma: no cover - never fatal
+        _rule_results = _rules_fp = None
+
+    # Contract version + a schema fingerprint, so the SaaS can correlate
+    # an incident to the contract revision that shipped it (feeds
+    # breaking-change / drift attribution). Fingerprint is best-effort.
+    _contract_version = report.get("contract_version")
+    _contract_fp = None
+    try:
+        import hashlib as _hashlib
+
+        _fields = None
+        _model = getattr(contract, "model", None)
+        if _model is not None:
+            _fields = getattr(_model, "fields", None)
+        if _fields:
+            _sig = ",".join(
+                sorted(f"{getattr(fld, 'name', '')}:{getattr(fld, 'type', '')}" for fld in _fields)
+            )
+            _contract_fp = _hashlib.sha256(f"{_contract_version or ''}|{_sig}".encode("utf-8")).hexdigest()[
+                :16
+            ]
+    except Exception:
+        _contract_fp = None
+
+    payload = {
+        # `contract_name` stays a fallback chain for backward
+        # compatibility: receivers built against it must keep working.
+        "contract_name": report.get("contract") or report.get("dataset"),
+        # ...but the dataset ALSO travels under its own name.
+        #
+        # Collapsing both into `contract_name` meant the receiver was
+        # handed either a display name ("Bronze - RideFlow Rider
+        # Profiles") or a table name ("bronze_rideflow_driver_profiles")
+        # with no way to tell which. A platform matching that string
+        # against its contract catalogue resolved 1 run in 4,219.
+        #
+        # This is the only contract identity an OSS run can supply: a
+        # platform-side contract id cannot cross the boundary, because
+        # LakeLogic runs for people who have no platform account. Sent
+        # alongside domain/system/data_layer, it identifies the contract
+        # by the table the run actually wrote.
+        "dataset": report.get("dataset"),
+        "status": status,
+        "engine": report.get("engine"),
+        "tier": report.get("data_layer"),
+        "started_at": report.get("start_time"),
+        "finished_at": report.get("end_time"),
+        "duration_seconds": report.get("run_duration_seconds"),
+        "rows_input": _counts_source,
+        "rows_valid": _counts_good,
+        "rows_quarantined": _counts_quarantined,
+        "rows_output": _counts_total,
+        "quality_score": round(_quality_score, 6),
+        "error_message": report.get("error_message"),
+        # The platform has carried an `error_traceback` column since its
+        # telemetry carve; nothing ever filled it, because nothing sent it.
+        # Without frames the receiving end can only re-print the message it
+        # was given, which is why triage there could not name a code location.
+        "error_traceback": report.get("error_traceback"),
+        # Deliberately NOT populated. The consumer treats a non-empty
+        # `quarantined_rows` as "the client enumerated its own signals" and
+        # creates one per entry, skipping the aggregate-promotion branch —
+        # the branch that actually understands this emitter's field names and
+        # attaches the run's rows_quarantined. Sending the list here therefore
+        # made attribution WORSE than omitting it. Attribution travels in
+        # metadata.row_rule_failures, which that branch reads.
+        "quarantined_rows": None,
+        "metadata": {
+            "domain": report.get("domain"),
+            "system": report.get("system"),
+            "environment": report.get("environment"),
+            "source_path": report.get("source_path"),
+            "pipeline_run_id": report.get("pipeline_run_id"),
+            "run_id": report.get("run_id"),
+            "slo_json": report.get("slo_json"),
+            "contract_version": _contract_version,
+            "lakelogic_version": report.get("lakelogic_version") or _lakelogic_version(),
+            "contract_fingerprint": _contract_fp,
+            # Rows that left the pipeline WITHOUT being quarantined, and
+            # why. `rows_input` minus `rows_output` was previously an
+            # unexplained gap on the platform (4,572 in, 3,166 out, 1,406
+            # unaccounted), which reads as data loss even when a declared
+            # `deduplicate:` is doing its job. Sent under metadata rather
+            # than as top-level fields because the receiver validates and
+            # DISCARDS undeclared top-level keys — the same way it silently
+            # dropped `error_traceback` until its DTO learned the name.
+            # `deduplicated`/`filtered` are None when several declared
+            # operations could have removed the rows: not measured, not zero.
+            # True when the run succeeded having read nothing. The status
+            # stays "success" (closed enum + emit_on filtering), so this
+            # is how a consumer tells "processed everything" apart from
+            # "there was nothing to process".
+            "no_source_rows": bool(report.get("no_source_rows")),
+            "rows_dropped": _counts.get("pre_transform_dropped"),
+            "rows_deduplicated": _counts.get("deduplicated"),
+            "rows_filtered": _counts.get("filtered"),
+            # Rows whose dedup key was blank (any key column null). They are
+            # never collapsed: kept or quarantined per `blank_keys`, and
+            # already counted there. None = no dedup ran / not measured.
+            "rows_blank_dedup_key": _counts.get("dedup_blank_keys"),
+            # Attribution under its own name — what the SaaS's per-rule
+            # strategy actually looks for. Same list as `quarantined_rows`.
+            "row_rule_failures": _rule_failures,
+            "row_rule_failures_truncated": _rule_failures_truncated,
+            # Field NAMES only: {missing_fields, unknown_fields, policy,
+            # evolution}. The report has carried this all along and the
+            # emitter simply never mapped it, so the SaaS's schema-drift
+            # path could never fire.
+            "schema_drift": _drift or None,
+            # The SAME drift, flattened. The consumer reads it two ways:
+            # the run-detail failure list wants schema_drift.{missing,unknown}
+            # while the rollups and schema-issue count read these flat keys.
+            # Sending one shape leaves half the surfaces blind.
+            "missing_fields": (_drift.get("missing_fields") or None) if _drift else None,
+            "unknown_fields": (_drift.get("unknown_fields") or None) if _drift else None,
+            # Full results, not just the failures: consumers count
+            # `passed is False` themselves, so a failures-only list would
+            # read as "no dataset rules ran".
+            "dataset_rules": _dataset_rules or None,
+            # One measurement record per rule (#570), its format version, and a
+            # fingerprint of the rules evaluated (a change marks "rules changed").
+            "rule_results": _rule_results,
+            "rules_fingerprint": _rules_fp,
+            "measurement_version": MEASUREMENT_VERSION,
+        },
+        # Cost observability
+        "estimated_cost": report.get("estimated_cost"),
+        "cost_currency": report.get("cost_currency"),
+        "cost_confidence": report.get("cost_confidence"),
+    }
+
+    # Omitted, not zeroed, when the rules could not be counted: the SaaS
+    # renders an absent count as "not reported" but a 0 as a measurement. Without the
+    # contract (a replay) the declared rules are unknown, so the counts would be partial.
+    if contract is None:
+        _rules_evaluated = None
+        payload["metadata"]["rule_results"] = None
+        payload["metadata"]["rules_fingerprint"] = None
+    if _rules_evaluated is not None:
+        payload["rules_evaluated"] = _rules_evaluated
+        payload["rules_passed"] = _rules_passed
+        payload["rules_failed"] = _rules_failed
+
+
+    # The Core run id doubles as the platform's idempotency key, so a run delivered live and
+    # later found by the replay is recognised as the same run, never stored twice.
+    if report.get("run_id"):
+        payload["source_run_id"] = str(report["run_id"])
+    return payload
+
+
 def write_run_log(
     report: Dict[str, Any],
     contract,
@@ -2736,208 +2962,7 @@ def write_run_log(
                 if api_key:
                     headers["X-API-Key"] = api_key
 
-                # ── Map engine report → RunLogIngest schema ──────────────
-                _counts = report.get("counts") or {}
-                _counts_good = _counts.get("good") or report.get("counts_good", 0) or 0
-                _counts_source = _counts.get("source") or report.get("counts_source", 0) or 0
-                _counts_quarantined = _counts.get("quarantined") or report.get("counts_quarantined", 0) or 0
-                _counts_total = _counts.get("total") or report.get("counts_total", 0) or 0
-
-                _quality_score = float(_counts_good) / float(_counts_source) if _counts_source > 0 else 1.0
-
-                # Rule attribution: which rules failed and how often. Built from the
-                # rule-annotation columns only — name, SQL, category, count. Failing
-                # source rows are never captured or transmitted. The payload field is
-                # named `quarantined_rows` for wire compatibility; it holds no rows.
-                #
-                # Sent by DEFAULT. It used to be gated behind `include_quarantine_sample`,
-                # whose name implied it carried records — so it was defaulted off, and the
-                # SaaS's whole failure-attribution path was dead for a default install:
-                # a run reported "150 rows quarantined" with nothing saying which rule.
-                # An explicit `include_quarantine_sample: false` is still honoured for
-                # anyone who set it; the key is deprecated, not removed, because it ships
-                # in existing _domain.yaml files.
-                _raw_failures = report.get("row_rule_failures") or []
-                _opted_out = observatory_cfg.get("include_quarantine_sample") is False
-                _rule_failures = None if _opted_out else (_raw_failures[:50] or None)
-                _rule_failures_truncated = bool(_rule_failures) and len(_raw_failures) > 50
-
-                # Dataset-level rule outcomes carry their own pass/fail.
-                _dataset_rules = report.get("dataset_rules") or []
-                _drift = report.get("schema_drift") or {}
-
-                _rules_evaluated = _rules_passed = _rules_failed = None
-                try:
-                    _quality_cfg = getattr(contract, "quality", None)
-                    _row_rules = list(getattr(_quality_cfg, "row_rules", None) or []) if _quality_cfg else []
-                    _cfg_dataset_rules = (
-                        list(getattr(_quality_cfg, "dataset_rules", None) or []) if _quality_cfg else []
-                    )
-                    _rules_evaluated, _rules_passed, _rules_failed = compute_rule_counts(
-                        _row_rules, _cfg_dataset_rules, _dataset_rules, _raw_failures
-                    )
-                except Exception:  # pragma: no cover - counts are best-effort, never fatal
-                    _rules_evaluated = _rules_passed = _rules_failed = None
-
-                # Per-rule results (#570): every declared rule's own verdict, so the platform
-                # can keep a history per rule — the failures list alone made a passing rule
-                # invisible. Best-effort: absent rather than wrong.
-                _rule_results = _rules_fp = None
-                try:
-                    _q = getattr(contract, "quality", None)
-                    _rr = list(getattr(_q, "row_rules", None) or []) if _q else []
-                    _dr = list(getattr(_q, "dataset_rules", None) or []) if _q else []
-                    _checked = (_counts_good + _counts_quarantined) if (_counts_good or _counts_quarantined) else None
-                    _rule_results = (
-                        build_rule_results(
-                            _rr,
-                            _dr,
-                            _dataset_rules,
-                            _raw_failures,
-                            _checked,
-                            run_failed=(status == "failed" and not _raw_failures and not _counts_good),
-                        )
-                        or None
-                    )
-                    _rules_fp = rules_fingerprint(_rr, _dr)
-                except Exception:  # pragma: no cover - never fatal
-                    _rule_results = _rules_fp = None
-
-                # Contract version + a schema fingerprint, so the SaaS can correlate
-                # an incident to the contract revision that shipped it (feeds
-                # breaking-change / drift attribution). Fingerprint is best-effort.
-                _contract_version = report.get("contract_version")
-                _contract_fp = None
-                try:
-                    import hashlib as _hashlib
-
-                    _fields = None
-                    _model = getattr(contract, "model", None)
-                    if _model is not None:
-                        _fields = getattr(_model, "fields", None)
-                    if _fields:
-                        _sig = ",".join(
-                            sorted(f"{getattr(fld, 'name', '')}:{getattr(fld, 'type', '')}" for fld in _fields)
-                        )
-                        _contract_fp = _hashlib.sha256(f"{_contract_version or ''}|{_sig}".encode("utf-8")).hexdigest()[
-                            :16
-                        ]
-                except Exception:
-                    _contract_fp = None
-
-                payload = {
-                    # `contract_name` stays a fallback chain for backward
-                    # compatibility: receivers built against it must keep working.
-                    "contract_name": report.get("contract") or report.get("dataset"),
-                    # ...but the dataset ALSO travels under its own name.
-                    #
-                    # Collapsing both into `contract_name` meant the receiver was
-                    # handed either a display name ("Bronze - RideFlow Rider
-                    # Profiles") or a table name ("bronze_rideflow_driver_profiles")
-                    # with no way to tell which. A platform matching that string
-                    # against its contract catalogue resolved 1 run in 4,219.
-                    #
-                    # This is the only contract identity an OSS run can supply: a
-                    # platform-side contract id cannot cross the boundary, because
-                    # LakeLogic runs for people who have no platform account. Sent
-                    # alongside domain/system/data_layer, it identifies the contract
-                    # by the table the run actually wrote.
-                    "dataset": report.get("dataset"),
-                    "status": status,
-                    "engine": report.get("engine"),
-                    "tier": report.get("data_layer"),
-                    "started_at": report.get("start_time"),
-                    "finished_at": report.get("end_time"),
-                    "duration_seconds": report.get("run_duration_seconds"),
-                    "rows_input": _counts_source,
-                    "rows_valid": _counts_good,
-                    "rows_quarantined": _counts_quarantined,
-                    "rows_output": _counts_total,
-                    "quality_score": round(_quality_score, 6),
-                    "error_message": report.get("error_message"),
-                    # The platform has carried an `error_traceback` column since its
-                    # telemetry carve; nothing ever filled it, because nothing sent it.
-                    # Without frames the receiving end can only re-print the message it
-                    # was given, which is why triage there could not name a code location.
-                    "error_traceback": report.get("error_traceback"),
-                    # Deliberately NOT populated. The consumer treats a non-empty
-                    # `quarantined_rows` as "the client enumerated its own signals" and
-                    # creates one per entry, skipping the aggregate-promotion branch —
-                    # the branch that actually understands this emitter's field names and
-                    # attaches the run's rows_quarantined. Sending the list here therefore
-                    # made attribution WORSE than omitting it. Attribution travels in
-                    # metadata.row_rule_failures, which that branch reads.
-                    "quarantined_rows": None,
-                    "metadata": {
-                        "domain": report.get("domain"),
-                        "system": report.get("system"),
-                        "environment": report.get("environment"),
-                        "source_path": report.get("source_path"),
-                        "pipeline_run_id": report.get("pipeline_run_id"),
-                        "run_id": report.get("run_id"),
-                        "slo_json": report.get("slo_json"),
-                        "contract_version": _contract_version,
-                        "lakelogic_version": report.get("lakelogic_version") or _lakelogic_version(),
-                        "contract_fingerprint": _contract_fp,
-                        # Rows that left the pipeline WITHOUT being quarantined, and
-                        # why. `rows_input` minus `rows_output` was previously an
-                        # unexplained gap on the platform (4,572 in, 3,166 out, 1,406
-                        # unaccounted), which reads as data loss even when a declared
-                        # `deduplicate:` is doing its job. Sent under metadata rather
-                        # than as top-level fields because the receiver validates and
-                        # DISCARDS undeclared top-level keys — the same way it silently
-                        # dropped `error_traceback` until its DTO learned the name.
-                        # `deduplicated`/`filtered` are None when several declared
-                        # operations could have removed the rows: not measured, not zero.
-                        # True when the run succeeded having read nothing. The status
-                        # stays "success" (closed enum + emit_on filtering), so this
-                        # is how a consumer tells "processed everything" apart from
-                        # "there was nothing to process".
-                        "no_source_rows": bool(report.get("no_source_rows")),
-                        "rows_dropped": _counts.get("pre_transform_dropped"),
-                        "rows_deduplicated": _counts.get("deduplicated"),
-                        "rows_filtered": _counts.get("filtered"),
-                        # Rows whose dedup key was blank (any key column null). They are
-                        # never collapsed: kept or quarantined per `blank_keys`, and
-                        # already counted there. None = no dedup ran / not measured.
-                        "rows_blank_dedup_key": _counts.get("dedup_blank_keys"),
-                        # Attribution under its own name — what the SaaS's per-rule
-                        # strategy actually looks for. Same list as `quarantined_rows`.
-                        "row_rule_failures": _rule_failures,
-                        "row_rule_failures_truncated": _rule_failures_truncated,
-                        # Field NAMES only: {missing_fields, unknown_fields, policy,
-                        # evolution}. The report has carried this all along and the
-                        # emitter simply never mapped it, so the SaaS's schema-drift
-                        # path could never fire.
-                        "schema_drift": _drift or None,
-                        # The SAME drift, flattened. The consumer reads it two ways:
-                        # the run-detail failure list wants schema_drift.{missing,unknown}
-                        # while the rollups and schema-issue count read these flat keys.
-                        # Sending one shape leaves half the surfaces blind.
-                        "missing_fields": (_drift.get("missing_fields") or None) if _drift else None,
-                        "unknown_fields": (_drift.get("unknown_fields") or None) if _drift else None,
-                        # Full results, not just the failures: consumers count
-                        # `passed is False` themselves, so a failures-only list would
-                        # read as "no dataset rules ran".
-                        "dataset_rules": _dataset_rules or None,
-                        # One measurement record per rule (#570), its format version, and a
-                        # fingerprint of the rules evaluated (a change marks "rules changed").
-                        "rule_results": _rule_results,
-                        "rules_fingerprint": _rules_fp,
-                        "measurement_version": MEASUREMENT_VERSION,
-                    },
-                    # Cost observability
-                    "estimated_cost": report.get("estimated_cost"),
-                    "cost_currency": report.get("cost_currency"),
-                    "cost_confidence": report.get("cost_confidence"),
-                }
-
-                # Omitted, not zeroed, when the rules could not be counted: the SaaS
-                # renders an absent count as "not reported" but a 0 as a measurement.
-                if _rules_evaluated is not None:
-                    payload["rules_evaluated"] = _rules_evaluated
-                    payload["rules_passed"] = _rules_passed
-                    payload["rules_failed"] = _rules_failed
+                payload = build_observatory_payload(report, contract, status, observatory_cfg)
 
                 logger.info(f"📡 [3/5] Posting to {endpoint} (contract={payload['contract_name']})")
 
@@ -2979,6 +3004,16 @@ def write_run_log(
                 f"📡 [SKIP] Push skipped: endpoint={bool(endpoint)}, "
                 f"env_match={is_target_env}, layer_match={is_target_layer}, status_match={is_target_status}"
             )
+
+        # Telemetry replay: send what the platform lacks from the run-log table (once per
+        # process, bounded). Recovers runs lost to an outage and imports history.
+        if endpoint and is_target_env:
+            from .telemetry_replay import catch_up_once
+
+            _replay_headers = {"Content-Type": "application/json"}
+            if observatory_cfg.get("api_key"):
+                _replay_headers["X-API-Key"] = observatory_cfg["api_key"]
+            catch_up_once(contract, engine_name, observatory_cfg, endpoint, _replay_headers, current_env)
     else:
         logger.info(
             f"📡 [SKIP] Observatory disabled or not configured: "

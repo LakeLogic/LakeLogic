@@ -41,7 +41,7 @@ KAFKA_STREAM_KINDS = frozenset({"kafka", "eventhubs"})
 TABLE_STREAM_KINDS = frozenset({"delta", "iceberg"})
 #: A landing folder read as a stream: each new file once (Auto Loader on Databricks).
 FILE_STREAM_KINDS = frozenset({"files"})
-#: A cloud event service read through Databricks' built-in source (Spark on Databricks only).
+#: A cloud event service: Databricks' built-in source on Spark, a Python reader on Polars / DuckDB.
 CLOUD_STREAM_KINDS = frozenset({"kinesis", "pubsub"})
 
 
@@ -414,6 +414,7 @@ def _kinesis_stream_settings(source: Any) -> Dict[str, Any]:
         "checkpoint": o.get("checkpoint"),
         "trigger": str(o.get("trigger") or "available_now"),
         "processing_time": o.get("processing_time"),
+        "batch_size": int(o.get("batch_size") or 1000),
         "auth": auth,
     }
 
@@ -437,6 +438,7 @@ def _pubsub_stream_settings(source: Any) -> Dict[str, Any]:
     if not project:
         raise ValueError("kind: pubsub needs source.options.project")
     auth: Dict[str, str] = {}
+    info: Optional[Dict[str, Any]] = None
     raw = _env_secret(o, "credentials_json")
     if raw:
         try:
@@ -446,6 +448,7 @@ def _pubsub_stream_settings(source: Any) -> Dict[str, Any]:
         missing = [k for k in ("client_id", "client_email", "private_key", "private_key_id") if not key.get(k)]
         if missing:
             raise ValueError(f"source.options.credentials_json: the key has no {', '.join(missing)}")
+        info = key
         auth = {
             "clientId": key["client_id"],
             "clientEmail": key["client_email"],
@@ -460,7 +463,10 @@ def _pubsub_stream_settings(source: Any) -> Dict[str, Any]:
         "checkpoint": o.get("checkpoint"),
         "trigger": str(o.get("trigger") or "available_now"),
         "processing_time": o.get("processing_time"),
+        "batch_size": int(o.get("batch_size") or 1000),
         "auth": auth,
+        # The whole key, for the Python reader (Polars / DuckDB); Spark takes ``auth``.
+        "credentials_info": info,
     }
 
 
@@ -3502,10 +3508,8 @@ class DataProcessor:
         # ── a cloud event service (Amazon Kinesis, Google Pub/Sub): Databricks' built-in source ──
         if _stream_kind(self.contract.source) in CLOUD_STREAM_KINDS:
             if self.engine_name != "spark":
-                raise ValueError(
-                    f"kind: {_stream_kind(self.contract.source)} streams run on Spark on Databricks; "
-                    f"the {self.engine_name} engine cannot read it (use Kafka, e.g. AWS MSK, elsewhere)"
-                )
+                # Polars / DuckDB: a Python reader through StreamSink, position in LakeLogic's checkpoint.
+                return self._run_cloud_stream_python()
             return self._run_cloud_stream_source()
         # ── a landing folder read as a stream (each new file once) ──
         if _stream_kind(self.contract.source) in FILE_STREAM_KINDS:
@@ -9082,6 +9086,68 @@ class DataProcessor:
             "good_count": sum(b.good_count for b in sink.batches),
             "bad_count": sum(b.bad_count for b in sink.batches),
             "superseded_count": sum(b.superseded_count for b in sink.batches),
+        }
+        logger.info(f"stream source: {summary}")
+        self._write_stream_run_log(summary)
+        result = ValidationResult(self._empty_frame(), self._empty_frame())
+        result.stream_summary = summary
+        return result
+
+    def _run_cloud_stream_python(self) -> "ValidationResult":
+        """Drain a Pub/Sub subscription or a Kinesis stream without Spark (Polars / DuckDB).
+
+        ``StreamSink`` validates and writes each micro-batch, then commits: Pub/Sub messages are
+        acknowledged only after that commit (an unacknowledged message is redelivered); Kinesis
+        keeps each shard's last sequence number in the checkpoint. At-least-once, like Kafka.
+        """
+        from lakelogic.core.stream_sink import KinesisShardSource, PubSubAckSource, StreamSink, checkpoint_store_for
+
+        kind = _stream_kind(self.contract.source)
+        if kind == "pubsub":
+            cfg = _pubsub_stream_settings(self.contract.source)
+            fallback = cfg["subscription"]
+            source: Any = PubSubAckSource(
+                cfg["subscription"], project=cfg["project"], credentials_info=cfg["credentials_info"]
+            )
+            logger.info(f"stream source: pubsub subscription '{cfg['subscription']}' in {cfg['project']}")
+        else:
+            cfg = _kinesis_stream_settings(self.contract.source)
+            fallback = cfg["stream"]
+            a = cfg["auth"]
+            source = KinesisShardSource(
+                cfg["stream"],
+                region=cfg["region"],
+                starting_position=cfg["starting_position"],
+                role_arn=a.get("roleArn"),
+                access_key_id=a.get("awsAccessKey"),
+                secret_access_key=a.get("awsSecretKey"),
+            )
+            logger.info(f"stream source: kinesis stream '{cfg['stream']}' in {cfg['region']}")
+        name = self.contract.dataset or getattr(getattr(self.contract, "info", None), "title", None) or fallback
+        base = Path(getattr(self, "_explicit_contract_path", None) or ".").resolve()
+        base = base.parent if base.suffix else base
+        _root = os.environ.get("LAKELOGIC_CHECKPOINT_ROOT", "").rstrip("/")
+        checkpoint = str(cfg["checkpoint"] or (f"{_root}/{name}" if _root else base / "_checkpoints" / str(name)))
+        if "://" not in checkpoint:
+            checkpoint = checkpoint if checkpoint.endswith((".sqlite", ".db")) else checkpoint + ".sqlite"
+            Path(checkpoint).parent.mkdir(parents=True, exist_ok=True)
+        continuous = cfg["trigger"] in ("continuous", "processing_time")
+        sink = StreamSink(
+            source=source,
+            engine=self.engine_name,
+            processor=self,
+            checkpoint=checkpoint_store_for(checkpoint),
+            checkpoint_key=f"stream::{name}",
+            batch_size=cfg["batch_size"],
+        )
+        s = sink.run("continuous" if continuous else "available_now")
+        summary = {
+            "batches": s.batches,
+            "source_count": s.source_count,
+            "good_count": s.good_count,
+            "bad_count": s.bad_count,
+            "superseded_count": s.superseded_count,
+            "cursor": s.cursor,
         }
         logger.info(f"stream source: {summary}")
         self._write_stream_run_log(summary)

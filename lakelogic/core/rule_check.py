@@ -619,7 +619,7 @@ def check_contract(
 
     ``table`` is the table to read (``catalog.schema.table``; on Fabric ``schema.table``);
     default: the contract's ``info.table_name``. Pass a Spark session, a DuckDB connection or
-    any ``executor``. With ``endpoint`` (or env ``LAKELOGIC_OBSERVATORY_ENDPOINT``) the result is
+    any ``executor``. With ``endpoint`` (or env ``LAKELOGIC_CLOUD_ENDPOINT``) the result is
     sent to LakeLogic as ``source: client``; nothing but counts leaves the table.
 
     With ``results_table`` (or env ``LAKELOGIC_QUALITY_CHECKS_TABLE``) the same per-rule rows are
@@ -744,8 +744,10 @@ def check_contract(
         to_version=version,
         table_id=state["table_id"],
     )
-    endpoint = endpoint or os.environ.get("LAKELOGIC_OBSERVATORY_ENDPOINT")
-    api_key = api_key or os.environ.get("LAKELOGIC_API_KEY")
+    from lakelogic.core.observatory_spool import ENV_API_KEY, ENV_ENDPOINT, cloud_env
+
+    endpoint = endpoint or cloud_env(ENV_ENDPOINT)
+    api_key = api_key or cloud_env(ENV_API_KEY)
     sent = send(payload, endpoint, api_key) if endpoint else False
     # Remember this check (the client's ``lakelogic_quality_checks``, or the platform's store).
     written, write_error = None, None

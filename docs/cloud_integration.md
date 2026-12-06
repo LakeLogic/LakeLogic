@@ -80,8 +80,8 @@ The RideFlow Marketplace domain currently uses:
 observatory:
   enabled: false
   environments: [dev, prod, staging, local, local_polars]
-  endpoint: "${LAKELOGIC_OBSERVATORY_ENDPOINT}"
-  api_key: "${LAKELOGIC_API_KEY}"
+  endpoint: "${LAKELOGIC_CLOUD_ENDPOINT}"
+  api_key: "${LAKELOGIC_CLOUD_API_KEY}"
   emit_on: [success, partial, failed]
 ```
 
@@ -92,8 +92,8 @@ This is disabled deliberately in the reference repository. To connect it:
 3. Restrict `environments`, `layers`, and `emit_on` if required.
 
 ```bash
-export LAKELOGIC_OBSERVATORY_ENDPOINT="https://api.lakelogic.io/api/v1/operations/run-logs/ingest"
-export LAKELOGIC_API_KEY="llc_sk_your_key"
+export LAKELOGIC_CLOUD_ENDPOINT="https://api.lakelogic.io/api/v1/operations/run-logs/ingest"
+export LAKELOGIC_CLOUD_API_KEY="llc_sk_your_key"
 ```
 
 The names inside `${...}` are ordinary environment references. A domain may use its existing secret names. The environment-only convenience connection specifically uses `LAKELOGIC_CLOUD_API_KEY` and `LAKELOGIC_CLOUD_ENDPOINT`.
@@ -103,8 +103,8 @@ The names inside `${...}` are ordinary environment references. A domain may use 
 ```yaml
 observatory:
   enabled: true
-  endpoint: "${LAKELOGIC_OBSERVATORY_ENDPOINT}"
-  api_key: "${LAKELOGIC_API_KEY}"
+  endpoint: "${LAKELOGIC_CLOUD_ENDPOINT}"
+  api_key: "${LAKELOGIC_CLOUD_API_KEY}"
   environments: [prod]
   layers: [silver, gold]
   emit_on: [partial, failed]
@@ -170,6 +170,42 @@ LakeLogic Cloud ingest
     |
     +--> retryable failure: remove failure details and buffer metadata locally
 ```
+
+## Telemetry Recovery
+
+Your run-log table is the record of every run, so LakeLogic Cloud catches up from it. You do not
+need the spool to survive an outage.
+
+**After every run**, once per process, LakeLogic reads the last 30 days of the run-log table for
+the current environment, asks LakeLogic Cloud which of those runs it does not hold, and sends them
+(200 runs or 10 seconds per run at most; the rest go on the next run). The same environment,
+layer and `emit_on` filters as a live send apply. A run lost in the middle of an outage is found,
+because the check is by run id.
+
+**Imported runs fill history and do not raise alarms.** Every imported run is stored with its rule
+detail and marked *Imported*. Only each contract's newest run can open an incident; older imports
+never send notifications or start a diagnosis.
+
+**First connection or a long outage:** import history on demand.
+
+```bash
+lakelogic observatory backfill --backend spark --table main.ops.run_log --env prod --since 30d
+```
+
+`--backend` is `spark` (Databricks, Fabric, Glue, Dataproc), `duckdb`, `sqlite` or `delta`; `--database` names the DuckDB or SQLite file. The endpoint and key come
+from `LAKELOGIC_CLOUD_ENDPOINT` and `LAKELOGIC_CLOUD_API_KEY` unless `--endpoint` / `--api-key`
+are given.
+
+Switch the automatic catch-up off with:
+
+```yaml
+observatory:
+  replay:
+    enabled: false
+```
+
+The spool remains the fallback for the one case the table cannot cover: the run-log write itself
+failed.
 
 ## Local and Customer-Managed Run Logs
 

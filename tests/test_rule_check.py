@@ -117,6 +117,7 @@ def test_check_contract_reports_under_the_runs_dataset_name_and_sends(monkeypatc
 def test_without_an_endpoint_nothing_is_sent(monkeypatch):
     import lakelogic.core.rule_check as rc
 
+    monkeypatch.delenv("LAKELOGIC_CLOUD_ENDPOINT", raising=False)
     monkeypatch.delenv("LAKELOGIC_OBSERVATORY_ENDPOINT", raising=False)
     out = rc.check_contract({"info": {"table_name": "drivers"}, **CONTRACT}, duckdb_con=Duck().con)
     assert out["sent"] is False and out["result"]["rows_checked"] == 4
@@ -154,6 +155,7 @@ def test_a_templated_name_reports_under_the_contract_file_stem(tmp_path, monkeyp
 
     import lakelogic.core.rule_check as rc
 
+    monkeypatch.delenv("LAKELOGIC_CLOUD_ENDPOINT", raising=False)
     monkeypatch.delenv("LAKELOGIC_OBSERVATORY_ENDPOINT", raising=False)
     f = tmp_path / "silver_rideflow_driver_profiles_v1.0.yaml"
     f.write_text(yaml.safe_dump({"info": {"table_name": "{silver_layer}_rideflow_driver_profiles"}, **CONTRACT}))
@@ -164,6 +166,7 @@ def test_a_templated_name_reports_under_the_contract_file_stem(tmp_path, monkeyp
 def test_results_land_in_a_local_table_one_row_per_rule(monkeypatch):
     import lakelogic.core.rule_check as rc
 
+    monkeypatch.delenv("LAKELOGIC_CLOUD_ENDPOINT", raising=False)
     monkeypatch.delenv("LAKELOGIC_OBSERVATORY_ENDPOINT", raising=False)
     d = Duck()
     out = rc.check_contract(
