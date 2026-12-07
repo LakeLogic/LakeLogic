@@ -87,6 +87,7 @@ def cloud_env(name: str) -> Optional[str]:
         return legacy
     return None
 
+
 _ENV_REF = re.compile(r"\$\{(\w+)\}")
 
 
@@ -94,6 +95,7 @@ def _interpolate_env(value: str) -> str:
     """Expand ``${VAR}`` references from the environment. An unset var expands to
     empty, so a committed ``api_key: ${LAKELOGIC_CLOUD_API_KEY}`` is inert (and
     safe) until the env var is present — keeping secrets out of git."""
+
     def _one(m: "re.Match[str]") -> str:
         var = m.group(1)
         for new, old in LEGACY_ENV.items():

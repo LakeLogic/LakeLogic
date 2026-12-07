@@ -27,7 +27,9 @@ def check(
         envvar=["LAKELOGIC_CLOUD_ENDPOINT", "LAKELOGIC_OBSERVATORY_ENDPOINT"],
         help="LakeLogic run-log ingest URL. Omitted: print only.",
     ),
-    api_key: Optional[str] = typer.Option(None, "--api-key", envvar=["LAKELOGIC_CLOUD_API_KEY", "LAKELOGIC_API_KEY"], help="LakeLogic API key."),
+    api_key: Optional[str] = typer.Option(
+        None, "--api-key", envvar=["LAKELOGIC_CLOUD_API_KEY", "LAKELOGIC_API_KEY"], help="LakeLogic API key."
+    ),
     environment: Optional[str] = typer.Option(None, "--environment", help="Environment to report (dev, prod…)."),
     dataset: Optional[str] = typer.Option(
         None, "--dataset", help="Dataset name to report under (default: the contract's)."

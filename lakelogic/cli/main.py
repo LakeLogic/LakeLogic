@@ -1976,7 +1976,9 @@ def profile(
         envvar=["LAKELOGIC_CLOUD_ENDPOINT", "LAKELOGIC_OBSERVATORY_ENDPOINT"],
         help="With --contract: send the profile to this LakeLogic run-log ingest URL.",
     ),
-    api_key: Optional[str] = typer.Option(None, "--api-key", envvar=["LAKELOGIC_CLOUD_API_KEY", "LAKELOGIC_API_KEY"], help="LakeLogic API key."),
+    api_key: Optional[str] = typer.Option(
+        None, "--api-key", envvar=["LAKELOGIC_CLOUD_API_KEY", "LAKELOGIC_API_KEY"], help="LakeLogic API key."
+    ),
     environment: Optional[str] = typer.Option(None, "--environment", help="Environment to report (dev, prod...)."),
     table: Optional[str] = typer.Option(
         None, "--table", help="With --contract: the table to profile (default: the contract's info.table_name)."

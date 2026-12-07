@@ -2573,9 +2573,7 @@ def build_observatory_payload(
     try:
         _quality_cfg = getattr(contract, "quality", None)
         _row_rules = list(getattr(_quality_cfg, "row_rules", None) or []) if _quality_cfg else []
-        _cfg_dataset_rules = (
-            list(getattr(_quality_cfg, "dataset_rules", None) or []) if _quality_cfg else []
-        )
+        _cfg_dataset_rules = list(getattr(_quality_cfg, "dataset_rules", None) or []) if _quality_cfg else []
         _rules_evaluated, _rules_passed, _rules_failed = compute_rule_counts(
             _row_rules, _cfg_dataset_rules, _dataset_rules, _raw_failures
         )
@@ -2619,12 +2617,8 @@ def build_observatory_payload(
         if _model is not None:
             _fields = getattr(_model, "fields", None)
         if _fields:
-            _sig = ",".join(
-                sorted(f"{getattr(fld, 'name', '')}:{getattr(fld, 'type', '')}" for fld in _fields)
-            )
-            _contract_fp = _hashlib.sha256(f"{_contract_version or ''}|{_sig}".encode("utf-8")).hexdigest()[
-                :16
-            ]
+            _sig = ",".join(sorted(f"{getattr(fld, 'name', '')}:{getattr(fld, 'type', '')}" for fld in _fields))
+            _contract_fp = _hashlib.sha256(f"{_contract_version or ''}|{_sig}".encode("utf-8")).hexdigest()[:16]
     except Exception:
         _contract_fp = None
 
@@ -2746,7 +2740,6 @@ def build_observatory_payload(
         payload["rules_evaluated"] = _rules_evaluated
         payload["rules_passed"] = _rules_passed
         payload["rules_failed"] = _rules_failed
-
 
     # The Core run id doubles as the platform's idempotency key, so a run delivered live and
     # later found by the replay is recognised as the same run, never stored twice.

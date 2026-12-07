@@ -67,7 +67,9 @@ def test_pubsub_acknowledges_a_batch_only_after_it_is_written(tmp_path):
 def test_pubsub_leaves_a_failed_batch_unacknowledged_so_it_is_redelivered(tmp_path):
     sub = _FakeSubscriber(_msgs(4))
     src = PubSubAckSource("trips", project="p", subscriber=sub, max_messages=2)
-    s = StreamSink(source=src, processor=_Proc(fail_on=1), checkpoint=SQLiteCheckpointStore(tmp_path / "c.sqlite"), batch_size=2)
+    s = StreamSink(
+        source=src, processor=_Proc(fail_on=1), checkpoint=SQLiteCheckpointStore(tmp_path / "c.sqlite"), batch_size=2
+    )
     try:
         s.run("available_now")
     except RuntimeError:
@@ -97,16 +99,22 @@ class _FakeKinesis:
 
     def get_shard_iterator(self, StreamName, ShardId, ShardIteratorType, StartingSequenceNumber=None):
         seqs = [r["SequenceNumber"] for r in self.data[ShardId]]
-        start = 0 if ShardIteratorType == "TRIM_HORIZON" else (
-            seqs.index(StartingSequenceNumber) + 1 if ShardIteratorType == "AFTER_SEQUENCE_NUMBER" else len(seqs))
+        start = (
+            0
+            if ShardIteratorType == "TRIM_HORIZON"
+            else (seqs.index(StartingSequenceNumber) + 1 if ShardIteratorType == "AFTER_SEQUENCE_NUMBER" else len(seqs))
+        )
         return {"ShardIterator": (ShardId, start)}
 
     def get_records(self, ShardIterator, Limit):
         shard, i = ShardIterator
         recs = self.data[shard][i : i + Limit]
         nxt = i + len(recs)
-        return {"Records": recs, "NextShardIterator": (shard, nxt),
-                "MillisBehindLatest": 0 if nxt >= len(self.data[shard]) else 1000}
+        return {
+            "Records": recs,
+            "NextShardIterator": (shard, nxt),
+            "MillisBehindLatest": 0 if nxt >= len(self.data[shard]) else 1000,
+        }
 
 
 def _rec(shard, i):
@@ -117,22 +125,33 @@ def test_kinesis_resumes_each_shard_after_its_committed_sequence_number(tmp_path
     data = {"s0": [_rec("s0", i) for i in range(3)], "s1": [_rec("s1", i) for i in range(2)]}
     store = SQLiteCheckpointStore(tmp_path / "c.sqlite")
     proc = _Proc()
-    first = StreamSink(source=KinesisShardSource("trips", client=_FakeKinesis(data), limit=2),
-                       processor=proc, checkpoint=store, batch_size=10).run("available_now")
+    first = StreamSink(
+        source=KinesisShardSource("trips", client=_FakeKinesis(data), limit=2),
+        processor=proc,
+        checkpoint=store,
+        batch_size=10,
+    ).run("available_now")
     assert first.source_count == 5 and first.cursor == {"s0": "s0-002", "s1": "s1-001"}
 
     data["s0"].append(_rec("s0", 3))  # one new record arrives
     proc2 = _Proc()
-    again = StreamSink(source=KinesisShardSource("trips", client=_FakeKinesis(data), limit=2),
-                       processor=proc2, checkpoint=store, batch_size=10).run("available_now")
+    again = StreamSink(
+        source=KinesisShardSource("trips", client=_FakeKinesis(data), limit=2),
+        processor=proc2,
+        checkpoint=store,
+        batch_size=10,
+    ).run("available_now")
     assert again.source_count == 1 and proc2.written[0][0]["id"] == "s03"
 
 
 def test_kinesis_latest_reads_only_what_arrives_after_the_start(tmp_path):
     data = {"s0": [_rec("s0", 0)]}
     proc = _Proc()
-    s = StreamSink(source=KinesisShardSource("trips", client=_FakeKinesis(data), starting_position="latest"),
-                   processor=proc, checkpoint=SQLiteCheckpointStore(tmp_path / "c.sqlite"))
+    s = StreamSink(
+        source=KinesisShardSource("trips", client=_FakeKinesis(data), starting_position="latest"),
+        processor=proc,
+        checkpoint=SQLiteCheckpointStore(tmp_path / "c.sqlite"),
+    )
     assert s.run("available_now").source_count == 0
 
 
@@ -146,9 +165,14 @@ def test_a_pubsub_contract_runs_on_polars_and_writes_its_rows(tmp_path, monkeypa
     monkeypatch.setattr(ss, "PubSubAckSource", lambda *a, **k: real(*a, **{**k, "subscriber": sub}))
     target = tmp_path / "bronze_trips"
     contract = {
-        "version": "1.0", "info": {"title": "trips"}, "dataset": "trips",
-        "source": {"type": "stream", "path": "trips",
-                   "options": {"kind": "pubsub", "project": "p", "checkpoint": str(tmp_path / "ck.sqlite")}},
+        "version": "1.0",
+        "info": {"title": "trips"},
+        "dataset": "trips",
+        "source": {
+            "type": "stream",
+            "path": "trips",
+            "options": {"kind": "pubsub", "project": "p", "checkpoint": str(tmp_path / "ck.sqlite")},
+        },
         "model": {"fields": [{"name": "id", "type": "integer"}]},
         "materialization": {"strategy": "append", "target_path": str(target), "format": "parquet"},
     }
@@ -170,6 +194,9 @@ def test_an_empty_pubsub_subscription_timing_out_is_an_empty_pull(tmp_path):
             return super().pull(request, timeout)
 
     sub = _Timeout(_msgs(2))
-    s = StreamSink(source=PubSubAckSource("t", project="p", subscriber=sub), processor=_Proc(),
-                   checkpoint=SQLiteCheckpointStore(tmp_path / "c.sqlite"))
+    s = StreamSink(
+        source=PubSubAckSource("t", project="p", subscriber=sub),
+        processor=_Proc(),
+        checkpoint=SQLiteCheckpointStore(tmp_path / "c.sqlite"),
+    )
     assert s.run("available_now").source_count == 2 and sub.acked == ["a0", "a1"]

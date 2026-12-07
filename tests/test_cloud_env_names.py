@@ -1,4 +1,5 @@
 """One pair of telemetry variables: LAKELOGIC_CLOUD_ENDPOINT / LAKELOGIC_CLOUD_API_KEY."""
+
 from lakelogic.core import observatory_spool as sp
 from lakelogic.core.registry import _validate_observatory_config
 
