@@ -6019,6 +6019,70 @@ class DataProcessor:
                 continue
         return results or None
 
+    #: File extensions per source.format, for a partitioned path that names no file glob. A
+    #: format's name is not always its extension: NDJSON lands as .jsonl, fixed-width as .txt or
+    #: .dat, images as .jpg/.png. Formats not listed here match every file in the partition.
+    _PARTITION_FORMAT_EXTENSIONS = {
+        "csv": ("csv", "tsv", "txt"),
+        "json": ("json", "jsonl", "ndjson"),
+        "ndjson": ("ndjson", "jsonl", "json"),
+        "jsonl": ("jsonl", "ndjson", "json"),
+        "parquet": ("parquet",),
+        "avro": ("avro",),
+        "orc": ("orc",),
+        "xml": ("xml",),
+        "excel": ("xlsx", "xlsm", "xls"),
+        "xlsx": ("xlsx", "xlsm"),
+        "xls": ("xls",),
+        "pdf": ("pdf",),
+        "docx": ("docx",),
+        "pptx": ("pptx",),
+        "image": ("jpg", "jpeg", "png", "tif", "tiff", "bmp", "gif", "webp"),
+    }
+
+    def _partition_file_globs(self) -> List[str]:
+        """The file globs to scan in each partition when neither partition.file_pattern nor the
+        path names one. "*.<format>" alone missed .jsonl NDJSON and .txt fixed-width files on
+        every incremental run (2026-12-07)."""
+        src_fmt = getattr(getattr(self.contract, "source", None), "format", None)
+        exts = self._PARTITION_FORMAT_EXTENSIONS.get(str(src_fmt).lower()) if src_fmt else None
+        return [f"*.{e}" for e in exts] if exts else ["*"]
+
+    def _unmatched_partition_files(self, base: str, partition_dirs, patterns: List[str]) -> Optional[str]:
+        """When a partitioned scan matched nothing, say so if the partitions DO hold files.
+
+        Files present but not matched mean the source's glob or format does not describe what
+        lands (".jsonl" under format ndjson, ".jpg" under a "*.image" pattern). That run used
+        to log a quiet no_new_data forever (LakeBank on Fabric, 2026-12-07). One recursive
+        listing, and only on a run that found nothing, so a healthy run pays nothing.
+        Returns the warning text (also logged), or None.
+        """
+        try:
+            listed = self._expand_source_files(f"{base}/**/*") or []
+        except Exception as e:  # a check must never break an ingest
+            logger.debug(f"Could not list {base} to check for unmatched files: {e}")
+            return None
+        dirs = {str(d).strip("/") for d in partition_dirs}
+        unmatched = []
+        for item in listed:
+            # fsspec may return paths without the scheme, so match the partition folder by
+            # containment rather than by prefix.
+            path = "/" + str(item.get("path", "")).replace("\\", "/").lstrip("/")
+            if any(f"/{d}/" in path for d in dirs):
+                unmatched.append(path.lstrip("/"))
+        if not unmatched:
+            return None
+        names = [u.rsplit("/", 1)[-1] for u in unmatched]
+        exts = sorted({("." + n.rsplit(".", 1)[-1]) if "." in n else "(no extension)" for n in names})
+        msg = (
+            f"Source discrepancy: {len(unmatched)} file(s) landed in the scanned partitions but none "
+            f"match {', '.join(patterns)} (found {', '.join(exts)}; e.g. {unmatched[0]}). Nothing was "
+            f"loaded. Set source.partition.file_pattern, or end source.path with the glob the files "
+            f"land as."
+        )
+        logger.warning(msg)
+        return msg
+
     def _expand_partitioned_paths(
         self,
         base_path: str,
@@ -6103,21 +6167,27 @@ class DataProcessor:
                 end_dt = datetime.combine(date.today(), datetime.min.time())
                 start_dt = end_dt - timedelta(days=partition_cfg.lookback_days or 30)
 
-        file_pattern = partition_cfg.file_pattern
-        if not file_pattern:
-            # Auto-derive from source.format (e.g. json → *.json)
-            src_fmt = getattr(getattr(self.contract, "source", None), "format", None)
-            file_pattern = f"*.{src_fmt}" if src_fmt else "*"
+        # The partition directories go between the base and the file glob, so strip every
+        # trailing glob segment from the path: ".../events/*.json" and ".../events/**/*.json"
+        # both give base ".../events". A `**` left in the base scanned ".../events/**/y_2026/..."
+        # and matched nothing (LakeBank on Fabric, 2026-12-07).
+        # Split on either separator: a local Windows path arrives with backslashes.
+        base_clean = str(base_path).rstrip("/\\")
+        path_glob = None
+        while True:
+            cut = max(base_clean.rfind("/"), base_clean.rfind("\\"))
+            seg = base_clean[cut + 1 :]
+            if cut <= 0 or not any(ch in seg for ch in "*?["):
+                break
+            base_clean = base_clean[:cut]
+            if path_glob is None and seg != "**":
+                path_glob = seg  # the last segment: the file glob, e.g. "*.jpg"
 
-        # Strip trailing glob from base_path if present (e.g. ".../events/*.json" -> ".../events")
-        # The file_pattern from partition config will be used instead.
-        base_clean = base_path.rstrip("/")
-        # If path ends with a glob like "/*.json", extract the file pattern
-        if "*" in base_clean.split("/")[-1]:
-            parts = base_clean.rsplit("/", 1)
-            base_clean = parts[0]
-            if file_pattern == "*":
-                file_pattern = parts[1]  # e.g. "*.json"
+        # File pattern: partition.file_pattern, else the path's own glob, else one derived from
+        # source.format. The path's glob must win over the derived one: format `image` derives
+        # "*.image", which never matches the ".jpg" files the path names.
+        file_pattern = partition_cfg.file_pattern or path_glob
+        file_patterns = [file_pattern] if file_pattern else self._partition_file_globs()
 
         all_files: List[Dict[str, Any]] = []
         seen_dirs: set = set()  # Deduplicate when step < 1 day but format has no hour token
@@ -6131,9 +6201,11 @@ class DataProcessor:
             partition_dir = current.strftime(fmt)
             if partition_dir not in seen_dirs:
                 seen_dirs.add(partition_dir)
-                partition_path = f"{base_clean}/{partition_dir}/{file_pattern}"
-                logger.debug(f"Scanning partition: {partition_path}")
-                files = self._expand_source_files(partition_path)
+                files = []
+                for pattern in file_patterns:
+                    partition_path = f"{base_clean}/{partition_dir}/{pattern}"
+                    logger.debug(f"Scanning partition: {partition_path}")
+                    files.extend(self._expand_source_files(partition_path) or [])
                 if files:
                     all_files.extend(files)
                     present_keys.append(partition_dir)
@@ -6159,6 +6231,7 @@ class DataProcessor:
                 f"Date-partitioned scan: no files found in "
                 f"{len(seen_dirs)} partitions ({start_dt.date()} to {end_dt.date()})"
             )
+            self._source_discrepancy = self._unmatched_partition_files(base_clean, seen_dirs, file_patterns)
 
         # ── Partition-presence telemetry ────────────────────────────────────
         # Non-essential observability: it must never break an ingest. Same
@@ -6619,6 +6692,11 @@ class DataProcessor:
             report["stage"] = stage
             report["status"] = stage  # e.g. "no_new_data"
             report["max_source_mtime"] = None
+            # Files landed but the source's glob matched none of them: still no_new_data (the
+            # watermark must not move), but the reason is recorded where the run log is read.
+            _discrepancy = getattr(self, "_source_discrepancy", None)
+            if _discrepancy:
+                report["error_message"] = _discrepancy
             self.last_report = report
             write_run_log(report, self.contract, engine_name=self.engine_name, run_log_mode=self._run_log_mode)
         except Exception as e:

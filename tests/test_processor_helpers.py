@@ -2260,3 +2260,109 @@ def test_full_mode_with_lookback_days_keeps_the_window(tmp_path):
     processor, calls = _partitioned_full_processor(tmp_path, lookback=7)
     processor.run_source()
     assert [kind for kind, _ in calls] == ["window"]
+
+
+def test_partitioned_paths_keep_the_source_glob_and_drop_recursive_segments():
+    # LakeBank on Fabric, 2026-12-07: source path `<landing>/identity_document/**/*.jpg`, format
+    # `image`, partition `y_%Y/m_%m/d_%d/h_%H`. The first (unbounded) run loaded every image; each
+    # incremental run after it scanned `<landing>/identity_document/**/y_2026/.../*.image` - the
+    # `**` stayed in the base and the format-derived `*.image` replaced the path's own `*.jpg` -
+    # matched nothing, and logged no_new_data over new files forever.
+    processor = object.__new__(proc_mod.DataProcessor)
+    processor.contract = types.SimpleNamespace(source=types.SimpleNamespace(format="image"))
+    expanded = []
+    processor._expand_source_files = lambda path: [] if path.endswith("/**/*") else (expanded.append(path) or [])
+    cfg = types.SimpleNamespace(
+        start_date="2026-12-07",
+        end_date="2026-12-07",
+        lookback_days=None,
+        file_pattern=None,
+        format="y_%Y/m_%m/d_%d/h_%H",
+    )
+    processor._expand_partitioned_paths("abfss://ws@onelake/lh.Lakehouse/Files/landing/identity_document/**/*.jpg", cfg)
+    assert expanded[0] == "abfss://ws@onelake/lh.Lakehouse/Files/landing/identity_document/y_2026/m_12/d_07/h_00/*.jpg"
+    assert len(expanded) == 24
+
+
+def test_partitioned_paths_explicit_file_pattern_still_wins_over_the_path_glob():
+    processor = object.__new__(proc_mod.DataProcessor)
+    processor.contract = types.SimpleNamespace(source=types.SimpleNamespace(format="csv"))
+    expanded = []
+    processor._expand_source_files = lambda path: [] if path.endswith("/**/*") else (expanded.append(path) or [])
+    cfg = types.SimpleNamespace(
+        start_date="2024-01-01",
+        end_date="2024-01-01",
+        lookback_days=None,
+        file_pattern="orders_*.csv",
+        format="%Y/%m/%d",
+    )
+    processor._expand_partitioned_paths("abfss://landing/orders/*.csv", cfg)
+    assert expanded == ["abfss://landing/orders/2024/01/01/orders_*.csv"]
+
+
+@pytest.mark.parametrize(
+    "fmt, landed, found",
+    [
+        ("ndjson", "app_session_2026-11-03T09.jsonl", True),
+        ("fixed_width", "settlement_2026-11-03.txt", True),
+        ("excel", "rates.xlsx", True),
+        ("csv", "orders.csv", True),
+        ("csv", "orders.parquet", False),
+    ],
+)
+def test_partitioned_paths_without_a_glob_match_the_extensions_a_format_lands_as(fmt, landed, found):
+    # "*.<format>" alone: "*.ndjson" never matched .jsonl, "*.fixed_width" never matched .txt.
+    import fnmatch
+
+    processor = object.__new__(proc_mod.DataProcessor)
+    processor.contract = types.SimpleNamespace(source=types.SimpleNamespace(format=fmt))
+    hits = []
+
+    def fake_expand(path):
+        pattern = path.rsplit("/", 1)[-1]
+        if fnmatch.fnmatch(landed, pattern):
+            hits.append(path)
+            return [{"path": path.rsplit("/", 1)[0] + "/" + landed, "mtime": 1.0}]
+        return []
+
+    processor._expand_source_files = fake_expand
+    cfg = types.SimpleNamespace(
+        start_date="2026-11-03", end_date="2026-11-03", lookback_days=None, file_pattern=None, format="y_%Y/m_%m/d_%d"
+    )
+    files = processor._expand_partitioned_paths("abfss://ws@onelake/lh/Files/landing/app/table", cfg)
+    assert bool(files) is found
+
+
+def test_partitioned_scan_warns_when_landed_files_match_no_pattern():
+    # Files landed in the scanned partition, but the pattern misses them: warn, and say why.
+    processor = object.__new__(proc_mod.DataProcessor)
+    processor.contract = types.SimpleNamespace(source=types.SimpleNamespace(format="csv"))
+    base = "abfss://ws@onelake/lh/Files/landing/app/table"
+
+    def fake_expand(path):
+        if path.endswith("/**/*"):
+            return [
+                {"path": "ws@onelake/lh/Files/landing/app/table/y_2026/m_11/d_03/rows.dat", "mtime": 1.0},
+                {"path": "ws@onelake/lh/Files/landing/app/table/y_2025/m_01/d_01/old.dat", "mtime": 1.0},
+            ]
+        return []
+
+    processor._expand_source_files = fake_expand
+    cfg = types.SimpleNamespace(
+        start_date="2026-11-03", end_date="2026-11-03", lookback_days=None, file_pattern=None, format="y_%Y/m_%m/d_%d"
+    )
+    assert processor._expand_partitioned_paths(base, cfg) == []
+    msg = processor._source_discrepancy
+    assert msg.startswith("Source discrepancy: 1 file(s)")  # the 2025 file is outside the window
+    assert ".dat" in msg and "*.csv" in msg
+
+
+def test_partitioned_scan_is_quiet_when_the_window_is_genuinely_empty():
+    processor = object.__new__(proc_mod.DataProcessor)
+    processor.contract = types.SimpleNamespace(source=types.SimpleNamespace(format="csv"))
+    processor._expand_source_files = lambda path: []
+    cfg = types.SimpleNamespace(
+        start_date="2026-11-03", end_date="2026-11-03", lookback_days=None, file_pattern=None, format="y_%Y/m_%m/d_%d"
+    )
+    assert processor._expand_partitioned_paths("abfss://landing/app/table", cfg) == []
+    assert processor._source_discrepancy is None
