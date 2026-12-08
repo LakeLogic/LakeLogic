@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.10.2] — 2026-12-08
+
+### Documentation
+
+- Update changelog for v2.10.1
+
+### Fixed
+
+- **registry**: Manifests accept every key OLC's registry allows (quality_coverage, active_gates, relationships, story)
 ## [2.10.1] — 2026-12-08
 
 ### Documentation
@@ -1444,6 +1453,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
+[2.10.2]: https://github.com/lakelogic/LakeLogic/compare/v2.10.1...v2.10.2
 [2.10.1]: https://github.com/lakelogic/LakeLogic/compare/v2.10.0...v2.10.1
 [2.10.0]: https://github.com/lakelogic/LakeLogic/compare/v2.9.4...v2.10.0
 [2.9.4]: https://github.com/lakelogic/LakeLogic/compare/v2.9.3...v2.9.4
