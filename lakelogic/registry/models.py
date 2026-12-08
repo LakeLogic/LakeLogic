@@ -117,6 +117,13 @@ class DomainManifestV1(_StrictManifest):
     # "Confirm concepts" flow): concept name -> its identifier, definition and aliases.
     concepts: Dict[str, Any] = Field(default_factory=dict)
     server: Dict[str, Any] = Field(default_factory=dict)
+    # Keys OLC's registry allows that the runtime does not read. Declared so
+    # `registry validate` accepts every manifest OLC accepts; OLC owns their shape.
+    active_gates: Dict[str, Any] = Field(default_factory=dict)
+    quality_coverage: Dict[str, Any] = Field(default_factory=dict)
+    # Business map (domain-only in OLC): agreed relationships between concepts, and the story.
+    relationships: List[Dict[str, Any]] = Field(default_factory=list)
+    story: Dict[str, Any] = Field(default_factory=dict)
 
     # ── data products (domain-only, not inherited) ───────────────────────────────
     # The shape is OLC's (one definition); contracts reference an entry by
@@ -204,6 +211,9 @@ class SystemManifestV1(_StrictManifest):
     lineage: Dict[str, Any] = Field(default_factory=dict)
     materialization: Dict[str, Any] = Field(default_factory=dict)
     server: Dict[str, Any] = Field(default_factory=dict)
+    # OLC registry keys the runtime does not read (see DomainManifestV1).
+    active_gates: Dict[str, Any] = Field(default_factory=dict)
+    quality_coverage: Dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _unique_entities(self) -> "SystemManifestV1":

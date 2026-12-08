@@ -425,6 +425,11 @@
   "additionalProperties": true,
   "description": "A raw ``_domain.yaml`` \u2014 domain-wide governance defaults inherited by every system\nand contract in the domain. Strict on top-level keys; governance blocks are free-form.",
   "properties": {
+    "active_gates": {
+      "additionalProperties": true,
+      "title": "Active Gates",
+      "type": "object"
+    },
     "bronze_layer": {
       "default": "bronze",
       "title": "Bronze Layer",
@@ -501,10 +506,23 @@
       "title": "Products",
       "type": "array"
     },
+    "quality_coverage": {
+      "additionalProperties": true,
+      "title": "Quality Coverage",
+      "type": "object"
+    },
     "quarantine": {
       "additionalProperties": true,
       "title": "Quarantine",
       "type": "object"
+    },
+    "relationships": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Relationships",
+      "type": "array"
     },
     "retention": {
       "additionalProperties": true,
@@ -531,6 +549,11 @@
         }
       ],
       "default": null
+    },
+    "story": {
+      "additionalProperties": true,
+      "title": "Story",
+      "type": "object"
     }
   },
   "required": [

@@ -805,6 +805,11 @@
   "additionalProperties": true,
   "description": "A raw ``_system.yaml`` \u2014 one source/system, its storage/environment wiring, and the\nexplicit index of the contracts it owns. Strict on top-level keys; the contract index\nand environments are typed for referential integrity.",
   "properties": {
+    "active_gates": {
+      "additionalProperties": true,
+      "title": "Active Gates",
+      "type": "object"
+    },
     "bronze_layer": {
       "anyOf": [
         {
@@ -927,6 +932,11 @@
     "ownership": {
       "additionalProperties": true,
       "title": "Ownership",
+      "type": "object"
+    },
+    "quality_coverage": {
+      "additionalProperties": true,
+      "title": "Quality Coverage",
       "type": "object"
     },
     "quarantine": {
