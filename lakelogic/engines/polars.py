@@ -414,11 +414,10 @@ class PolarsAdapter(EngineAdapter):
                 # written for Databricks quarantined every row here. Translate and retry —
                 # only after the SQL as written has failed, so SQL that already runs is
                 # never rewritten.
-                import sqlglot
+                from lakelogic.engines.duckdb_sql import spark_to_duckdb
 
-                try:
-                    translated = sqlglot.transpile(sql, read="spark", write="duckdb")[0]
-                except Exception:  # noqa: BLE001 - not translatable: report the original error
+                translated = spark_to_duckdb(sql)
+                if translated is None:  # not translatable: report the original error
                     raise duck_exc
                 if translated == sql:
                     raise

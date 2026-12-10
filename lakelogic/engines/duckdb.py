@@ -545,13 +545,9 @@ class DuckDBAdapter(EngineAdapter):
     @staticmethod
     def _spark_to_duckdb(sql: str) -> Optional[str]:
         """``sql`` read as Spark SQL and written as DuckDB, or None when sqlglot cannot."""
-        try:
-            import sqlglot
+        from lakelogic.engines.duckdb_sql import spark_to_duckdb
 
-            out = sqlglot.transpile(sql, read="spark", write="duckdb")
-            return out[0] if len(out) == 1 else None
-        except Exception:  # noqa: BLE001 - no translation is the same as before
-            return None
+        return spark_to_duckdb(sql)
 
     @staticmethod
     def _normalize_spark_sql(sql: str) -> str:

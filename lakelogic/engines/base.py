@@ -840,7 +840,13 @@ class EngineAdapter(ABC):
                         flags=re.IGNORECASE,
                     )
 
-                transpiled = sqlglot.transpile(raw_sql, read="spark", write=target)
+                if target == "duckdb":
+                    from lakelogic.engines.duckdb_sql import spark_to_duckdb
+
+                    _one = spark_to_duckdb(raw_sql)
+                    transpiled = [_one] if _one is not None else []
+                else:
+                    transpiled = sqlglot.transpile(raw_sql, read="spark", write=target)
                 if transpiled and target == "duckdb":
                     transpiled = [_spark_lenient_parsing(transpiled[0])]
                 if transpiled and transpiled[0] != derive.sql:

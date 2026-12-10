@@ -238,17 +238,11 @@ def test_expand_dataset_rules_and_transpile_helpers(monkeypatch):
     monkeypatch.setattr("sqlglot.transpile", lambda sql, read, write: [f"{write}:{sql}"])
     assert adapter._transpile("SELECT 1", read_dialect="spark") == "duckdb:SELECT 1"
 
+    monkeypatch.undo()  # derives go through lakelogic.engines.duckdb_sql (sqlglot parse), not transpile
     derive = types.SimpleNamespace(sql="timestamp_micros(ts)", sql_duckdb="", sql_spark="")
-    transpile_calls = []
-
-    def fake_transpile(sql, read, write):
-        transpile_calls.append((sql, read, write))
-        return [sql]
-
-    monkeypatch.setattr("sqlglot.transpile", fake_transpile)
     rendered = adapter._transpile_derive_sql(derive)
-    assert "make_timestamp(CAST(ts AS BIGINT))" in rendered
-    assert transpile_calls[0][1:] == ("spark", "duckdb")
+    # Spark's CAST returns NULL on a bad value, so DuckDB gets TRY_CAST
+    assert "MAKE_TIMESTAMP(TRY_CAST(ts AS BIGINT))" in rendered
 
     duckdb_override = types.SimpleNamespace(sql="ignored", sql_duckdb="custom_duckdb_sql", sql_spark=None)
     assert adapter._transpile_derive_sql(duckdb_override) == "custom_duckdb_sql"
