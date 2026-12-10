@@ -28,7 +28,7 @@ def bq(sql: str, fragment: bool = False) -> str:
         ("SELECT REGEXP_EXTRACT(s, '(a)(b)', 2) FROM t", "REGEXP_EXTRACT(s, '(?:a)(b)')"),
         ("SELECT REGEXP_EXTRACT(s, '([0-9]+)-(x)', 1) FROM t", "REGEXP_EXTRACT(s, '([0-9]+)-(?:x)')"),
         ("SELECT TRUNC(d, 'MM') FROM t", "DATE_TRUNC(DATE(d), MONTH)"),
-        ("SELECT DATE_TRUNC('week', d) FROM t", "TIMESTAMP_TRUNC(d, ISOWEEK)"),
+        ("SELECT DATE_TRUNC('week', d) FROM t", "TIMESTAMP_TRUNC(CAST(d AS TIMESTAMP), ISOWEEK)"),
         ("SELECT COLLECT_SET(x) FROM t", "ARRAY_AGG(DISTINCT x IGNORE NULLS)"),
         ("SELECT SORT_ARRAY(a) FROM t", "ARRAY(SELECT __e FROM UNNEST(a) AS __e ORDER BY __e)"),
         ("SELECT ADD_MONTHS(d, 1) FROM t", "DATE_ADD(DATE(d), INTERVAL '1' MONTH)"),
@@ -118,3 +118,11 @@ def test_a_node_class_missing_from_this_sqlglot_disables_only_its_rule():
     src = Path(bigquery_sql.__file__).read_text(encoding="utf-8")
     assert not re.search(r"isinstance\([^)]*exp\.[A-Z]", src), "use _T('Name') so a missing class is skipped"
     assert bigquery_sql._T("NoSuchNodeClass") == ()
+
+
+def test_date_trunc_of_a_string_is_cast_to_timestamp_on_bigquery():
+    """LakeConform silver_alpha_reading on BigQuery: TIMESTAMP_TRUNC has no STRING signature."""
+    from lakelogic.engines.bigquery_sql import to_bigquery
+
+    out = to_bigquery("SELECT DATE_TRUNC('HOUR', reading_ts) AS h FROM source")
+    assert "TIMESTAMP_TRUNC(CAST(reading_ts AS TIMESTAMP), HOUR)" in out

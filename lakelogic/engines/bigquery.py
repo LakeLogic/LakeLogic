@@ -846,7 +846,13 @@ class BigQueryAdapter(EngineAdapter):
             """
 
         if trans.derive:
-            return f"SELECT *, ({self._to_bigquery(trans.derive.sql, fragment=True)}) AS {self._quote_ident(trans.derive.field)} FROM source"
+            expr = self._to_bigquery(trans.derive.sql, fragment=True)
+            field_q = self._quote_ident(trans.derive.field)
+            # Deriving an existing column replaces it (Spark's withColumn); "SELECT *, expr AS col"
+            # fails on BigQuery with "duplicate name".
+            if any(str(c).lower() == trans.derive.field.lower() for c in (columns or [])):
+                return f"SELECT * REPLACE (({expr}) AS {field_q}) FROM source"
+            return f"SELECT *, ({expr}) AS {field_q} FROM source"
 
         if trans.lookup:
             value_expr = f"ref.{self._quote_ident(trans.lookup.value)}"

@@ -197,7 +197,10 @@ def _rewrite_node(node: exp.Expression) -> exp.Expression:  # noqa: C901 - one d
         unit = _TRUNC_UNITS.get(_unit(node))
         if unit:
             fn = "TIMESTAMP_TRUNC" if isinstance(node, _T("TimestampTrunc")) else "DATE_TRUNC"
-            arg = _bq(node.this) if fn == "TIMESTAMP_TRUNC" else f"DATE({_bq(node.this)})"
+            # Spark's DATE_TRUNC casts its argument to TIMESTAMP; BigQuery's TIMESTAMP_TRUNC has no
+            # STRING signature (LakeConform silver_alpha_reading, live 2026-12-10). The cast is a
+            # no-op on a TIMESTAMP and widens a DATE.
+            arg = f"CAST({_bq(node.this)} AS TIMESTAMP)" if fn == "TIMESTAMP_TRUNC" else f"DATE({_bq(node.this)})"
             return _raw(f"{fn}({arg}, {unit})")
         return node
     if isinstance(node, _T("ArrayUniqueAgg")):
@@ -300,6 +303,8 @@ def _lateral_to_unnest(select: exp.Select) -> None:
         for col in select.find_all(exp.Column):
             if col.table == view:
                 col.set("table", None)
+            elif col.args.get("db") is not None and col.args["db"].name == view:
+                col.set("db", None)  # t.v.field -> v.field: the struct field of the unnested value
     select.set("laterals", None)
 
 
