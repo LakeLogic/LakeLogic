@@ -3906,6 +3906,11 @@ class DataProcessor:
                     _ext_fmt = _format_from_extension(str(path))
                     if not _src_fmt_declared and _ext_fmt:
                         source_fmt = _ext_fmt
+                    # `jsonl` is NDJSON under its other name: every reader below keys on
+                    # "ndjson", so a `format: jsonl` folder fell through to the CSV reader
+                    # (Studio rehearsal, 2026-12-10).
+                    if source_fmt == "jsonl":
+                        source_fmt = "ndjson"
 
                     # Use scan_* (lazy) by default for formats that support it.
                     # This enables predicate/projection pushdown and query
@@ -4252,6 +4257,8 @@ class DataProcessor:
                         # The file's extension outranks the output format (same rule as above).
                         if not _src_fmt_declared and _ext_fmt:
                             source_fmt = _ext_fmt
+                        if source_fmt == "jsonl":  # NDJSON by its other name (see above)
+                            source_fmt = "ndjson"
 
                         if not self._is_uri_path(path):
                             p_obj = Path(path)
@@ -5908,14 +5915,21 @@ class DataProcessor:
                 import fsspec
 
                 _sopts = self._get_cloud_storage_options(path)
-                fs, _, paths = fsspec.get_fs_token_paths(path, storage_options=_sopts)
+                fs, _ = fsspec.core.url_to_fs(path, **(_sopts or {}))
+                # detail=True returns each match's metadata from the listing itself. A separate
+                # fs.info per file cost one storage round trip per file (2026-12-10).
+                matched = fs.glob(path, detail=True)
+                if not isinstance(matched, dict):  # a filesystem that ignores detail
+                    matched = {p: fs.info(p) for p in matched}
                 results = []
                 parsed_uri_parts = path.split("://", 1)
                 protocol = parsed_uri_parts[0]
                 original_authority = parsed_uri_parts[1].split("/", 1)[0]
 
-                for p in sorted(paths):
-                    info = fs.info(p)
+                for p in sorted(matched):
+                    info = matched[p] or {}
+                    if info.get("type") == "directory":
+                        continue
                     # Reconstruct the full URI for each matched file
                     # adlfs drops the @account suffix from paths. If original URI had it, put it back.
                     if "@" in original_authority and p.startswith(original_authority.split("@")[0]):
@@ -5926,7 +5940,18 @@ class DataProcessor:
                         full_uri = f"{protocol}://{original_authority}{reconstructed_path}"
                     else:
                         full_uri = f"{protocol}://{p}"
-                    mtime = info.get("last_modified", 0)
+                    mtime = (
+                        info.get("last_modified")
+                        or info.get("LastModified")
+                        or info.get("mtime")
+                        or info.get("updated")
+                        or 0
+                    )
+                    if isinstance(mtime, str):  # gcsfs reports ISO text
+                        try:
+                            mtime = datetime.fromisoformat(mtime.replace("Z", "+00:00"))
+                        except ValueError:
+                            mtime = 0
                     if hasattr(mtime, "timestamp"):
                         mtime = mtime.timestamp()
                     results.append({"path": full_uri, "mtime": mtime})
@@ -6083,6 +6108,52 @@ class DataProcessor:
         logger.warning(msg)
         return msg
 
+    def _files_by_partition(
+        self, base: str, slot_keys: List[str], patterns: List[str]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """List the window's files ONCE and assign each to its partition slot in memory.
+
+        The listing root is the base plus the folder segments every slot shares (".../2026/12"
+        for a December window), so one recursive listing covers the window and little else.
+        A file belongs to a slot when its folder segments equal the slot key exactly, so
+        "claims/claim" never picks up "claims/claim_photo". Patterns match the file name
+        within that folder, as the per-slot glob did; a pattern holding "/" matches the path
+        below the slot.
+        """
+        from fnmatch import fnmatch
+
+        if not slot_keys:
+            return {}
+        sep_base = str(base).replace("\\", "/").rstrip("/")
+        first, last = slot_keys[0].strip("/").split("/"), slot_keys[-1].strip("/").split("/")
+        shared: List[str] = []
+        for a, b in zip(first[:-1], last[:-1]):
+            if a != b:
+                break
+            shared.append(a)
+        root = "/".join([sep_base] + shared)
+        listed = self._expand_source_files(f"{root}/**/*") or []
+
+        keys = {k.strip("/"): k for k in slot_keys}
+        depth = len(first)
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        for item in listed:
+            path = str(item.get("path", "")).replace("\\", "/")
+            parts = path.split("/")
+            for i in range(len(parts) - 1, depth - 1, -1):
+                # Try each folder depth from the deepest, so a pattern holding "/" still finds
+                # its slot; a plain file-name pattern matches at the first (deepest) try.
+                key = "/".join(parts[i - depth : i])
+                if key in keys:
+                    rest = "/".join(parts[i:])
+                    ok = any(fnmatch(rest, p) if "/" in p else ("/" not in rest and fnmatch(rest, p)) for p in patterns)
+                    if ok:
+                        out.setdefault(keys[key], []).append(item)
+                    break
+        for files in out.values():
+            files.sort(key=lambda f: str(f.get("path", "")))
+        return out
+
     def _expand_partitioned_paths(
         self,
         base_path: str,
@@ -6139,12 +6210,12 @@ class DataProcessor:
                 end_dt = datetime.fromisoformat(eff_end)
             elif eff_start:
                 start_dt = datetime.fromisoformat(eff_start)
-                end_dt = datetime.now()
+                end_dt = datetime.now(timezone.utc).replace(tzinfo=None)
             elif eff_end:
                 end_dt = datetime.fromisoformat(eff_end)
                 start_dt = end_dt - timedelta(days=partition_cfg.lookback_days or 30)
             else:
-                end_dt = datetime.now()
+                end_dt = datetime.now(timezone.utc).replace(tzinfo=None)
                 start_dt = end_dt - timedelta(days=partition_cfg.lookback_days or 30)
 
             # Ensure we cover the full day range: snap start to midnight,
@@ -6159,12 +6230,12 @@ class DataProcessor:
                 end_dt = datetime.combine(date.fromisoformat(eff_end), datetime.min.time())
             elif eff_start:
                 start_dt = datetime.combine(date.fromisoformat(eff_start), datetime.min.time())
-                end_dt = datetime.combine(date.today(), datetime.min.time())
+                end_dt = datetime.combine(datetime.now(timezone.utc).date(), datetime.min.time())
             elif eff_end:
                 end_dt = datetime.combine(date.fromisoformat(eff_end), datetime.min.time())
                 start_dt = end_dt - timedelta(days=partition_cfg.lookback_days or 30)
             else:
-                end_dt = datetime.combine(date.today(), datetime.min.time())
+                end_dt = datetime.combine(datetime.now(timezone.utc).date(), datetime.min.time())
                 start_dt = end_dt - timedelta(days=partition_cfg.lookback_days or 30)
 
         # The partition directories go between the base and the file glob, so strip every
@@ -6196,29 +6267,34 @@ class DataProcessor:
         # storage happens for telemetry.
         present_keys: List[str] = []
         missing_keys: List[str] = []
+        # ONE storage listing for the whole window, then every partition slot is matched in memory.
+        # Listing slot by slot cost one call per hour (per MINUTE for %M) from the watermark to
+        # now: an incremental hourly run on GCS ran past Dataproc's 1-hour batch limit, while the
+        # first (full) load, one recursive listing, took minutes (LakeWell, 2026-12-10).
+        slot_keys: List[str] = []
         current = start_dt
         while current <= end_dt:
-            partition_dir = current.strftime(fmt)
-            if partition_dir not in seen_dirs:
-                seen_dirs.add(partition_dir)
-                files = []
-                for pattern in file_patterns:
-                    partition_path = f"{base_clean}/{partition_dir}/{pattern}"
-                    logger.debug(f"Scanning partition: {partition_path}")
-                    files.extend(self._expand_source_files(partition_path) or [])
-                if files:
-                    all_files.extend(files)
-                    present_keys.append(partition_dir)
-                else:
-                    # A partition directory that EXISTS but contains no matching
-                    # files counts as MISSING for presence purposes: an empty
-                    # folder is not a delivery, and it is indistinguishable from
-                    # an absent one to every downstream consumer.
-                    # (The spec flags "present but empty" as an open question at
-                    # the *dataset* level — §9. At the *partition* level we take
-                    # the decision here and state it: no files == absent.)
-                    missing_keys.append(partition_dir)
+            key = current.strftime(fmt)
+            if key not in seen_dirs:
+                seen_dirs.add(key)
+                slot_keys.append(key)
             current += step
+        files_by_slot = self._files_by_partition(base_clean, slot_keys, file_patterns)
+
+        for partition_dir in slot_keys:
+            files = files_by_slot.get(partition_dir, [])
+            if files:
+                all_files.extend(files)
+                present_keys.append(partition_dir)
+            else:
+                # A partition directory that EXISTS but contains no matching
+                # files counts as MISSING for presence purposes: an empty
+                # folder is not a delivery, and it is indistinguishable from
+                # an absent one to every downstream consumer.
+                # (The spec flags "present but empty" as an open question at
+                # the *dataset* level — §9. At the *partition* level we take
+                # the decision here and state it: no files == absent.)
+                missing_keys.append(partition_dir)
 
         _range_days = (end_dt - start_dt).days + 1
         if all_files:

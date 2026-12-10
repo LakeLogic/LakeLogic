@@ -701,39 +701,40 @@ def test_processor_expand_source_files_and_partitioned_paths(monkeypatch, tmp_pa
     assert processor._expand_source_files("landing/*.json") is None
     processor.contract.source = types.SimpleNamespace(type="file", format="json")
 
-    fake_fsspec = types.SimpleNamespace(
-        get_fs_token_paths=lambda path, storage_options=None: (
-            types.SimpleNamespace(info=lambda item: {"last_modified": 10 if item.endswith("a.json") else 20}),
-            None,
-            ["container/a.json", "container/b.json"],
-        )
+    _fake_fs = types.SimpleNamespace(
+        glob=lambda path, detail=False: {
+            "container/a.json": {"last_modified": 10, "type": "file"},
+            "container/b.json": {"last_modified": 20, "type": "file"},
+        },
+        info=lambda item: pytest.fail("one listing must carry the mtimes; no fs.info per file"),
     )
+    fake_fsspec = types.SimpleNamespace(core=types.SimpleNamespace(url_to_fs=lambda path, **kw: (_fake_fs, path)))
     monkeypatch.setitem(sys.modules, "fsspec", fake_fsspec)
     cloud_files = processor._expand_source_files("abfss://container/*.json")
     assert cloud_files[0]["path"].startswith("abfss://")
     assert len(cloud_files) == 2
 
-    class ExplodingFsspec:
-        def get_fs_token_paths(self, path, storage_options=None):
-            raise RuntimeError("403 forbidden")
+    def _explode(path, **kw):
+        raise RuntimeError("403 forbidden")
 
-    monkeypatch.setitem(sys.modules, "fsspec", ExplodingFsspec())
+    monkeypatch.setitem(sys.modules, "fsspec", types.SimpleNamespace(core=types.SimpleNamespace(url_to_fs=_explode)))
     with pytest.raises(RuntimeError, match="Cloud storage access failed"):
         processor._expand_source_files("abfss://container/*.json")
 
     expanded = []
-    monkeypatch.setattr(
-        processor, "_expand_source_files", lambda path: expanded.append(path) or [{"path": path, "mtime": 1.0}]
-    )
+    listing = [
+        {"path": "abfss://landing/events/2024/01/01/a.json", "mtime": 1.0},
+        {"path": "abfss://landing/events/2024/01/02/b.json", "mtime": 1.0},
+        {"path": "abfss://landing/events/2024/01/03/c.json", "mtime": 1.0},
+    ]
+    monkeypatch.setattr(processor, "_expand_source_files", lambda path: expanded.append(path) or listing)
     partition_cfg = types.SimpleNamespace(
         start_date="2024-01-01", end_date="2024-01-02", lookback_days=2, file_pattern="*.json", format="%Y/%m/%d"
     )
     partitioned = processor._expand_partitioned_paths("abfss://landing/events", partition_cfg)
     assert len(partitioned) == 2
-    assert expanded == [
-        "abfss://landing/events/2024/01/01/*.json",
-        "abfss://landing/events/2024/01/02/*.json",
-    ]
+    # One listing under the folders every slot shares, not one call per slot.
+    assert expanded == ["abfss://landing/events/2024/01/**/*"]
 
 
 def test_processor_run_source_delegates_and_validates_incremental_table_config(monkeypatch):
@@ -1499,29 +1500,27 @@ def test_processor_cleanup_partition_expansion_cloud_globs_and_source_paths(monk
     assert processor._expand_source_files(str(iceberg_dir)) is None
 
     class FakeFs:
-        def info(self, path):
-            return {"last_modified": types.SimpleNamespace(timestamp=lambda: 123.0)}
+        def glob(self, path, detail=False):
+            return {"container/path/a.json": {"last_modified": types.SimpleNamespace(timestamp=lambda: 123.0)}}
 
     fake_fsspec = types.ModuleType("fsspec")
-    fake_fsspec.get_fs_token_paths = lambda path, storage_options=None: (
-        FakeFs(),
-        None,
-        ["container/path/a.json"],
-    )
+    fake_core = types.SimpleNamespace(url_to_fs=lambda path, **kw: (FakeFs(), path))
+    fake_fsspec.core = fake_core
     monkeypatch.setitem(sys.modules, "fsspec", fake_fsspec)
     processor._get_cloud_storage_options = lambda path: {"account_key": "key"}
     cloud_files = processor._expand_source_files("abfss://container@acct.dfs.core.windows.net/path/*.json")
     assert cloud_files[0]["path"].startswith("abfss://container@acct.dfs.core.windows.net")
 
-    fake_fsspec.get_fs_token_paths = lambda *args, **kwargs: (_ for _ in ()).throw(PermissionError("403 forbidden"))
+    fake_core.url_to_fs = lambda *args, **kwargs: (_ for _ in ()).throw(PermissionError("403 forbidden"))
     with pytest.raises(RuntimeError, match="Cloud storage access failed"):
         processor._expand_source_files("abfss://container/path/*.json")
 
-    fake_fsspec.get_fs_token_paths = lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("empty glob"))
+    fake_core.url_to_fs = lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("empty glob"))
     assert processor._expand_source_files("abfss://container/path/*.json") is None
 
     calls = []
-    processor._expand_source_files = lambda path: calls.append(path) or [{"path": path, "mtime": 1.0}]
+    hour_file = str(tmp_path / "events" / "year=2026" / "month=01" / "day=01" / "hour=05" / "a.json")
+    processor._expand_source_files = lambda path: calls.append(path) or [{"path": hour_file, "mtime": 1.0}]
     partition_cfg = types.SimpleNamespace(
         format="year=%Y/month=%m/day=%d/hour=%H",
         start_date=None,
@@ -1535,8 +1534,9 @@ def test_processor_cleanup_partition_expansion_cloud_globs_and_source_paths(monk
         override_start="2026-01-01",
         override_end="2026-01-01",
     )
-    assert files
-    assert all(path.endswith("/*.json") for path in calls)
+    assert [f["path"] for f in files] == [hour_file]
+    # One listing for the 24 hourly slots, rooted at the folders they share.
+    assert calls == [str(tmp_path / "events").replace("\\", "/") + "/year=2026/month=01/day=01/**/*"]
 
 
 def test_processor_reprocess_spark_filter_and_unsupported_frame(monkeypatch):
@@ -2262,6 +2262,13 @@ def test_full_mode_with_lookback_days_keeps_the_window(tmp_path):
     assert [kind for kind, _ in calls] == ["window"]
 
 
+def _listing(processor, files):
+    """Stand in for storage: every listing returns `files`; record the listing roots."""
+    roots = []
+    processor._expand_source_files = lambda path: roots.append(path) or [{"path": f, "mtime": 1.0} for f in files]
+    return roots
+
+
 def test_partitioned_paths_keep_the_source_glob_and_drop_recursive_segments():
     # LakeBank on Fabric, 2026-12-07: source path `<landing>/identity_document/**/*.jpg`, format
     # `image`, partition `y_%Y/m_%m/d_%d/h_%H`. The first (unbounded) run loaded every image; each
@@ -2270,8 +2277,8 @@ def test_partitioned_paths_keep_the_source_glob_and_drop_recursive_segments():
     # matched nothing, and logged no_new_data over new files forever.
     processor = object.__new__(proc_mod.DataProcessor)
     processor.contract = types.SimpleNamespace(source=types.SimpleNamespace(format="image"))
-    expanded = []
-    processor._expand_source_files = lambda path: [] if path.endswith("/**/*") else (expanded.append(path) or [])
+    base = "abfss://ws@onelake/lh.Lakehouse/Files/landing/identity_document"
+    roots = _listing(processor, [f"{base}/y_2026/m_12/d_07/h_00/a.jpg", f"{base}/y_2026/m_12/d_07/h_05/b.image"])
     cfg = types.SimpleNamespace(
         start_date="2026-12-07",
         end_date="2026-12-07",
@@ -2279,16 +2286,17 @@ def test_partitioned_paths_keep_the_source_glob_and_drop_recursive_segments():
         file_pattern=None,
         format="y_%Y/m_%m/d_%d/h_%H",
     )
-    processor._expand_partitioned_paths("abfss://ws@onelake/lh.Lakehouse/Files/landing/identity_document/**/*.jpg", cfg)
-    assert expanded[0] == "abfss://ws@onelake/lh.Lakehouse/Files/landing/identity_document/y_2026/m_12/d_07/h_00/*.jpg"
-    assert len(expanded) == 24
+    files = processor._expand_partitioned_paths(f"{base}/**/*.jpg", cfg)
+    assert roots[0] == f"{base}/y_2026/m_12/d_07/**/*"
+    assert [f["path"] for f in files] == [f"{base}/y_2026/m_12/d_07/h_00/a.jpg"]
 
 
 def test_partitioned_paths_explicit_file_pattern_still_wins_over_the_path_glob():
     processor = object.__new__(proc_mod.DataProcessor)
     processor.contract = types.SimpleNamespace(source=types.SimpleNamespace(format="csv"))
-    expanded = []
-    processor._expand_source_files = lambda path: [] if path.endswith("/**/*") else (expanded.append(path) or [])
+    _listing(
+        processor, ["abfss://landing/orders/2024/01/01/orders_1.csv", "abfss://landing/orders/2024/01/01/refunds.csv"]
+    )
     cfg = types.SimpleNamespace(
         start_date="2024-01-01",
         end_date="2024-01-01",
@@ -2296,8 +2304,8 @@ def test_partitioned_paths_explicit_file_pattern_still_wins_over_the_path_glob()
         file_pattern="orders_*.csv",
         format="%Y/%m/%d",
     )
-    processor._expand_partitioned_paths("abfss://landing/orders/*.csv", cfg)
-    assert expanded == ["abfss://landing/orders/2024/01/01/orders_*.csv"]
+    files = processor._expand_partitioned_paths("abfss://landing/orders/*.csv", cfg)
+    assert [f["path"] for f in files] == ["abfss://landing/orders/2024/01/01/orders_1.csv"]
 
 
 @pytest.mark.parametrize(
@@ -2312,24 +2320,14 @@ def test_partitioned_paths_explicit_file_pattern_still_wins_over_the_path_glob()
 )
 def test_partitioned_paths_without_a_glob_match_the_extensions_a_format_lands_as(fmt, landed, found):
     # "*.<format>" alone: "*.ndjson" never matched .jsonl, "*.fixed_width" never matched .txt.
-    import fnmatch
-
     processor = object.__new__(proc_mod.DataProcessor)
     processor.contract = types.SimpleNamespace(source=types.SimpleNamespace(format=fmt))
-    hits = []
-
-    def fake_expand(path):
-        pattern = path.rsplit("/", 1)[-1]
-        if fnmatch.fnmatch(landed, pattern):
-            hits.append(path)
-            return [{"path": path.rsplit("/", 1)[0] + "/" + landed, "mtime": 1.0}]
-        return []
-
-    processor._expand_source_files = fake_expand
+    base = "abfss://ws@onelake/lh/Files/landing/app/table"
+    _listing(processor, [f"{base}/y_2026/m_11/d_03/{landed}"])
     cfg = types.SimpleNamespace(
         start_date="2026-11-03", end_date="2026-11-03", lookback_days=None, file_pattern=None, format="y_%Y/m_%m/d_%d"
     )
-    files = processor._expand_partitioned_paths("abfss://ws@onelake/lh/Files/landing/app/table", cfg)
+    files = processor._expand_partitioned_paths(base, cfg)
     assert bool(files) is found
 
 
