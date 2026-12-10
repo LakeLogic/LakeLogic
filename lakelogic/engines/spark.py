@@ -6,6 +6,7 @@ from loguru import logger
 from lakelogic.core.markers import CARRIED_MARKERS
 from lakelogic.core.models import runtime_category
 from lakelogic.core.plain_values import plain_text
+from lakelogic.core.sql_source import replace_source_table
 from lakelogic.engines.base import EngineAdapter, null_means_no_rows
 
 from ..core import types as _types
@@ -256,7 +257,6 @@ class SparkAdapter(EngineAdapter):
         df.createOrReplaceTempView(tbl_name)
         spark = df.sparkSession
 
-        import re
 
         # SCD2 columns (surrogate key, effective_from/to, is_current, version) are written by
         # the materializer AFTER this runs. Polars and DuckDB defer a rule over one of them;
@@ -285,7 +285,7 @@ class SparkAdapter(EngineAdapter):
                 # Same placeholders as the Polars and DuckDB engines: `{dataset}` / `{source}`
                 # were sent to Spark verbatim (PARSE_SYNTAX_ERROR at '{'), then bare `source`.
                 sql_str = rule.sql.replace("{dataset}", tbl_name).replace("{source}", tbl_name)
-                sql_str = re.sub(r"\bsource\b", tbl_name, sql_str, flags=re.IGNORECASE)
+                sql_str = replace_source_table(sql_str, tbl_name)
                 res = spark.sql(sql_str).collect()
                 val = res[0][0]
 
@@ -387,6 +387,23 @@ class SparkAdapter(EngineAdapter):
 
         return current_df.withColumn(cfg.field, extracted)
 
+    @staticmethod
+    def _one_column_per_name(df: Any) -> Any:
+        """A SQL step that computed a column its input already had leaves two columns with one
+        name, and the next reference fails AMBIGUOUS_REFERENCE. Keep the last (the computed
+        one), with a warning: the rule every engine follows (core.sql_source)."""
+        cols = list(df.columns)
+        if len(cols) == len(set(cols)):
+            return df
+        from pyspark.sql import functions as F
+
+        from lakelogic.core.sql_source import last_wins_order, warn_shadowed
+
+        warn_shadowed({c for c in cols if cols.count(c) > 1})
+        tmp = [f"__ll_col_{i}" for i in range(len(cols))]
+        positional = df.toDF(*tmp)
+        return positional.select(*[F.col(tmp[i]).alias(cols[i]) for i in last_wins_order(cols)])
+
     def _step_view(self, df: Any) -> str:
         """A view name for ``df`` that NO later step overwrites.
 
@@ -426,14 +443,9 @@ class SparkAdapter(EngineAdapter):
             if trans.sql and trans_phase == "pre":
                 logger.debug(f"Pre-Transform [SQL]: {trans.sql}")
                 current_df.createOrReplaceTempView(self._temp_src)
-                import re
 
-                sql_str = re.sub(r"\bsource\b", self._step_view(current_df), trans.sql, flags=re.IGNORECASE)
-                for link in self.contract.links:
-                    sql_str = re.sub(
-                        rf"\b{re.escape(link.name)}\b", f"{link.name}_{id(self)}", sql_str, flags=re.IGNORECASE
-                    )
-                current_df = current_df.sparkSession.sql(sql_str)
+                sql_str = self._with_link_views(replace_source_table(trans.sql, self._step_view(current_df)))
+                current_df = self._one_column_per_name(current_df.sparkSession.sql(sql_str))
                 existing = set(current_df.columns)
 
             elif trans.derive and trans_phase == "pre":
@@ -723,12 +735,8 @@ class SparkAdapter(EngineAdapter):
                     current_df.createOrReplaceTempView(self.contract.dataset)
                 import re
 
-                sql_str = re.sub(r"\bsource\b", self._step_view(current_df), trans.sql, flags=re.IGNORECASE)
-                for link in self.contract.links:
-                    sql_str = re.sub(
-                        rf"\b{re.escape(link.name)}\b", f"{link.name}_{id(self)}", sql_str, flags=re.IGNORECASE
-                    )
-                current_df = current_df.sparkSession.sql(sql_str)
+                sql_str = self._with_link_views(replace_source_table(trans.sql, self._step_view(current_df)))
+                current_df = self._one_column_per_name(current_df.sparkSession.sql(sql_str))
                 continue
             if trans.rollup and trans_phase != "pre":
                 rollup_sql = self._build_rollup_sql(
@@ -912,10 +920,10 @@ class SparkAdapter(EngineAdapter):
         read each other's. SQL transforms were rewritten to those names; row rules were not, so
         a referential-integrity or lifecycle rule failed with TABLE_OR_VIEW_NOT_FOUND.
         """
-        import re
+        from lakelogic.core.sql_source import replace_table_name
 
         for link in self.contract.links or []:
-            sql = re.sub(rf"\b{re.escape(link.name)}\b", f"{link.name}_{id(self)}", sql, flags=re.IGNORECASE)
+            sql = replace_table_name(sql, link.name, f"{link.name}_{id(self)}")
         return sql
 
     def _register_links(self, spark) -> None:

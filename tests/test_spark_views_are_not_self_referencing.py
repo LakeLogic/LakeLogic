@@ -36,7 +36,7 @@ def test_sql_and_shape_steps_read_a_step_view_not_the_reused_source():
     pre = inspect.getsource(SparkAdapter._apply_pre_transformations)
     post = inspect.getsource(SparkAdapter._apply_post_transformations)
     for src in (pre, post):
-        assert "self._step_view(current_df), trans.sql" in src
+        assert "replace_source_table(trans.sql, self._step_view(current_df))" in src
         assert "self._temp_src, trans.sql" not in src
         assert "source_table=self.contract.dataset or self._temp_src" not in src
 

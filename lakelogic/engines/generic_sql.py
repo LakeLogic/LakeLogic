@@ -25,7 +25,6 @@ Usage:
     good_df, bad_df = adapter.execute()
 """
 
-import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -597,8 +596,10 @@ class GenericSQLAdapter(EngineAdapter):
         if getattr(trans, "sql", None):
             # A raw SQL step names the contract dataset (or `source`) as its FROM.
             body = str(trans.sql)
+            from lakelogic.core.sql_source import replace_table_name
+
             for alias in filter(None, [self.contract.dataset, "source"]):
-                body = re.sub(rf"\b{re.escape(alias)}\b", source, body)
+                body = replace_table_name(body, alias, source)
             return body
 
         if getattr(trans, "rename", None):

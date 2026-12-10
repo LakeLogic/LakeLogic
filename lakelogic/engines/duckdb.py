@@ -480,6 +480,29 @@ class DuckDBAdapter(EngineAdapter):
 
     # ── SQL transformations ───────────────────────────────────────────────
 
+    def _one_column_per_name(self, table_name: str, view_name: str) -> str:
+        """DuckDB renames a repeated output column ``x_1`` and keeps the INPUT value under ``x``,
+        so `SELECT *, <expr> AS x` silently kept the old value. Put the computed one under ``x``
+        and drop the copy, with a warning: the rule every engine follows (core.sql_source)."""
+        from lakelogic.core.sql_source import suffixed_duplicates, warn_shadowed
+
+        try:
+            before = self.con.sql(f"SELECT * FROM {table_name} LIMIT 0").columns
+            after = self.con.sql(f"SELECT * FROM {view_name} LIMIT 0").columns
+        except Exception:  # noqa: BLE001 - the view stands as it is
+            return view_name
+        copies = suffixed_duplicates(before, after)
+        if not copies:
+            return view_name
+        warn_shadowed(copies)
+        gone = set(copies.values())
+        cols = ", ".join(
+            f'"{copies[c]}" AS "{c}"' if c in copies else f'"{c}"' for c in after if c not in gone
+        )
+        fixed = f"{view_name}_one"
+        self.con.sql(f"CREATE OR REPLACE VIEW {fixed} AS SELECT {cols} FROM {view_name}")
+        return fixed
+
     def _apply_sql_transformation(self, table_name: str, sql: str) -> str:
         """
         Execute a SQL transformation, creating a new view.
@@ -491,19 +514,20 @@ class DuckDBAdapter(EngineAdapter):
         Returns:
             Name of the new view containing transformed data.
         """
-        import re
 
         # Normalize Spark SQL quirks
         sql = self._normalize_spark_sql(sql)
 
         # Replace 'source' references with actual table name
         if table_name != "source":
-            sql = re.sub(r"\bsource\b", table_name, sql)
+            from lakelogic.core.sql_source import replace_source_table
+
+            sql = replace_source_table(sql, table_name)
 
         view_name = f"_transform_{id(sql) & 0xFFFFFF:06x}"
         try:
             self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS {sql}")
-            return view_name
+            return self._one_column_per_name(table_name, view_name)
         except Exception as e:
             # Contracts are written in Spark SQL: `SHA2(x, 256)` and `x RLIKE '...'` do not exist
             # in DuckDB, so a contract that runs on Databricks errored here (LakeWell member match
@@ -514,7 +538,7 @@ class DuckDBAdapter(EngineAdapter):
                 try:
                     self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS {translated}")
                     logger.info("DuckDB SQL transform ran after translating Spark SQL to DuckDB")
-                    return view_name
+                    return self._one_column_per_name(table_name, view_name)
                 except Exception as e2:
                     logger.warning(f"DuckDB SQL transform failed, also after translation: {e2}")
             logger.warning(f"DuckDB SQL transform failed: {e}")

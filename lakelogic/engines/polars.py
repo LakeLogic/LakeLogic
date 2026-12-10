@@ -272,12 +272,13 @@ class PolarsAdapter(EngineAdapter):
             "BLOB",
             "BINARY",
         }
+        shadowed_warned: set = set()
         uses_exclude = bool(_re.search(r"\bEXCLUDE\b", sql, _re.IGNORECASE))
         if not uses_exclude:
             existing_cols = set(lf.collect_schema().names())
             # Remove REPLACE(...) blocks then find remaining AS aliases
             sql_no_replace = _re.sub(r"\bREPLACE\s*\([^)]*\)", "", sql, flags=_re.IGNORECASE | _re.DOTALL)
-            new_aliases = {m.group(1) for m in _re.finditer(r'\bAS\s+(["\\w]+)', sql_no_replace, _re.IGNORECASE)}
+            new_aliases = {m.group(1) for m in _re.finditer(r'\bAS\s+(["`\w]+)', sql_no_replace, _re.IGNORECASE)}
             # Strip optional quotes, exclude SQL type keywords (e.g. CAST(x AS DATE))
             new_aliases = {
                 a.strip('"').strip("'")
@@ -285,6 +286,27 @@ class PolarsAdapter(EngineAdapter):
                 if a.strip('"').strip("'").upper() not in _SQL_TYPE_KEYWORDS
             }
             cols_to_drop = new_aliases & existing_cols
+
+            def _read_elsewhere(col: str) -> bool:
+                # `amount * 2 AS amount` reads the input `amount`: dropping it first would fail
+                # "column not found". Those go to the DuckDB path, which keeps the computed one.
+                # A qualified read counts too: `COALESCE(f.store_code, 'Online') AS store_code`
+                # reads the input through its alias, and dropping it failed the gold step
+                # "no column named 'store_code' found in table 'f'" (2026-12-09).
+                every = len(_re.findall(rf"(?<!\w){_re.escape(col)}(?!\w)", sql, _re.IGNORECASE))
+                named = len(_re.findall(rf"\bAS\s+[\"`]?{_re.escape(col)}\b", sql, _re.IGNORECASE))
+                return every > named
+
+            # The computed value wins, as on every engine (core.sql_source), and says so: once,
+            # whether the input column is dropped here or replaced by the SQL itself.
+            from lakelogic.core.sql_source import warn_shadowed
+
+            # Only `*` carries the input column through beside the computed one; an explicit
+            # column list names each column once, so there is nothing to warn about.
+            if _re.search(r"(?:\bSELECT|,)\s*(?:\w+\.)?\*", sql, _re.IGNORECASE):
+                warn_shadowed(cols_to_drop)
+                shadowed_warned = set(cols_to_drop)
+            cols_to_drop = {c for c in cols_to_drop if not _read_elsewhere(c)}
             if cols_to_drop:
                 lf = lf.drop(list(cols_to_drop))
 
@@ -402,9 +424,18 @@ class PolarsAdapter(EngineAdapter):
                     raise
                 logger.info("SQL transform: retrying as DuckDB SQL translated from Spark SQL")
                 rel = con.query(translated)
-            out = rel.pl().lazy()
+            out = rel.pl()
             con.close()
-            return out
+            # DuckDB renamed a repeated column `x_1` and kept the INPUT value under `x`: the
+            # computed value wins, as on every engine (core.sql_source).
+            from lakelogic.core.sql_source import suffixed_duplicates, warn_shadowed
+
+            copies = suffixed_duplicates(df.columns, out.columns)
+            if copies:
+                if not set(copies) <= shadowed_warned:
+                    warn_shadowed(set(copies) - shadowed_warned)
+                out = out.with_columns([pl.col(c).alias(b) for b, c in copies.items()]).drop(list(copies.values()))
+            return out.lazy()
 
     def _regex_sql(self, field: str, pattern: str) -> str:
         """Polars SQL regex predicate.
