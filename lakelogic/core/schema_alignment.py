@@ -373,4 +373,4 @@ def _arrow_type(spark_type: str) -> Any:
         return pa.timestamp("us", tz="UTC")
     if spark_type == "timestamp_ntz":
         return pa.timestamp("us")
-    return pa.type_for_alias(arrow_type(spark_type))
+    return pa.type_for_alias(arrow_type(spark_type))  # decimal(p,s) is handled above

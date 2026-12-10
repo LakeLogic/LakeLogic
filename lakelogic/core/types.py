@@ -54,21 +54,24 @@ listed in :data:`COLLAPSES_WIDTH` and are checked for *kind* (integer stays an
 integer) rather than for exact width, so the guard stays true instead of being
 switched off.
 
-``decimal`` maps to a 64-bit float on every engine, not to a true decimal type.
-That was an existing, deliberate choice — DuckDB maps decimal to DOUBLE and Polars
-to Float64, so a real ``DecimalType`` on Spark would make Spark the odd engine out
-and the same contract would yield ``Decimal('12.340000000')`` on one engine and
-``12.34`` on another. Cross-engine agreement is the property this corpus exists to
-protect. Revisit all three together if exact decimal semantics are ever needed.
-Parameterised ``decimal(p,s)`` is handled separately by ``core/ddl._resolve_type``
-and keeps its precision.
+A bare ``decimal`` (no precision) maps to a 64-bit float on every engine. The engines all
+HAVE exact decimals; what they disagree on is the default precision of a bare one: DuckDB
+reads it as DECIMAL(18,3), Spark as DECIMAL(10,0) (which drops the pence), and Polars needs
+one stated. Rather than let the same contract mean three things, bare ``decimal`` is double.
+
+Write ``decimal(p,s)`` (or ``numeric(p,s)``) for an exact value: it resolves through
+:func:`spec_for` like any other type (``DECIMAL(p,s)`` / ``NUMBER(p,s)`` / ``NUMERIC(p,s)``,
+Arrow ``decimal128``, ``pl.Decimal``, Spark ``DecimalType``), so the column is CREATEd, CAST
+and schema-checked as the same decimal on every engine. Before (2026-12-10) only the DDL knew
+it: the table was created ``decimal(10,2)``, and the next run's schema check could not map
+the contract's type and stopped the pipeline asking for a migration.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, Optional
+from typing import Any, Dict, FrozenSet, Optional, Tuple
 
 # Every SQL dialect the registry can render. `polars` is not here: it is not a
 # SQL dialect and has its own column on each row.
@@ -87,6 +90,7 @@ BOOL = "bool"
 TEMPORAL = "temporal"
 BINARY = "binary"
 COMPLEX = "complex"
+DECIMAL = "decimal"  # exact: decimal(p,s) only; a bare `decimal` is FLOAT (see module docstring)
 
 
 @dataclass(frozen=True)
@@ -500,8 +504,56 @@ def _key(contract_type: str) -> str:
     return (contract_type or "").strip().lower()
 
 
+_DECIMAL_PARAM = re.compile(r"^(?:decimal|numeric)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)$")
+_DECIMAL_SPECS: Dict[Tuple[int, int], TypeSpec] = {}
+
+
+def decimal_params(contract_type: str) -> Optional[Tuple[int, int]]:
+    """``(precision, scale)`` for ``decimal(p,s)`` / ``numeric(p,s)`` / ``decimal(p)``, else None.
+
+    Raises :class:`UnknownContractType` for a precision outside 1-76 or a scale above the precision:
+    no engine stores that, and guessing a nearby type is how a declared type gets silently changed.
+    """
+    m = _DECIMAL_PARAM.match(_key(contract_type))
+    if not m:
+        return None
+    p, s = int(m.group(1)), int(m.group(2) or 0)
+    if not 1 <= p <= 76 or s > p:
+        raise UnknownContractType(
+            f"contract type {contract_type!r}: precision must be 1-76 and scale at most the precision"
+        )
+    return p, s
+
+
+def _decimal_spec(p: int, s: int) -> TypeSpec:
+    """The exact-decimal row for one (precision, scale), built once and cached."""
+    if (p, s) not in _DECIMAL_SPECS:
+        exact = f"DECIMAL({p},{s})"
+        # BigQuery: NUMERIC holds scale <= 9 and at most 29 integer digits; BIGNUMERIC the rest.
+        bigquery = f"NUMERIC({p},{s})" if s <= 9 and p - s <= 29 else f"BIGNUMERIC({p},{s})"
+        _DECIMAL_SPECS[(p, s)] = _spec(
+            f"decimal({p},{s})",
+            DECIMAL,
+            arrow=f"decimal128({p}, {s})" if p <= 38 else f"decimal256({p}, {s})",
+            polars="Decimal",
+            spark=exact,
+            databricks=exact,
+            duckdb=exact,
+            sqlite="NUMERIC",  # SQLite has no fixed-point type; NUMERIC is its closest affinity
+            snowflake=f"NUMBER({p},{s})",
+            bigquery=bigquery,
+            postgresql=f"NUMERIC({p},{s})",
+            mysql=exact,
+            mssql=exact,
+        )
+    return _DECIMAL_SPECS[(p, s)]
+
+
 def spec_for(contract_type: str) -> TypeSpec:
     key = _key(contract_type)
+    params = decimal_params(key)
+    if params is not None:
+        return _decimal_spec(*params)
     try:
         return _REGISTRY[key]
     except KeyError:
@@ -513,6 +565,11 @@ def spec_for(contract_type: str) -> TypeSpec:
 
 
 def is_known(contract_type: str) -> bool:
+    try:
+        if decimal_params(contract_type) is not None:
+            return True
+    except UnknownContractType:
+        return False
     return _key(contract_type) in _REGISTRY
 
 
@@ -546,18 +603,62 @@ def known_types() -> FrozenSet[str]:
     return frozenset(_REGISTRY)
 
 
+class _TypeMap(dict):
+    """A registry map that also answers for ``decimal(p,s)``, which no fixed dict can list.
+
+    Engines look types up with ``map.get(t)`` / ``t in map``; without this, an exact decimal fell
+    through to their string default and was cast to text."""
+
+    def __init__(self, data: Dict[str, Any], render):
+        super().__init__(data)
+        self._render = render
+
+    def _decimal(self, key: Any):
+        try:
+            return self._render(spec_for(key)) if decimal_params(str(key)) is not None else None
+        except UnknownContractType:
+            return None
+
+    def __missing__(self, key):
+        value = self._decimal(key)
+        if value is None:
+            raise KeyError(key)
+        return value
+
+    def get(self, key, default=None):
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        value = self._decimal(key)
+        return default if value is None else value
+
+    def __contains__(self, key) -> bool:
+        return dict.__contains__(self, key) or self._decimal(key) is not None
+
+
 def as_ddl_map() -> Dict[str, Dict[str, str]]:
     """``{logical: {dialect: type}}`` — the shape ``core/ddl`` consumed before."""
-    return {logical: dict(spec.ddl) for logical, spec in _REGISTRY.items()}
+    return _TypeMap({logical: dict(spec.ddl) for logical, spec in _REGISTRY.items()}, lambda s: dict(s.ddl))
 
 
 def as_cast_map(dialect: str) -> Dict[str, str]:
     """``{logical: cast type}`` for one dialect — what an engine needs."""
-    return {logical: spec.cast_type(dialect) for logical, spec in _REGISTRY.items()}
+    return _TypeMap(
+        {logical: spec.cast_type(dialect) for logical, spec in _REGISTRY.items()}, lambda s: s.cast_type(dialect)
+    )
 
 
 def as_arrow_map() -> Dict[str, str]:
-    return {logical: spec.arrow for logical, spec in _REGISTRY.items()}
+    return _TypeMap({logical: spec.arrow for logical, spec in _REGISTRY.items()}, lambda s: s.arrow)
+
+
+def pyarrow_type(contract_type: str):
+    """The pyarrow DataType for a contract type: ``pa.type_for_alias`` cannot parse a decimal."""
+    import pyarrow as pa
+
+    params = decimal_params(contract_type)
+    if params is not None:
+        return (pa.decimal128 if params[0] <= 38 else pa.decimal256)(*params)
+    return pa.type_for_alias(arrow_type(contract_type))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -608,6 +709,9 @@ _KIND_BY_PHYSICAL = {
     "FLOAT64": FLOAT,
     "DOUBLE PRECISION": FLOAT,
     "NUMBER": FLOAT,
+    "DECIMAL": DECIMAL,
+    "NUMERIC": DECIMAL,
+    "BIGNUMERIC": DECIMAL,
     "BOOLEAN": BOOL,
     "BOOL": BOOL,
     "DATE": TEMPORAL,
@@ -645,6 +749,8 @@ def polars_dtype(contract_type: str):
 
     spec = spec_for(contract_type)
     name = spec.polars
+    if spec.kind == DECIMAL:
+        return pl.Decimal(*decimal_params(contract_type))
     dtype = getattr(pl, name, None)
     if dtype is None:  # pragma: no cover - a Polars rename would be a hard error
         raise UnknownContractType(f"polars has no dtype named {name!r} (contract type {contract_type!r})")
@@ -706,6 +812,9 @@ def spark_type_name(contract_type: str) -> Optional[str]:
     Polars / DuckDB install without pyspark see a contract with no types: declared columns were
     not added, type changes did not stop the run and ``migrate`` changed nothing, all silently.
     """
+    params = decimal_params(contract_type)
+    if params is not None:
+        return f"decimal({params[0]},{params[1]})"  # Spark's simpleString for DecimalType
     name = _SPARK_OBJECT_BY_ARROW.get(spec_for(contract_type).arrow)
     return _SPARK_SIMPLE_BY_OBJECT.get(name) if name else None
 
@@ -719,6 +828,9 @@ def spark_type_object(contract_type: str):
     """
     from pyspark.sql import types as st
 
+    params = decimal_params(contract_type)
+    if params is not None:
+        return st.DecimalType(*params)
     spec = spec_for(contract_type)
     name = _SPARK_OBJECT_BY_ARROW.get(spec.arrow)
     return getattr(st, name)() if name else None
