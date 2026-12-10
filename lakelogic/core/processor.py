@@ -6845,7 +6845,10 @@ class DataProcessor:
 
         layout = _fixed_width_layout(opts, fields)
         rl = opts.get("record_length")
-        df = spark.read.text(paths).withColumn("_source_file", F.input_file_name())
+        # `_metadata.file_path`, not `input_file_name()`: Unity Catalog refuses the latter
+        # (UC_COMMAND_NOT_SUPPORTED), which failed every fixed-width bronze on Databricks
+        # (LakeAir scheduled_flight, LakeSignal number_port, 2026-12-09).
+        df = spark.read.text(paths).select("*", F.col("_metadata.file_path").alias("_source_file"))
         skip_rows, skip_footer = int(opts.get("skip_rows") or 0), int(opts.get("skip_footer") or 0)
         if skip_rows or skip_footer:
             # Header/trailer records are per FILE; line order within a file is the read order.
