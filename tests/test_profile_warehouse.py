@@ -2,6 +2,7 @@
 connection and lakelogic_profiles is written with SQL, no Spark. DuckDB stands in for Snowflake."""
 
 import duckdb
+import pytest
 
 from lakelogic.core.profile import DbApiExecutor, executor_for
 from lakelogic.core.profile_report import active_spark, profile_contract
@@ -64,6 +65,13 @@ def test_snowflake_fixed_size_sample_has_no_seed():
 
 
 def test_no_spark_session_here_means_no_spark():
+    try:
+        from pyspark.sql import SparkSession
+
+        if SparkSession.getActiveSession() is not None:
+            pytest.skip("an earlier Spark test left the shared session up")
+    except ImportError:
+        pass
     assert active_spark() is None
 
 

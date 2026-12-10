@@ -27,10 +27,11 @@ def iceberg_spark(tmp_path_factory):
     from pyspark.sql import SparkSession
 
     active = SparkSession.getActiveSession()
-    if active is not None:
+    shared = active is not None and bool(active.conf.get("spark.sql.catalog.local", None))
+    if active is not None and not shared:
         active.stop()
     warehouse = tmp_path_factory.mktemp("iceberg_wh").as_posix()
-    spark = (
+    spark = active if shared else (
         SparkSession.builder.master("local[1]")
         .appName("lakelogic-iceberg-stream")
         .config("spark.jars", str(JAR))
@@ -44,7 +45,8 @@ def iceberg_spark(tmp_path_factory):
         .getOrCreate()
     )
     yield spark
-    spark.stop()
+    if not shared:
+        spark.stop()  # the shared conftest session stays up for later modules
 
 
 class _Collect:

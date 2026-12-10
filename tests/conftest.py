@@ -85,14 +85,22 @@ def _windows_hadoop_home() -> None:
     os.environ["HADOOP_HOME"] = hadoop_home
 
 
-_tried = False
+_ICEBERG_JAR = next(
+    iter(
+        sorted((Path.home() / ".ivy2.5.2" / "jars").glob("org.apache.iceberg_iceberg-spark-runtime-4.0_2.13-*.jar"))
+        + sorted((Path.home() / ".ivy2" / "jars").glob("org.apache.iceberg_iceberg-spark-runtime-4.0_2.13-*.jar"))
+    ),
+    None,
+)
 
 
 def _ensure_delta_session(tmp_path_factory) -> None:
-    global _tried
-    if _tried:
-        return
-    _tried = True
+    """One Spark session for the whole run, with Delta AND (when its jar is cached) Iceberg.
+
+    Jars load only when the JVM starts, so a later module cannot add Iceberg to a running JVM:
+    the Iceberg modules used to stop this session and build their own, found no Iceberg classes,
+    then left every later Delta test on a session without Delta. Loading both here, and
+    rebuilding if a test stopped the session, keeps the suite order-independent."""
     try:
         from delta import configure_spark_with_delta_pip
         from pyspark.sql import SparkSession
@@ -112,6 +120,18 @@ def _ensure_delta_session(tmp_path_factory) -> None:
         .config("spark.driver.host", "127.0.0.1")
         .config("spark.sql.shuffle.partitions", "1")
     )
+    if _ICEBERG_JAR is not None:
+        builder = (
+            builder.config("spark.jars", str(_ICEBERG_JAR))
+            .config(
+                "spark.sql.extensions",
+                "io.delta.sql.DeltaSparkSessionExtension,"
+                "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
+            )
+            .config("spark.sql.catalog.local", "org.apache.iceberg.spark.SparkCatalog")
+            .config("spark.sql.catalog.local.type", "hadoop")
+            .config("spark.sql.catalog.local.warehouse", tmp_path_factory.mktemp("iceberg_wh").as_posix())
+        )
     try:
         configure_spark_with_delta_pip(builder).getOrCreate().sparkContext.setLogLevel("ERROR")
     except Exception:
