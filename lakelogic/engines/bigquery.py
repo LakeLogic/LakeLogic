@@ -504,6 +504,18 @@ class BigQueryAdapter(EngineAdapter):
             pos = start + len(rep)
         return out
 
+    def _to_bigquery(self, sql: str, *, fragment: bool = False) -> str:
+        """Contract SQL (Spark's dialect) as BigQuery SQL: the sqlglot-based translator first
+        (`bigquery_sql`), else the older string rewrites below."""
+        if not sql:
+            return sql
+        from lakelogic.engines.bigquery_sql import to_bigquery
+
+        out = to_bigquery(sql, fragment=fragment)
+        if out is not None:
+            return out
+        return self._rewrite_functions(sql if fragment else self._normalize_sql_types(sql))
+
     def _rewrite_functions(self, sql: str) -> str:
         """Translate warehouse/Spark SQL that BigQuery lacks. Contracts share one raw
         SQL string across engines, so the translation lives here, not in the contract.
@@ -527,8 +539,58 @@ class BigQueryAdapter(EngineAdapter):
             "TO_DATE",
             lambda a: f"DATE(CAST({a[0]} AS TIMESTAMP))" if len(a) == 1 else None,
         )
+        out = self._rewrite_call(out, "SHA2", self._sha2)
+        out = self._rewrite_rlike(out)
         out = re.sub(r"\bUNION\b(?!\s+(?:ALL|DISTINCT)\b)", "UNION DISTINCT", out, flags=re.IGNORECASE)
         return out
+
+    @staticmethod
+    def _sha2(args: List[str]) -> Optional[str]:
+        """``SHA2(x, 256|512)`` → ``TO_HEX(SHA256|SHA512(x))``: Spark returns a hex string,
+        BigQuery's SHA256 returns BYTES, so TO_HEX keeps the column a string. BigQuery has no
+        SHA2 ("Function not found: SHA2", live 2026-12-09)."""
+        bits = args[1].strip() if len(args) == 2 else "256"
+        if len(args) not in (1, 2) or bits not in ("0", "256", "512"):
+            return None
+        return f"TO_HEX(SHA{'512' if bits == '512' else '256'}({args[0]}))"
+
+    @staticmethod
+    def _rewrite_rlike(sql: str) -> str:
+        """``x [NOT] RLIKE|REGEXP 'p'`` → ``[NOT] REGEXP_CONTAINS(x, 'p')``. BigQuery has neither
+        operator (syntax error at the pattern, live 2026-12-09). The left operand is a
+        parenthesised call/expression or a dotted/backticked identifier."""
+        import re
+
+        op = re.compile(r"\s+(NOT\s+)?(?:RLIKE|REGEXP)\s+('(?:[^'\\]|\\.)*')", re.IGNORECASE)
+        out = sql
+        while True:
+            m = op.search(out)
+            if not m:
+                return out
+            end = m.start()
+            i = end - 1
+            if i >= 0 and out[i] == ")":
+                depth = 0
+                while i >= 0:
+                    if out[i] == ")":
+                        depth += 1
+                    elif out[i] == "(":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    i -= 1
+                i -= 1
+                while i >= 0 and (out[i].isalnum() or out[i] == "_"):
+                    i -= 1
+            else:
+                while i >= 0 and (out[i].isalnum() or out[i] in "_.`"):
+                    i -= 1
+            start = i + 1
+            left = out[start:end]
+            if not left.strip():
+                return out
+            neg = "NOT " if m.group(1) else ""
+            out = f"{out[:start]}{neg}REGEXP_CONTAINS({left}, {m.group(2)}){out[m.end():]}"
 
     @staticmethod
     def _escape_str(text: str) -> str:
@@ -585,7 +647,7 @@ class BigQueryAdapter(EngineAdapter):
                 step = self._temp_name(f"{phase}_sql_{idx}")
                 self._execute(
                     client,
-                    f"CREATE OR REPLACE TEMP TABLE {step} AS {self._rewrite_functions(self._normalize_sql_types(trans.sql))}",  # noqa: E501
+                    f"CREATE OR REPLACE TEMP TABLE {step} AS {self._to_bigquery(trans.sql)}",  # noqa: E501
                 )
                 current = step
                 idx += 1
@@ -763,7 +825,7 @@ class BigQueryAdapter(EngineAdapter):
             return self._build_unpivot_sql(trans.unpivot, source_table="source")
 
         if trans.filter:
-            return f"SELECT * FROM source WHERE {trans.filter.sql}"
+            return f"SELECT * FROM source WHERE {self._to_bigquery(trans.filter.sql, fragment=True)}"
 
         if trans.deduplicate:
             on_cols = ", ".join(self._quote_ident(col) for col in trans.deduplicate.on)
@@ -784,7 +846,7 @@ class BigQueryAdapter(EngineAdapter):
             """
 
         if trans.derive:
-            return f"SELECT *, ({trans.derive.sql}) AS {self._quote_ident(trans.derive.field)} FROM source"
+            return f"SELECT *, ({self._to_bigquery(trans.derive.sql, fragment=True)}) AS {self._quote_ident(trans.derive.field)} FROM source"
 
         if trans.lookup:
             value_expr = f"ref.{self._quote_ident(trans.lookup.value)}"
@@ -999,7 +1061,7 @@ class BigQueryAdapter(EngineAdapter):
 
         for rule in row_rules:
             err = self._escape_str(f"Rule failed: {plain_text(rule.name)} ({rule.sql})")
-            cond = f"NOT COALESCE(({self._rewrite_functions(rule.sql)}), FALSE)"
+            cond = f"NOT COALESCE(({self._to_bigquery(rule.sql, fragment=True)}), FALSE)"
             error_exprs.append(f"IF({cond}, '{err}', NULL)")
             cat = self._escape_str(runtime_category(rule))
             category_exprs.append(f"IF({cond}, '{cat}', NULL)")
@@ -1082,8 +1144,8 @@ class BigQueryAdapter(EngineAdapter):
             # are written once for every engine; BigQuery needs them translated like any SQL.
             # `{dataset}` / `{source}` name the table under test, as on every other engine.
             view = self.contract.dataset or "source"
-            sql = rule.sql.replace("{dataset}", view).replace("{source}", view)
-            job = client.query(self._rewrite_functions(sql), job_config=self._job_config())
+            sql = self._to_bigquery(rule.sql.replace("{dataset}", view).replace("{source}", view))
+            job = client.query(sql, job_config=self._job_config())
             result = job.result()
             val = list(result)[0][0] if result.total_rows else None
 
@@ -1092,7 +1154,7 @@ class BigQueryAdapter(EngineAdapter):
             if val is None:
                 passed = null_means_no_rows(
                     sql,
-                    lambda q: list(client.query(self._rewrite_functions(q), job_config=self._job_config()).result())[0][
+                    lambda q: list(client.query(q, job_config=self._job_config()).result())[0][
                         0
                     ],
                     dialect="bigquery",

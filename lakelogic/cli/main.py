@@ -331,6 +331,33 @@ def _display_trace(trace: Any):
     typer.echo("")
 
 
+_RUN_LOG_KEYS = ("run_log_dir", "run_log_path", "run_log_table")
+
+
+def _inherit_system_run_log(contract_data: dict, contract_path: Path, max_up: int = 8) -> None:
+    """Fill a contract's run-log keys from the nearest ``_system.yaml`` metadata, as the
+    pipeline does. A key the contract sets itself wins."""
+    meta = contract_data.get("metadata") if isinstance(contract_data.get("metadata"), dict) else {}
+    if any(meta.get(k) for k in _RUN_LOG_KEYS):
+        return
+    d = Path(contract_path).resolve().parent
+    for _ in range(max_up):
+        sys_file = d / "_system.yaml"
+        if sys_file.exists():
+            from lakelogic.core.contract_yaml import load_contract_yaml
+
+            with open(sys_file, "r", encoding="utf-8") as f:
+                system = load_contract_yaml(f) or {}
+            sys_meta = system.get("metadata") if isinstance(system, dict) else None
+            found = {k: sys_meta[k] for k in _RUN_LOG_KEYS if isinstance(sys_meta, dict) and sys_meta.get(k)}
+            if found:
+                contract_data["metadata"] = {**meta, **found}
+            return
+        if d.parent == d:
+            return
+        d = d.parent
+
+
 @app.command(rich_help_panel="Contract Execution")
 def validate(
     contract: Path = typer.Option(..., "--contract", "-c", help="Path to the contract YAML file."),
@@ -389,6 +416,12 @@ def validate(
         if not contract_data:
             typer.secho("❌ Contract file is empty.", fg=typer.colors.RED)
             raise typer.Exit(1)
+
+        # The run log is the system's (`_system.yaml` metadata), and the pipeline copies it into
+        # each contract before running it (pipeline/runner.py). Do the same here, or every
+        # incremental contract in a mesh fails as having no run log when validated on its own.
+        if isinstance(contract_data, dict):
+            _inherit_system_run_log(contract_data, contract)
 
         # Pre-flight materialization validation (opt-in). Dict-based, so it runs
         # even for contracts that need runtime context to fully parse — the same

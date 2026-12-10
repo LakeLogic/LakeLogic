@@ -371,6 +371,37 @@ def _slo_covers(layer_slo, entity: str) -> bool:
     return not any(entity == p or fnmatch(entity, p) for p in exclude)
 
 
+class _BigQueryConnection:
+    """A BigQuery client shaped like a DB-API connection (``cursor().execute/fetchone/fetchall``),
+    so the SQL branches written for Snowflake run on BigQuery too. Table names such as
+    ``lakelogic-gcp-dev.sales.silver_x`` are backticked: an unquoted ``-`` is a syntax error."""
+
+    _TABLE = re.compile(r"(?<![`\w.-])([A-Za-z0-9_-]*-[A-Za-z0-9_-]*\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+)(?![`\w])")
+
+    def __init__(self, client: Any):
+        self.client = client
+
+    def cursor(self) -> "_BigQueryConnection._Cursor":
+        return self._Cursor(self.client)
+
+    class _Cursor:
+        def __init__(self, client: Any):
+            self.client, self._rows = client, []
+
+        def execute(self, sql: str) -> None:
+            sql = _BigQueryConnection._TABLE.sub(lambda m: f"`{m.group(1)}`", sql)
+            self._rows = [tuple(r.values()) for r in self.client.query(sql).result()]
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def close(self) -> None:
+            self._rows = []
+
+
 class SLOValidator:
     """
     Validates Data Contracts and Domain Registries against their defined Service Levels (SLOs).
@@ -389,6 +420,7 @@ class SLOValidator:
         duckdb_con: Any = None,
         storage_options: dict = None,
         snowflake_con: Any = None,
+        bigquery_client: Any = None,
     ):
         self.registry = registry
         self.spark = spark
@@ -404,6 +436,13 @@ class SLOValidator:
         #: report would come back EMPTY AND PASSING. That is the one outcome this class
         #: must never produce, so the engine gets a real branch of its own.
         self.snowflake_con = snowflake_con
+        #: A `google.cloud.bigquery.Client`. BigQuery holds the medallion in tables, like
+        #: Snowflake, so it takes the same SQL branches through a cursor-shaped wrapper
+        #: (`_BigQueryConnection`) that backticks `project-id.dataset.table` names.
+        self.bigquery_client = bigquery_client
+        #: The table-holding SQL engine (Snowflake or BigQuery) every SQL branch uses.
+        self._sql_con = snowflake_con or (_BigQueryConnection(bigquery_client) if bigquery_client else None)
+        self._sql_dialect = "snowflake" if snowflake_con else ("bigquery" if bigquery_client else "")
         self._storage_options = storage_options
 
     def _has_engine(self) -> bool:
@@ -413,7 +452,7 @@ class SLOValidator:
         returns `[]` from each check and the report is `passed` — a green tick over
         nothing measured, which is worse than no check at all.
         """
-        return bool(self.spark or self.polars or self.duckdb_con or self.snowflake_con)
+        return bool(self.spark or self.polars or self.duckdb_con or self._sql_con)
 
     def _snowflake_fetchone(self, sql: str):
         """Run one query on the Snowflake connection and return the first row, or None.
@@ -424,7 +463,7 @@ class SLOValidator:
         `MAX(updated_at)` resolves to the real `UPDATED_AT`. Quoting them here would make
         every column lookup fail.
         """
-        cur = self.snowflake_con.cursor()
+        cur = self._sql_con.cursor()
         try:
             cur.execute(sql)
             return cur.fetchone()
@@ -629,7 +668,7 @@ class SLOValidator:
                     if self.spark:
                         row = self.spark.sql(f"SELECT MAX({col}) as latest_ts FROM {table_name}").first()
                         latest_ts = row["latest_ts"]
-                    elif self.snowflake_con:
+                    elif self._sql_con:
                         # A TABLE, like Spark — not a path like duckdb/polars. Snowflake
                         # holds the medallion in real tables, so the same `table_name` the
                         # engine writes to is the one to read.
@@ -903,7 +942,7 @@ class SLOValidator:
                             ORDER BY timestamp DESC
                             LIMIT 1
                         """).first()
-                elif self.snowflake_con:
+                elif self._sql_con:
                     # Same shape as the Spark branch above, including its fallback: a run
                     # log written before `pipeline_run_id`/`run_id` existed would fail the
                     # wide SELECT, and letting that surface would turn a correct verdict
@@ -1434,10 +1473,10 @@ class SLOValidator:
             if self.spark:
                 spark_ref = resolve_run_log_ref(run_log_table, "spark")
                 rows = _first_that_runs(lambda cols: self.spark.sql(_query(cols, spark_ref)).collect())
-            elif self.snowflake_con:
+            elif self._sql_con:
 
                 def _sf(cols):
-                    cur = self.snowflake_con.cursor()
+                    cur = self._sql_con.cursor()
                     try:
                         cur.execute(_query(cols, run_log_table))
                         return cur.fetchall()
@@ -1541,7 +1580,7 @@ class SLOValidator:
             _contract_retention(getattr(c, "contract_dict", None)) for c in self.registry.get_active_contracts()
         ):
             return []
-        if not self.spark and not self.polars and not self.duckdb_con:
+        if not self.spark and not self.polars and not self.duckdb_con and not self._sql_con:
             logger.warning(
                 "SLOValidator.check_retention requires a Spark session, polars=True, or duckdb_con. Skipping."
             )
@@ -1666,6 +1705,13 @@ class SLOValidator:
                             f"SELECT MIN(TRY_CAST({src_col} AS TIMESTAMP)) AS min_ts FROM {table_name}"
                         ).first()
                         min_ts = row["min_ts"] if row else None
+                    elif self._sql_con:
+                        # Snowflake and BigQuery hold tables, not files: read the table. Each
+                        # has its own lenient cast (Snowflake's TRY_CAST takes only strings).
+                        cast = (f"SAFE_CAST({src_col} AS TIMESTAMP)" if self._sql_dialect == "bigquery"
+                                else f"TRY_TO_TIMESTAMP(TO_VARCHAR({src_col}))")
+                        res = self._snowflake_fetchone(f"SELECT MIN({cast}) AS min_ts FROM {table_name}")
+                        min_ts = res[0] if res else None
                     elif self.duckdb_con:
                         try:
                             res = self.duckdb_con.execute(

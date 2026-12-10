@@ -71,7 +71,7 @@ def test_row_rule_sql_is_translated_too():
     adapter._apply_row_rules(_Client(), "project.dataset.src", [])
     (built,) = captured
     # The condition BigQuery evaluates is translated; the rule's own text stays in the message.
-    assert "NOT COALESCE((ARRAY_TO_STRING([a, b], '-') IS NOT NULL), FALSE)" in built, built
+    assert "NOT COALESCE((NOT ARRAY_TO_STRING([a, b], '-') IS NULL), FALSE)" in built, built
     assert "NOT COALESCE((CONCAT_WS(" not in built
 
 
