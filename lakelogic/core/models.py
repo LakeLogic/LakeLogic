@@ -1712,6 +1712,8 @@ class DataContract(BaseModel):
         "customProperties",
         "observatory",
         "compliance",
+        # OLC declared metrics (olc.models.metrics): carried for the SaaS, not run here.
+        "metrics",
     }
     _PRIVATE_EXTRA_KEYS: set = {
         "_base_path",

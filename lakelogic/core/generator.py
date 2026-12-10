@@ -5874,8 +5874,11 @@ class DataGenerator:
         return pools
 
     def _load_yaml(self) -> Dict[str, Any]:
+        # libyaml's C loader when installed: same safe types, several times faster. A test run
+        # loads one generator per table, and the pure-Python parser was 5s of 163 (2026-12-09).
+        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
         with open(self.contract_path, encoding="utf-8") as fh:
-            return yaml.safe_load(fh) or {}
+            return yaml.load(fh, Loader=loader) or {}
 
     def _extract_fields(self) -> List[Dict[str, Any]]:
         model = self._contract_raw.get("model") or {}
