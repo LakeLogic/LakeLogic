@@ -26,7 +26,7 @@ def replace_table_name(sql: str, name: str, table: str) -> str:
 
     out, last = [], 0
     for m in _OPAQUE.finditer(sql):
-        out.append(code(sql[last:m.start()]))
+        out.append(code(sql[last : m.start()]))
         out.append(m.group(0))
         last = m.end()
     out.append(code(sql[last:]))

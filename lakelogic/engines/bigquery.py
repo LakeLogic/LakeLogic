@@ -590,7 +590,7 @@ class BigQueryAdapter(EngineAdapter):
             if not left.strip():
                 return out
             neg = "NOT " if m.group(1) else ""
-            out = f"{out[:start]}{neg}REGEXP_CONTAINS({left}, {m.group(2)}){out[m.end():]}"
+            out = f"{out[:start]}{neg}REGEXP_CONTAINS({left}, {m.group(2)}){out[m.end() :]}"
 
     @staticmethod
     def _escape_str(text: str) -> str:
@@ -1154,9 +1154,7 @@ class BigQueryAdapter(EngineAdapter):
             if val is None:
                 passed = null_means_no_rows(
                     sql,
-                    lambda q: list(client.query(q, job_config=self._job_config()).result())[0][
-                        0
-                    ],
+                    lambda q: list(client.query(q, job_config=self._job_config()).result())[0][0],
                     dialect="bigquery",
                 )
             elif rule.must_be_between:

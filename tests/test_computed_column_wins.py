@@ -113,13 +113,21 @@ def test_a_declared_column_the_input_lacks_computed_after_alignment(engine, warn
     contract = {
         "version": "1.0.0",
         "info": {"title": "T", "table_name": "t"},
-        "model": {"fields": [
-            {"name": "id", "type": "integer"}, {"name": "status", "type": "string"},
-            {"name": "hn", "type": "string"}, {"name": "live", "type": "long"},
-        ]},
-        "transformations": [{"sql": (
-            "SELECT *, SUM(CASE WHEN status <> 'merged' THEN 1 ELSE 0 END) OVER (PARTITION BY hn) AS live FROM source"
-        )}],
+        "model": {
+            "fields": [
+                {"name": "id", "type": "integer"},
+                {"name": "status", "type": "string"},
+                {"name": "hn", "type": "string"},
+                {"name": "live", "type": "long"},
+            ]
+        },
+        "transformations": [
+            {
+                "sql": (
+                    "SELECT *, SUM(CASE WHEN status <> 'merged' THEN 1 ELSE 0 END) OVER (PARTITION BY hn) AS live FROM source"
+                )
+            }
+        ],
         "quality": {"row_rules": [{"name": "one_live", "sql": "status = 'merged' OR live = 1"}]},
     }
     result = DataProcessor(engine=engine, contract=contract).run(rows)

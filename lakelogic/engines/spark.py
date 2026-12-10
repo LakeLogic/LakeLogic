@@ -257,7 +257,6 @@ class SparkAdapter(EngineAdapter):
         df.createOrReplaceTempView(tbl_name)
         spark = df.sparkSession
 
-
         # SCD2 columns (surrogate key, effective_from/to, is_current, version) are written by
         # the materializer AFTER this runs. Polars and DuckDB defer a rule over one of them;
         # Spark evaluated it against a frame that does not have the column yet and recorded

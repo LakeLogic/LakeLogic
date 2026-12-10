@@ -496,9 +496,7 @@ class DuckDBAdapter(EngineAdapter):
             return view_name
         warn_shadowed(copies)
         gone = set(copies.values())
-        cols = ", ".join(
-            f'"{copies[c]}" AS "{c}"' if c in copies else f'"{c}"' for c in after if c not in gone
-        )
+        cols = ", ".join(f'"{copies[c]}" AS "{c}"' if c in copies else f'"{c}"' for c in after if c not in gone)
         fixed = f"{view_name}_one"
         self.con.sql(f"CREATE OR REPLACE VIEW {fixed} AS SELECT {cols} FROM {view_name}")
         return fixed

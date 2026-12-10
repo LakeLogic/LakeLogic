@@ -1708,8 +1708,11 @@ class SLOValidator:
                     elif self._sql_con:
                         # Snowflake and BigQuery hold tables, not files: read the table. Each
                         # has its own lenient cast (Snowflake's TRY_CAST takes only strings).
-                        cast = (f"SAFE_CAST({src_col} AS TIMESTAMP)" if self._sql_dialect == "bigquery"
-                                else f"TRY_TO_TIMESTAMP(TO_VARCHAR({src_col}))")
+                        cast = (
+                            f"SAFE_CAST({src_col} AS TIMESTAMP)"
+                            if self._sql_dialect == "bigquery"
+                            else f"TRY_TO_TIMESTAMP(TO_VARCHAR({src_col}))"
+                        )
                         res = self._snowflake_fetchone(f"SELECT MIN({cast}) AS min_ts FROM {table_name}")
                         min_ts = res[0] if res else None
                     elif self.duckdb_con:

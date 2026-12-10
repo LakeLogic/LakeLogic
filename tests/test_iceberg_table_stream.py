@@ -31,18 +31,22 @@ def iceberg_spark(tmp_path_factory):
     if active is not None and not shared:
         active.stop()
     warehouse = tmp_path_factory.mktemp("iceberg_wh").as_posix()
-    spark = active if shared else (
-        SparkSession.builder.master("local[1]")
-        .appName("lakelogic-iceberg-stream")
-        .config("spark.jars", str(JAR))
-        .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
-        .config("spark.sql.catalog.local", "org.apache.iceberg.spark.SparkCatalog")
-        .config("spark.sql.catalog.local.type", "hadoop")
-        .config("spark.sql.catalog.local.warehouse", warehouse)
-        .config("spark.sql.shuffle.partitions", "1")
-        .config("spark.ui.enabled", "false")
-        .config("spark.driver.host", "127.0.0.1")
-        .getOrCreate()
+    spark = (
+        active
+        if shared
+        else (
+            SparkSession.builder.master("local[1]")
+            .appName("lakelogic-iceberg-stream")
+            .config("spark.jars", str(JAR))
+            .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
+            .config("spark.sql.catalog.local", "org.apache.iceberg.spark.SparkCatalog")
+            .config("spark.sql.catalog.local.type", "hadoop")
+            .config("spark.sql.catalog.local.warehouse", warehouse)
+            .config("spark.sql.shuffle.partitions", "1")
+            .config("spark.ui.enabled", "false")
+            .config("spark.driver.host", "127.0.0.1")
+            .getOrCreate()
+        )
     )
     yield spark
     if not shared:

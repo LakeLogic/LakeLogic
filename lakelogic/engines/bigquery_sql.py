@@ -34,17 +34,32 @@ from sqlglot import exp
 
 _SUBDAY = {"MICROSECOND", "MILLISECOND", "SECOND", "MINUTE", "HOUR"}
 _TRUNC_UNITS = {
-    "YEAR": "YEAR", "YYYY": "YEAR", "YY": "YEAR",
+    "YEAR": "YEAR",
+    "YYYY": "YEAR",
+    "YY": "YEAR",
     "QUARTER": "QUARTER",
-    "MONTH": "MONTH", "MON": "MONTH", "MM": "MONTH",
+    "MONTH": "MONTH",
+    "MON": "MONTH",
+    "MM": "MONTH",
     "WEEK": "ISOWEEK",
-    "DAY": "DAY", "DD": "DAY",
-    "HOUR": "HOUR", "MINUTE": "MINUTE", "SECOND": "SECOND",
+    "DAY": "DAY",
+    "DD": "DAY",
+    "HOUR": "HOUR",
+    "MINUTE": "MINUTE",
+    "SECOND": "SECOND",
 }
 _EXTRACT_PARTS = {
-    "Year": "YEAR", "Quarter": "QUARTER", "Month": "MONTH", "Day": "DAY", "DayOfMonth": "DAY",
-    "Hour": "HOUR", "Minute": "MINUTE", "Second": "SECOND", "WeekOfYear": "ISOWEEK",
-    "DayOfYear": "DAYOFYEAR", "DayOfWeek": "DAYOFWEEK",
+    "Year": "YEAR",
+    "Quarter": "QUARTER",
+    "Month": "MONTH",
+    "Day": "DAY",
+    "DayOfMonth": "DAY",
+    "Hour": "HOUR",
+    "Minute": "MINUTE",
+    "Second": "SECOND",
+    "WeekOfYear": "ISOWEEK",
+    "DayOfYear": "DAYOFYEAR",
+    "DayOfWeek": "DAYOFWEEK",
 }
 _REGEX_META = set(".^$*+?()[]{}|\\")
 _FRAGMENT_ALIAS = "__lakelogic_expr"
@@ -79,7 +94,7 @@ def _unit(node: exp.Expression) -> str:
 
 
 def _string_arg(node: Optional[exp.Expression]) -> Optional[str]:
-    if isinstance(node, _T('Literal')) and node.is_string:
+    if isinstance(node, _T("Literal")) and node.is_string:
         return node.this
     return None
 
@@ -91,7 +106,7 @@ def _one_capturing_group(pattern: str, keep: int) -> str:
     while i < len(pattern):
         ch = pattern[i]
         if ch == "\\":
-            out.append(pattern[i:i + 2])
+            out.append(pattern[i : i + 2])
             i += 2
             continue
         if in_class:
@@ -145,30 +160,30 @@ def _array_expr(node: exp.Expression) -> exp.Expression:
 
 def _rewrite_node(node: exp.Expression) -> exp.Expression:  # noqa: C901 - one dispatch table
     """One Spark node rewritten for BigQuery, or returned unchanged."""
-    if isinstance(node, _T('DataType')) and node.this == exp.DataType.Type.TIMESTAMP:
+    if isinstance(node, _T("DataType")) and node.this == exp.DataType.Type.TIMESTAMP:
         # Spark's TIMESTAMP is an instant: BigQuery's TIMESTAMP (sqlglot would write DATETIME,
         # which then fails beside every real TIMESTAMP column).
         return exp.DataType.build("TIMESTAMPTZ")
-    if isinstance(node, _T('ConcatWs')) and len(node.expressions) >= 2:
+    if isinstance(node, _T("ConcatWs")) and len(node.expressions) >= 2:
         # Both skip NULLs; BigQuery has no CONCAT_WS.
         sep, *parts = node.expressions
         return _raw(f"ARRAY_TO_STRING([{', '.join(_bq(x.transform(_rewrite_node)) for x in parts)}], {_bq(sep)})")
-    if isinstance(node, _T('SHA2')):
+    if isinstance(node, _T("SHA2")):
         bits = node.args.get("length")
         b = bits.name if bits is not None else "256"
         if b in ("0", "256", "512"):
             return _anon("TO_HEX", _anon("SHA512" if b == "512" else "SHA256", node.this))
         return node
-    if isinstance(node, _T('StrToUnix')):
+    if isinstance(node, _T("StrToUnix")):
         x = node.this
         fmt = node.args.get("format")
-        if x is None or isinstance(x, _T('CurrentTimestamp')):
+        if x is None or isinstance(x, _T("CurrentTimestamp")):
             return _raw("UNIX_SECONDS(CURRENT_TIMESTAMP())")
         fmt_s = _string_arg(fmt) or ""
         if not fmt_s or fmt_s.startswith("%Y-%mstrict-%dstrict %H"):
             return _anon("UNIX_SECONDS", exp.cast(x, exp.DataType.build("TIMESTAMPTZ")))
         return _anon("UNIX_SECONDS", exp.StrToTime(this=x, format=fmt))
-    if isinstance(node, _T('RegexpExtract')):
+    if isinstance(node, _T("RegexpExtract")):
         group = node.args.get("group")
         pat = _string_arg(node.expression)
         if group is not None and pat is not None and group.is_int:
@@ -178,20 +193,20 @@ def _rewrite_node(node: exp.Expression) -> exp.Expression:  # noqa: C901 - one d
             new.set("expression", exp.Literal.string(_one_capturing_group(pat, keep)))
             return new
         return node
-    if isinstance(node, _T('DateTrunc', 'TimestampTrunc')):
+    if isinstance(node, _T("DateTrunc", "TimestampTrunc")):
         unit = _TRUNC_UNITS.get(_unit(node))
         if unit:
-            fn = "TIMESTAMP_TRUNC" if isinstance(node, _T('TimestampTrunc')) else "DATE_TRUNC"
+            fn = "TIMESTAMP_TRUNC" if isinstance(node, _T("TimestampTrunc")) else "DATE_TRUNC"
             arg = _bq(node.this) if fn == "TIMESTAMP_TRUNC" else f"DATE({_bq(node.this)})"
             return _raw(f"{fn}({arg}, {unit})")
         return node
-    if isinstance(node, _T('ArrayUniqueAgg')):
+    if isinstance(node, _T("ArrayUniqueAgg")):
         return _raw(f"ARRAY_AGG(DISTINCT {_bq(node.this)} IGNORE NULLS)")
-    if isinstance(node, _T('SortArray', 'ArraySort')):
+    if isinstance(node, _T("SortArray", "ArraySort")):
         asc = node.args.get("asc")
-        desc = " DESC" if isinstance(asc, _T('Boolean')) and not asc.this else ""
+        desc = " DESC" if isinstance(asc, _T("Boolean")) and not asc.this else ""
         return _raw(f"ARRAY(SELECT __e FROM UNNEST({_bq(_array_expr(node.this))}) AS __e ORDER BY __e{desc})")
-    if isinstance(node, _T('MonthsBetween')):
+    if isinstance(node, _T("MonthsBetween")):
         a, b = f"DATE({_bq(node.this)})", f"DATE({_bq(node.expression)})"
         # Spark: whole months when the days match or both are month ends; else + day gap / 31.
         return _raw(
@@ -199,42 +214,54 @@ def _rewrite_node(node: exp.Expression) -> exp.Expression:  # noqa: C901 - one d
             f"OR ({a} = LAST_DAY({a}) AND {b} = LAST_DAY({b})), 0, "
             f"(EXTRACT(DAY FROM {a}) - EXTRACT(DAY FROM {b})) / 31.0))"
         )
-    if isinstance(node, _T('AddMonths')):
+    if isinstance(node, _T("AddMonths")):
         return _raw(f"DATE_ADD(DATE({_bq(node.this)}), INTERVAL {_bq(node.expression)} MONTH)")
     part = _EXTRACT_PARTS.get(type(node).__name__)
-    if part and isinstance(node, _T('Func')) and len([a for a in node.args.values() if a is not None]) == 1:
+    if part and isinstance(node, _T("Func")) and len([a for a in node.args.values() if a is not None]) == 1:
         return _raw(f"EXTRACT({part} FROM {_bq(node.this)})")
-    if isinstance(node, _T('FromTimeZone')):
+    if isinstance(node, _T("FromTimeZone")):
         zone = node.args.get("zone")
         if zone is not None:
             return _raw(f"TIMESTAMP(CAST({_bq(node.this)} AS DATETIME), {_bq(zone)})")
         return node
-    if isinstance(node, _T('DateDiff')) and _unit(node) in _SUBDAY:
+    if isinstance(node, _T("DateDiff")) and _unit(node) in _SUBDAY:
+
         def _plain(side: exp.Expression) -> str:
-            return _bq(side.this if isinstance(side, _T('Cast', 'TsOrDsToDate')) else side)
-        return _raw(f"TIMESTAMP_DIFF(CAST({_plain(node.this)} AS TIMESTAMP), "
-                    f"CAST({_plain(node.expression)} AS TIMESTAMP), {_unit(node)})")
+            return _bq(side.this if isinstance(side, _T("Cast", "TsOrDsToDate")) else side)
+
+        return _raw(
+            f"TIMESTAMP_DIFF(CAST({_plain(node.this)} AS TIMESTAMP), "
+            f"CAST({_plain(node.expression)} AS TIMESTAMP), {_unit(node)})"
+        )
     if type(node).__name__ in ("FromJson", "JSONToStruct") or (
-            isinstance(node, _T('Anonymous')) and node.name.upper() == "FROM_JSON"):
-        args = [node.this, *node.expressions] if isinstance(node, _T('Anonymous')) else [
-            node.this, node.args.get("expression") or node.args.get("schema")]
+        isinstance(node, _T("Anonymous")) and node.name.upper() == "FROM_JSON"
+    ):
+        args = (
+            [node.this, *node.expressions]
+            if isinstance(node, _T("Anonymous"))
+            else [node.this, node.args.get("expression") or node.args.get("schema")]
+        )
         args = [a for a in args if a is not None]
         if len(args) >= 2 and _string_arg(args[1]):
             arr = _json_array(args[0], _string_arg(args[1]))
             if arr is not None:
                 return arr
         return node
-    if isinstance(node, _T('GenerateSeries')):
+    if isinstance(node, _T("GenerateSeries")):
         step = node.args.get("step")
         start, end = node.args.get("start"), node.args.get("end")
-        if isinstance(step, _T('Interval')) and _unit(step) in ("DAY", "WEEK", "MONTH", "QUARTER", "YEAR"):
-            return _raw(f"GENERATE_DATE_ARRAY(DATE({_bq(start)}), DATE({_bq(end)}), "
-                        f"INTERVAL {_bq(step.this).strip(chr(39))} {_unit(step)})")
-        if isinstance(step, _T('Interval')):
-            return _raw(f"GENERATE_TIMESTAMP_ARRAY(CAST({_bq(start)} AS TIMESTAMP), "
-                        f"CAST({_bq(end)} AS TIMESTAMP), INTERVAL {_bq(step.this).strip(chr(39))} {_unit(step)})")
+        if isinstance(step, _T("Interval")) and _unit(step) in ("DAY", "WEEK", "MONTH", "QUARTER", "YEAR"):
+            return _raw(
+                f"GENERATE_DATE_ARRAY(DATE({_bq(start)}), DATE({_bq(end)}), "
+                f"INTERVAL {_bq(step.this).strip(chr(39))} {_unit(step)})"
+            )
+        if isinstance(step, _T("Interval")):
+            return _raw(
+                f"GENERATE_TIMESTAMP_ARRAY(CAST({_bq(start)} AS TIMESTAMP), "
+                f"CAST({_bq(end)} AS TIMESTAMP), INTERVAL {_bq(step.this).strip(chr(39))} {_unit(step)})"
+            )
         return _raw(f"GENERATE_ARRAY({_bq(start)}, {_bq(end)}{', ' + _bq(step) if step else ''})")
-    if isinstance(node, _T('RegexpSplit', 'Split')):
+    if isinstance(node, _T("RegexpSplit", "Split")):
         sep = _string_arg(node.expression)
         if sep is not None and (len(sep) == 1 or not any(c in _REGEX_META for c in sep)):
             return _anon("SPLIT", node.this, exp.Literal.string(sep.replace("\\", "")))
@@ -253,18 +280,21 @@ def _lateral_to_unnest(select: exp.Select) -> None:
     for lat in list(laterals):
         fn = lat.this
         alias = lat.args.get("alias")
-        if not isinstance(fn, _T('Explode', 'Posexplode')) or alias is None:
+        if not isinstance(fn, _T("Explode", "Posexplode")) or alias is None:
             raise ValueError("unsupported LATERAL VIEW")
         view = alias.name
         cols = [c.name for c in alias.columns]
-        pos = isinstance(fn, _T('Posexplode'))
+        pos = isinstance(fn, _T("Posexplode"))
         if (pos and len(cols) != 2) or (not pos and len(cols) != 1):
             raise ValueError("LATERAL VIEW needs its column names")
         value = cols[-1]
         arr = _bq(_array_expr(fn.this))
         offset = f" WITH OFFSET AS `{cols[0]}`" if pos else ""
-        join_sql = (f"LEFT JOIN UNNEST({arr}) AS `{value}`{offset} ON TRUE" if lat.args.get("outer")
-                    else f"CROSS JOIN UNNEST({arr}) AS `{value}`{offset}")
+        join_sql = (
+            f"LEFT JOIN UNNEST({arr}) AS `{value}`{offset} ON TRUE"
+            if lat.args.get("outer")
+            else f"CROSS JOIN UNNEST({arr}) AS `{value}`{offset}"
+        )
         join = sqlglot.parse_one(f"SELECT 1 FROM __x {join_sql}", read="bigquery").args["joins"][0]
         select.append("joins", join)
         for col in select.find_all(exp.Column):
@@ -275,28 +305,28 @@ def _lateral_to_unnest(select: exp.Select) -> None:
 
 def _projection_explode(select: exp.Select) -> exp.Expression:
     """``SELECT a, EXPLODE(arr) AS x FROM ...`` -> the select wrapped, joined to UNNEST."""
-    found = [(i, p) for i, p in enumerate(select.expressions)
-             if isinstance(p.unalias(), _T('Explode', 'Posexplode'))]
+    found = [(i, p) for i, p in enumerate(select.expressions) if isinstance(p.unalias(), _T("Explode", "Posexplode"))]
     if not found:
         return select
-    if len(found) > 1 or isinstance(found[0][1].unalias(), _T('Posexplode')):
+    if len(found) > 1 or isinstance(found[0][1].unalias(), _T("Posexplode")):
         raise ValueError("more than one EXPLODE in a select list")
     idx, proj = found[0]
-    name = proj.alias_or_name if isinstance(proj, _T('Alias')) else "col"
+    name = proj.alias_or_name if isinstance(proj, _T("Alias")) else "col"
     inner = select.copy()
     inner.expressions[idx] = exp.alias_(_array_expr(proj.unalias().this), _ARR)
     others = [p.alias_or_name for i, p in enumerate(select.expressions) if i != idx]
     outer_cols = [f"__t.`{c}`" for c in others[:idx]] + [f"`{name}`"] + [f"__t.`{c}`" for c in others[idx:]]
-    return _raw(f"SELECT {', '.join(outer_cols)} FROM ({_bq(inner)}) AS __t "
-                f"CROSS JOIN UNNEST(__t.{_ARR}) AS `{name}`")
+    return _raw(f"SELECT {', '.join(outer_cols)} FROM ({_bq(inner)}) AS __t CROSS JOIN UNNEST(__t.{_ARR}) AS `{name}`")
 
 
 def _why_not(exc: Exception, sql: str) -> None:
     """Say why a statement was not translated: a silent fallback hid a live failure (2026-12-09)."""
     from loguru import logger
 
-    logger.warning(f"SQL not translated for BigQuery (sqlglot {sqlglot.__version__}): "
-                   f"{type(exc).__name__}: {str(exc)[:300]} | {' '.join(sql.split())[:160]}")
+    logger.warning(
+        f"SQL not translated for BigQuery (sqlglot {sqlglot.__version__}): "
+        f"{type(exc).__name__}: {str(exc)[:300]} | {' '.join(sql.split())[:160]}"
+    )
 
 
 def to_bigquery(sql: str, *, fragment: bool = False) -> Optional[str]:
@@ -315,14 +345,14 @@ def to_bigquery(sql: str, *, fragment: bool = False) -> Optional[str]:
     except Exception as exc:  # noqa: BLE001 - not Spark: the caller keeps its own rewrites
         _why_not(exc, sql)
         return None
-    if len(trees) != 1 or trees[0] is None or isinstance(trees[0], _T('Command')):
+    if len(trees) != 1 or trees[0] is None or isinstance(trees[0], _T("Command")):
         return None
     tree = trees[0]
     try:
         for select in list(tree.find_all(exp.Select)):
             _lateral_to_unnest(select)
         tree = tree.transform(_rewrite_node)
-        tree = tree.transform(lambda n: _projection_explode(n) if isinstance(n, _T('Select')) else n)
+        tree = tree.transform(lambda n: _projection_explode(n) if isinstance(n, _T("Select")) else n)
         out = tree.sql(dialect="bigquery")
     except Exception as exc:  # noqa: BLE001
         _why_not(exc, sql)

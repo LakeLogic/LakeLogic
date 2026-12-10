@@ -23,7 +23,9 @@ def test_columns_named_source_are_kept():
 def test_runs_against_duckdb():
     con = duckdb.connect()
     con.sql("CREATE TABLE v AS SELECT 'web' AS source, 1 AS k")
-    sql = replace_source_table("SELECT s.source, source.k FROM source s JOIN source ON s.k = source.k WHERE s.source = 'web'", "v")
+    sql = replace_source_table(
+        "SELECT s.source, source.k FROM source s JOIN source ON s.k = source.k WHERE s.source = 'web'", "v"
+    )
     assert con.sql(sql).fetchall() == [("web", 1)]
 
 

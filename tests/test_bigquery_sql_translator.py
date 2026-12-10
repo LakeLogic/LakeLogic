@@ -17,29 +17,32 @@ def bq(sql: str, fragment: bool = False) -> str:
     return out
 
 
-@pytest.mark.parametrize("spark_sql, expected", [
-    ("SELECT SHA2(x, 256) FROM t", "TO_HEX(SHA256(x))"),
-    ("SELECT SHA2(x, 512) FROM t", "TO_HEX(SHA512(x))"),
-    ("SELECT UNIX_TIMESTAMP(t) FROM t", "UNIX_SECONDS(CAST(t AS TIMESTAMP))"),
-    ("SELECT UNIX_TIMESTAMP() FROM t", "UNIX_SECONDS(CURRENT_TIMESTAMP())"),
-    ("SELECT UNIX_TIMESTAMP(s, 'yyyy-MM-dd') FROM t", "UNIX_SECONDS(PARSE_TIMESTAMP('%Y-%m-%d', s))"),
-    ("SELECT REGEXP_EXTRACT(s, '(a)(b)', 2) FROM t", "REGEXP_EXTRACT(s, '(?:a)(b)')"),
-    ("SELECT REGEXP_EXTRACT(s, '([0-9]+)-(x)', 1) FROM t", "REGEXP_EXTRACT(s, '([0-9]+)-(?:x)')"),
-    ("SELECT TRUNC(d, 'MM') FROM t", "DATE_TRUNC(DATE(d), MONTH)"),
-    ("SELECT DATE_TRUNC('week', d) FROM t", "TIMESTAMP_TRUNC(d, ISOWEEK)"),
-    ("SELECT COLLECT_SET(x) FROM t", "ARRAY_AGG(DISTINCT x IGNORE NULLS)"),
-    ("SELECT SORT_ARRAY(a) FROM t", "ARRAY(SELECT __e FROM UNNEST(a) AS __e ORDER BY __e)"),
-    ("SELECT ADD_MONTHS(d, 1) FROM t", "DATE_ADD(DATE(d), INTERVAL '1' MONTH)"),
-    ("SELECT YEAR(d) FROM t", "EXTRACT(YEAR FROM"),
-    ("SELECT HOUR(t) FROM t", "EXTRACT(HOUR FROM t)"),
-    ("SELECT TO_UTC_TIMESTAMP(t, 'Europe/London') FROM t", "'Europe/London')"),
-    ("SELECT DATEDIFF(MINUTE, a, b) FROM t", "TIMESTAMP_DIFF(CAST(b AS TIMESTAMP), CAST(a AS TIMESTAMP), MINUTE)"),
-    ("SELECT DATEDIFF(a, b) FROM t", "DATE_DIFF(CAST(a AS DATE), CAST(b AS DATE), DAY)"),
-    ("SELECT SIZE(FROM_JSON(j, 'array<string>')) FROM t", "ARRAY_LENGTH(JSON_VALUE_ARRAY(j"),
-    ("SELECT SPLIT(s, ';') FROM t", "SPLIT(s, ';')"),
-    ("SELECT CONCAT_WS('|', a, b) FROM t", "ARRAY_TO_STRING([a, b], '|')"),
-    ("SELECT c RLIKE '[0-9]{3}' FROM t", "REGEXP_CONTAINS(c, '[0-9]{3}')"),
-])
+@pytest.mark.parametrize(
+    "spark_sql, expected",
+    [
+        ("SELECT SHA2(x, 256) FROM t", "TO_HEX(SHA256(x))"),
+        ("SELECT SHA2(x, 512) FROM t", "TO_HEX(SHA512(x))"),
+        ("SELECT UNIX_TIMESTAMP(t) FROM t", "UNIX_SECONDS(CAST(t AS TIMESTAMP))"),
+        ("SELECT UNIX_TIMESTAMP() FROM t", "UNIX_SECONDS(CURRENT_TIMESTAMP())"),
+        ("SELECT UNIX_TIMESTAMP(s, 'yyyy-MM-dd') FROM t", "UNIX_SECONDS(PARSE_TIMESTAMP('%Y-%m-%d', s))"),
+        ("SELECT REGEXP_EXTRACT(s, '(a)(b)', 2) FROM t", "REGEXP_EXTRACT(s, '(?:a)(b)')"),
+        ("SELECT REGEXP_EXTRACT(s, '([0-9]+)-(x)', 1) FROM t", "REGEXP_EXTRACT(s, '([0-9]+)-(?:x)')"),
+        ("SELECT TRUNC(d, 'MM') FROM t", "DATE_TRUNC(DATE(d), MONTH)"),
+        ("SELECT DATE_TRUNC('week', d) FROM t", "TIMESTAMP_TRUNC(d, ISOWEEK)"),
+        ("SELECT COLLECT_SET(x) FROM t", "ARRAY_AGG(DISTINCT x IGNORE NULLS)"),
+        ("SELECT SORT_ARRAY(a) FROM t", "ARRAY(SELECT __e FROM UNNEST(a) AS __e ORDER BY __e)"),
+        ("SELECT ADD_MONTHS(d, 1) FROM t", "DATE_ADD(DATE(d), INTERVAL '1' MONTH)"),
+        ("SELECT YEAR(d) FROM t", "EXTRACT(YEAR FROM"),
+        ("SELECT HOUR(t) FROM t", "EXTRACT(HOUR FROM t)"),
+        ("SELECT TO_UTC_TIMESTAMP(t, 'Europe/London') FROM t", "'Europe/London')"),
+        ("SELECT DATEDIFF(MINUTE, a, b) FROM t", "TIMESTAMP_DIFF(CAST(b AS TIMESTAMP), CAST(a AS TIMESTAMP), MINUTE)"),
+        ("SELECT DATEDIFF(a, b) FROM t", "DATE_DIFF(CAST(a AS DATE), CAST(b AS DATE), DAY)"),
+        ("SELECT SIZE(FROM_JSON(j, 'array<string>')) FROM t", "ARRAY_LENGTH(JSON_VALUE_ARRAY(j"),
+        ("SELECT SPLIT(s, ';') FROM t", "SPLIT(s, ';')"),
+        ("SELECT CONCAT_WS('|', a, b) FROM t", "ARRAY_TO_STRING([a, b], '|')"),
+        ("SELECT c RLIKE '[0-9]{3}' FROM t", "REGEXP_CONTAINS(c, '[0-9]{3}')"),
+    ],
+)
 def test_spark_function(spark_sql, expected):
     assert expected in bq(spark_sql)
 
@@ -56,15 +59,19 @@ def test_months_between_keeps_sparks_fraction():
 
 
 def test_lateral_view_posexplode_of_json_structs():
-    out = bq("SELECT r.id, p.i, v.path FROM r "
-             "LATERAL VIEW POSEXPLODE(FROM_JSON(r.outputs, 'array<struct<path:string,n:int>>')) p AS i, v")
+    out = bq(
+        "SELECT r.id, p.i, v.path FROM r "
+        "LATERAL VIEW POSEXPLODE(FROM_JSON(r.outputs, 'array<struct<path:string,n:int>>')) p AS i, v"
+    )
     assert "CROSS JOIN UNNEST(ARRAY(SELECT AS STRUCT JSON_VALUE(__e, '$.path') AS `path`" in out
     assert "SAFE_CAST(JSON_VALUE(__e, '$.n') AS INT64) AS `n`" in out
     assert "WITH OFFSET AS `i`" in out and "LATERAL" not in out
 
 
 def test_lateral_view_outer_explode_keeps_rows_without_items():
-    out = bq("SELECT c.id, u.allowed_use FROM c LATERAL VIEW OUTER EXPLODE(SPLIT(c.allowed_uses, ';')) u AS allowed_use")
+    out = bq(
+        "SELECT c.id, u.allowed_use FROM c LATERAL VIEW OUTER EXPLODE(SPLIT(c.allowed_uses, ';')) u AS allowed_use"
+    )
     assert "LEFT JOIN UNNEST(SPLIT(c.allowed_uses, ';')) AS `allowed_use` ON TRUE" in out
     assert "u.allowed_use" not in out
 
@@ -76,13 +83,17 @@ def test_explode_of_a_date_sequence_in_the_select_list():
 
 
 def test_a_rule_fragment():
-    assert bq("comment IS NULL OR NOT comment RLIKE '(Mr|Mrs) [A-Z]'", fragment=True) == \
-        "comment IS NULL OR NOT REGEXP_CONTAINS(comment, '(Mr|Mrs) [A-Z]')"
+    assert (
+        bq("comment IS NULL OR NOT comment RLIKE '(Mr|Mrs) [A-Z]'", fragment=True)
+        == "comment IS NULL OR NOT REGEXP_CONTAINS(comment, '(Mr|Mrs) [A-Z]')"
+    )
 
 
 def test_plain_sql_is_left_alone():
-    assert bq("SELECT a, SUM(b) AS s FROM t WHERE a LIKE '%x%' GROUP BY a") == \
-        "SELECT a, SUM(b) AS s FROM t WHERE a LIKE '%x%' GROUP BY a"
+    assert (
+        bq("SELECT a, SUM(b) AS s FROM t WHERE a LIKE '%x%' GROUP BY a")
+        == "SELECT a, SUM(b) AS s FROM t WHERE a LIKE '%x%' GROUP BY a"
+    )
 
 
 def test_sql_that_is_not_spark_returns_none_for_the_fallback():
