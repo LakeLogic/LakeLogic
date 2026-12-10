@@ -579,6 +579,17 @@ class SnowflakeAdapter(EngineAdapter):
         finally:
             cursor.close()
 
+    def _to_snowflake(self, sql: str, *, fragment: bool = False) -> str:
+        """Contract SQL (Spark's dialect) as Snowflake SQL (``snowflake_sql``). SQL that does not
+        read as Spark, or holds a construct the translator cannot express, is sent as written:
+        it may already be Snowflake SQL. Call once, where the SQL is sent: never on its output."""
+        if not sql:
+            return sql
+        from lakelogic.engines.snowflake_sql import to_snowflake
+
+        out = to_snowflake(sql, fragment=fragment, upper_quoted=not _preserve_case())
+        return sql if out is None else out
+
     def _quote_ident(self, name: str) -> str:
         """
         Quote an identifier for Snowflake SQL.
@@ -671,7 +682,7 @@ class SnowflakeAdapter(EngineAdapter):
             if trans.sql:
                 self._create_source_alias(conn, current)
                 step = self._temp_name(f"{phase}_sql_{idx}")
-                self._execute(conn, f"CREATE OR REPLACE TEMP TABLE {step} AS {trans.sql}")
+                self._execute(conn, f"CREATE OR REPLACE TEMP TABLE {step} AS {self._to_snowflake(trans.sql)}")
                 current = step
                 idx += 1
                 continue
@@ -846,7 +857,7 @@ class SnowflakeAdapter(EngineAdapter):
             return self._build_unpivot_sql(trans.unpivot, source_table="source")
 
         if trans.filter:
-            return f"SELECT * FROM source WHERE {trans.filter.sql}"
+            return f"SELECT * FROM source WHERE {self._to_snowflake(trans.filter.sql, fragment=True)}"
 
         if trans.deduplicate:
             on_cols = ", ".join(self._quote_ident(col) for col in trans.deduplicate.on)
@@ -867,7 +878,13 @@ class SnowflakeAdapter(EngineAdapter):
             """
 
         if trans.derive:
-            return f"SELECT *, ({trans.derive.sql}) AS {self._quote_ident(trans.derive.field)} FROM source"
+            expr = self._to_snowflake(trans.derive.sql, fragment=True)
+            field_q = self._quote_ident(trans.derive.field)
+            # Deriving a column that already exists replaces it (Spark's withColumn); a plain
+            # "SELECT *, expr AS col" fails on Snowflake with "duplicate column name".
+            if any(str(c).lower() == trans.derive.field.lower() for c in columns):
+                return f"SELECT * REPLACE (({expr}) AS {field_q}) FROM source"
+            return f"SELECT *, ({expr}) AS {field_q} FROM source"
 
         if trans.lookup:
             value_expr = f"ref.{self._quote_ident(trans.lookup.value)}"
@@ -1064,7 +1081,7 @@ class SnowflakeAdapter(EngineAdapter):
 
         for rule in row_rules:
             err = f"Rule failed: {plain_text(rule.name)} ({rule.sql})".replace("'", "''")
-            cond = f"NOT COALESCE(({rule.sql}), FALSE)"
+            cond = f"NOT COALESCE(({self._to_snowflake(rule.sql, fragment=True)}), FALSE)"
             error_exprs.append(f"IFF({cond}, '{err}', NULL)")
             cat = runtime_category(rule).replace("'", "''")
             category_exprs.append(f"IFF({cond}, '{cat}', NULL)")
@@ -1139,7 +1156,7 @@ class SnowflakeAdapter(EngineAdapter):
                 # `{dataset}` / `{source}` name the table under test, as on every other engine;
                 # unreplaced, Snowflake fails at the brace (live run 2026-10-18: "unexpected
                 # 'dataset'" on every fact with an orphan-key rule).
-                _rule_sql = rule.sql.replace("{dataset}", view).replace("{source}", view)
+                _rule_sql = self._to_snowflake(rule.sql.replace("{dataset}", view).replace("{source}", view))
                 cursor.execute(_rule_sql)
                 val = cursor.fetchone()[0] if cursor.rowcount != 0 else None
 
