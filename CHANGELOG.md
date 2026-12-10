@@ -6,6 +6,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.11.1] — 2026-12-10
+
+### Added
+
+- **snowflake**: Translate contract SQL from Spark to Snowflake; a derive of an existing column replaces it
+
+### Documentation
+
+- Update changelog for v2.11.0
+
+### Fixed
+
+- **duckdb**: UNIX_TIMESTAMP of a timestamp column returns whole epoch seconds instead of a binder error
+- **processor**: Jsonl landing files read as ndjson, not CSV; partition folders listed once per run
 ## [2.11.0] — 2026-12-10
 
 ### Added
@@ -1475,6 +1489,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
+[2.11.1]: https://github.com/lakelogic/LakeLogic/compare/v2.11.0...v2.11.1
 [2.11.0]: https://github.com/lakelogic/LakeLogic/compare/v2.10.2...v2.11.0
 [2.10.2]: https://github.com/lakelogic/LakeLogic/compare/v2.10.1...v2.10.2
 [2.10.1]: https://github.com/lakelogic/LakeLogic/compare/v2.10.0...v2.10.1
