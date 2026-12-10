@@ -774,6 +774,24 @@ _RUN_LOG_TABLE_COLUMNS = [
 ]
 
 
+def _delta_run_log_location(table_name: Any) -> Any:
+    """Where a delta-backend run log lives: the one function the writer and the
+    watermark reader both call, so they cannot resolve different places.
+
+    A catalog-style name (`cat`.schema.table) on a local run maps to its Delta folder
+    under LAKELOGIC_TABLE_ROOT (the same place the run's tables go); a path or a name
+    with no local root is returned unchanged (POSIX separators).
+    """
+    if not table_name:
+        return table_name
+    table_name = str(table_name).replace("\\", "/")
+    if "/" not in table_name and "{" not in table_name:
+        from lakelogic.engines.catalog_resolver import local_table_path
+
+        table_name = local_table_path("table:" + table_name) or table_name
+    return table_name
+
+
 def _write_run_log_table(report: Dict[str, Any], contract, engine_name: Optional[str] = None) -> Optional[str]:
     """
     Append a run report into a table backend (Spark/DuckDB/SQLite).
@@ -1307,13 +1325,7 @@ def _write_run_log_table(report: Dict[str, Any], contract, engine_name: Optional
     if backend == "delta":
         # Normalize to POSIX separators — table_name is a logical/URI path,
         # not an OS filesystem path, so backslashes from Windows must be fixed.
-        table_name = table_name.replace("\\", "/")
-        # A catalog-style name (`cat`.schema.table) on a local run: the Delta folder under
-        # LAKELOGIC_TABLE_ROOT, the same place the run's tables go.
-        if table_name and "/" not in table_name and "{" not in table_name:
-            from lakelogic.engines.catalog_resolver import local_table_path
-
-            table_name = local_table_path("table:" + table_name) or table_name
+        table_name = _delta_run_log_location(table_name)
 
         try:
             import pyarrow as pa
@@ -3206,6 +3218,7 @@ def get_last_run_watermark(
             from deltalake import DeltaTable
         except ImportError:
             return None
+        table_value = _delta_run_log_location(table_value)
         storage_options = _build_cloud_opts(table_value) if _is_cloud_path(table_value) else None
 
         # Check if table exists

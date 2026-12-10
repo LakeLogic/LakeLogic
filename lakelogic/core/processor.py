@@ -361,6 +361,65 @@ def _file_stream_as_incremental_landing(source: Any) -> Any:
     return source.model_copy(update={"type": "landing", "options": None, "load_mode": "incremental"})
 
 
+FILE_CHECKPOINT_NAME = "lakelogic_files.json"
+
+
+def _file_checkpoint_uri(checkpoint: str) -> str:
+    return str(checkpoint).replace("\\", "/").rstrip("/") + "/" + FILE_CHECKPOINT_NAME
+
+
+def read_file_checkpoint(checkpoint: str) -> Dict[str, float]:
+    """The files a ``kind: files`` stream has already committed: ``{path: mtime}``.
+
+    Off Spark there is no Structured Streaming checkpoint, so LakeLogic keeps its own at the
+    same ``options.checkpoint`` location. Same semantics as Spark's file source: a file is read
+    once, by its path, however old its mtime or partition folder."""
+    import json as _json
+
+    import fsspec
+
+    uri = _file_checkpoint_uri(checkpoint)
+    try:
+        fs, fpath = fsspec.core.url_to_fs(uri)
+        if not fs.exists(fpath):
+            return {}
+        with fs.open(fpath, "r", encoding="utf-8") as f:
+            data = _json.load(f)
+        return {str(k): float(v or 0) for k, v in (data.get("files") or {}).items()}
+    except Exception as exc:
+        logger.warning(f"File stream checkpoint {uri} unreadable ({exc}); treating every file as new.")
+        return {}
+
+
+def commit_file_checkpoint(checkpoint: str, files: List[Dict[str, Any]]) -> None:
+    """Add ``files`` (``{path, mtime}``) to the checkpoint, written whole then moved into place."""
+    import json as _json
+
+    import fsspec
+
+    if not files:
+        return
+    done = read_file_checkpoint(checkpoint)
+    for f in files:
+        done[str(f.get("path"))] = float(f.get("mtime") or 0)
+    uri = _file_checkpoint_uri(checkpoint)
+    fs, fpath = fsspec.core.url_to_fs(uri)
+    parent = fpath.rsplit("/", 1)[0]
+    try:
+        fs.makedirs(parent, exist_ok=True)
+    except Exception:
+        pass
+    tmp = fpath + ".tmp"
+    with fs.open(tmp, "w", encoding="utf-8") as f:
+        _json.dump({"version": 1, "files": done}, f, indent=0)
+    try:
+        if fs.exists(fpath):
+            fs.rm(fpath)
+    except Exception:
+        pass
+    fs.mv(tmp, fpath)
+
+
 def _env_secret(options: Dict[str, Any], key: str) -> Optional[str]:
     """``options[key]`` resolved from the environment; a literal secret in a contract is refused."""
     from lakelogic.core.materialization import _resolve_env_value
@@ -3515,6 +3574,12 @@ class DataProcessor:
         if _stream_kind(self.contract.source) in FILE_STREAM_KINDS:
             if self.engine_name == "spark":
                 return self._run_file_stream_source()
+            # Spark keeps the files it has read in the stream checkpoint; here LakeLogic keeps
+            # them at the same location (read_file_checkpoint), committed after the write.
+            _fs_opts = dict(getattr(self.contract.source, "options", None) or {})
+            self._file_stream_checkpoint = self._stream_checkpoint(
+                _fs_opts, str(getattr(self.contract.source, "path", "") or "files")
+            )
             self.contract.source = _file_stream_as_incremental_landing(self.contract.source)
         # ── a Delta table read as a stream (Silver over a streaming Bronze) ──
         if _stream_kind(self.contract.source) in TABLE_STREAM_KINDS:
@@ -3722,7 +3787,22 @@ class DataProcessor:
                 else:
                     source_files = self._expand_source_files(path)
         load_mode = getattr(self.contract.source, "load_mode", "full") if self.contract.source else "full"
-        if load_mode == "incremental" and source_files and not _is_reprocess:
+        _fs_ckpt = getattr(self, "_file_stream_checkpoint", None)
+        self._file_stream_pending = []
+        if _fs_ckpt and not source_files and not any(ch in str(path) for ch in ["*", "?", "["]):
+            # Spark's file stream looks in nested (partition) folders (recursiveFileLookup).
+            source_files = self._expand_source_files(str(path).rstrip("/\\") + "/**/*")
+        if _fs_ckpt and source_files and not _is_reprocess:
+            # A file stream: each file once, by path (the checkpoint), not by mtime.
+            _done = read_file_checkpoint(_fs_ckpt)
+            source_files = [f for f in source_files if str(f.get("path")) not in _done]
+            self._file_stream_pending = list(source_files)
+            if not source_files:
+                logger.info("No new files since the file stream checkpoint; skipping run.")
+                self._write_empty_run_log("no_new_data")
+                self._run_log_already_written = True
+                return ValidationResult(self._empty_frame(), self._empty_frame(), self._empty_frame())
+        elif load_mode == "incremental" and source_files and not _is_reprocess:
             watermark = self._get_last_source_watermark()
             if watermark is not None:
                 source_files = [f for f in source_files if f.get("mtime", 0) > watermark]
@@ -4295,6 +4375,14 @@ class DataProcessor:
 
                                 _mat = getattr(self.contract, "materialization", None)
                                 _tgt = getattr(_mat, "target_path", None) if _mat else None
+                                # A catalog target (`table:cat.schema.t`) has no folder of its own off
+                                # Spark: resolve it the way the write does (location, else the Delta
+                                # folder under LAKELOGIC_TABLE_ROOT), or max_target never finds the
+                                # target and every incremental run re-reads the whole source.
+                                if _tgt and str(_tgt).startswith("table:"):
+                                    from lakelogic.engines.catalog_resolver import local_table_path
+
+                                    _tgt = getattr(_mat, "location", None) or local_table_path(str(_tgt)) or _tgt
                                 if _wm_field:
                                     _src_col, _tgt_col = self._resolve_watermark_columns(_wm_field)
                                     _max_wm = None
@@ -4713,6 +4801,14 @@ class DataProcessor:
                         if getattr(_src_cfg, "target_path", None) is None:
                             _mat = getattr(self.contract, "materialization", None)
                             _target = getattr(_mat, "target", None) if _mat else None
+                            # The table this contract writes, when it names one: a medallion layout
+                            # puts bronze and silver in DIFFERENT schemas, so a target guessed
+                            # "beside the source" (bronze schema + silver table name) does not
+                            # exist, max_target fell back to its 90-day window and every Spark
+                            # silver re-read all of bronze (LakeConform, 2026-12-10).
+                            _tp_mat = str(getattr(_mat, "target_path", "") or "") if _mat else ""
+                            if not _target and _tp_mat.startswith("table:"):
+                                _target = _tp_mat
                             if not _target:
                                 _tbl = getattr(_info, "table_name", None) if _info else None
                                 if _tbl:
@@ -7569,6 +7665,7 @@ class DataProcessor:
                     "The quarantined batch was NOT saved: the contract sets no quarantine target. "
                     "Set `quarantine: {target: …}` (or `format: dlt`) to keep it."
                 )
+            self._commit_file_stream()
             return written
 
         # Avoid wrapping URIs or table: paths in Path() — it corrupts slashes on Windows
@@ -7677,7 +7774,20 @@ class DataProcessor:
                     result["superseded_error"] = str(s_err)
             self._superseded_frames = []
 
+        # The write landed: commit the file stream's files, as Spark commits its checkpoint
+        # after the batch is written. A failed write above raised, so they are read again.
+        self._commit_file_stream()
+
         return result
+
+    def _commit_file_stream(self) -> None:
+        """Commit the files this run read from a ``kind: files`` stream (off Spark)."""
+        _fs_ckpt = getattr(self, "_file_stream_checkpoint", None)
+        _pending = getattr(self, "_file_stream_pending", None)
+        if _fs_ckpt and _pending:
+            commit_file_checkpoint(_fs_ckpt, _pending)
+            logger.info(f"File stream checkpoint: committed {len(_pending)} file(s) to {_fs_ckpt}")
+            self._file_stream_pending = []
 
     # ── Attributing dropped rows ─────────────────────────────────────────────
     # `pre_transform_dropped` says HOW MANY rows disappeared between the source

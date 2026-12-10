@@ -3607,7 +3607,14 @@ def _spark_scd2_dataframe(  # pragma: no cover
     # these fields.  The columns may already exist (from DDL or contract
     # schema) but with NULL values which must be overwritten.
     if change_date_field and change_date_field in incoming_df.columns:
-        incoming_df = incoming_df.withColumn(effective_from, F.col(change_date_field))
+        # A NULL change date (e.g. effective_from itself, added as NULL by schema
+        # alignment when no timestamp_field is set) falls back to now, as the
+        # pandas path does; otherwise new versions get NULL effective_from,
+        # closed rows get NULL effective_to and version ordering inverts.
+        incoming_df = incoming_df.withColumn(
+            effective_from,
+            F.coalesce(F.col(change_date_field).cast("timestamp"), F.to_timestamp(F.lit(now_value))),
+        )
     else:
         incoming_df = incoming_df.withColumn(effective_from, F.to_timestamp(F.lit(now_value)))
 
@@ -4462,6 +4469,19 @@ def _partition_aware_merge(
     if missing_pk:
         raise ValueError(f"Primary key columns missing from data: {', '.join(missing_pk)}")
 
+    # ── Dedup guard over the WHOLE batch, before it is split by partition ──
+    # Only the per-partition _merge_frames call applied it, and only once the table existed:
+    # a first write took the batch as it came, and a key repeated across two partitions
+    # survived either way, so silver_beta_trip kept duplicate keys when a run re-fed its rows.
+    if strategy == "merge" and bool(getattr(mat, "merge_dedup_guard", False)):
+        _pre = len(pdf)
+        pdf = pdf.drop_duplicates(subset=primary_key, keep="last").reset_index(drop=True)
+        if len(pdf) != _pre:
+            logger.warning(
+                f"Merge dedup guard: {_pre} → {len(pdf)} rows (dropped {_pre - len(pdf)} duplicate PKs) "
+                f"before the partition-aware merge."
+            )
+
     base_dir = resolved_target
     base_dir.mkdir(parents=True, exist_ok=True)
     total_rows = 0
@@ -4522,7 +4542,13 @@ def _partition_aware_merge(
                 try:
                     dt = DeltaTable(target_str, storage_options=_part_opts)
                     part_filter = [(col, "=", str(val)) for col, val in part_values.items()]
-                    existing = dt.to_pandas(filters=part_filter)
+                    try:
+                        existing = dt.to_pandas(filters=part_filter)
+                    except Exception:  # noqa: BLE001
+                        # A date partition column will not compare to its string form
+                        # ("no kernel matching input types (date32[day], string)"), which left
+                        # `existing` empty; filter on the typed value instead.
+                        existing = dt.to_pandas(filters=[(col, "=", val) for col, val in part_values.items()])
                     logger.debug(
                         f"Partition-aware {strategy}: read {len(existing)} existing rows for partition {part_values}"
                     )
@@ -4961,7 +4987,7 @@ def _declared_types_for_empty_columns(table: Any, contract: Any) -> Any:
         name, kind = getattr(f, "name", None), str(getattr(f, "type", "") or "")
         if name and _types.is_known(kind):
             try:
-                declared[name] = pa.type_for_alias(_types.arrow_type(kind))
+                declared[name] = _types.pyarrow_type(kind)
             except (ValueError, KeyError):
                 pass
     for i, field in enumerate(table.schema):
@@ -6012,6 +6038,17 @@ def _materialize_primary(
                     arrow_data = _scd1_seeded_arrow(pdf, primary_key, _scd1_config(mat), contract)
                     rows_written = len(arrow_data)
                 else:
+                    # The dedup guard applies to the first merge too: the later-run branch
+                    # dropped repeated keys, the seeding write kept them.
+                    if bool(getattr(mat, "merge_dedup_guard", False)):
+                        _first = arrow_data.to_pandas()
+                        _deduped = _first.drop_duplicates(subset=primary_key, keep="last")
+                        if len(_deduped) != len(_first):
+                            logger.warning(
+                                f"Merge dedup guard: {len(_first)} → {len(_deduped)} rows "
+                                f"(dropped {len(_first) - len(_deduped)} duplicate PKs) on the first write."
+                            )
+                            arrow_data = arrow_data.take(pa.array(_deduped.index.to_numpy()))
                     rows_written = len(arrow_data)
                 _safe_write_deltalake(
                     target_str,
