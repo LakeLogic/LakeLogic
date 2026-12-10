@@ -6,6 +6,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.11.2] — 2026-12-10
+
+### Documentation
+
+- Update changelog for v2.11.1
+
+### Fixed
+
+- **bigquery**: A derive of an existing column replaces it; TIMESTAMP_TRUNC casts text; lateral view drops the repeated alias
+- **core**: Re-runs do not reload files (file stream checkpoint, table targets); Spark SCD2 null change date; dedup guard on partitioned and first merges
+- **duckdb,polars**: Spark SQL in rules, derives and filters translates; table links register; cast step parses Spark booleans and datetimes
+- **snowflake**: SCD2 written in place; DATE_TRUNC on text, lateral column paths, MAX/MIN and CONCAT_WS over arrays translate
+- **types**: Decimal precision and scale kept through schema alignment
 ## [2.11.1] — 2026-12-10
 
 ### Added
@@ -1489,6 +1502,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
+[2.11.2]: https://github.com/lakelogic/LakeLogic/compare/v2.11.1...v2.11.2
 [2.11.1]: https://github.com/lakelogic/LakeLogic/compare/v2.11.0...v2.11.1
 [2.11.0]: https://github.com/lakelogic/LakeLogic/compare/v2.10.2...v2.11.0
 [2.10.2]: https://github.com/lakelogic/LakeLogic/compare/v2.10.1...v2.10.2
