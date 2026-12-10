@@ -87,3 +87,15 @@ def test_polars_engine_sql_transform_with_timestamp_columns():
         res = DataProcessor(contract, engine=engine).run(df)
         good = getattr(res, "good", res)
         assert good["m"].to_list() == [30.0], engine
+
+
+def test_date_trunc_of_a_string_is_cast_to_timestamp_on_duckdb():
+    """LakeConform silver_alpha_reading: DuckDB refused DATE_TRUNC on a VARCHAR."""
+    import duckdb
+
+    from lakelogic.engines.duckdb_sql import spark_to_duckdb
+
+    sql = spark_to_duckdb("SELECT DATE_TRUNC('HOUR', ts) AS h FROM t")
+    assert "CAST(ts AS TIMESTAMP)" in sql
+    duckdb.sql("CREATE OR REPLACE TABLE t AS SELECT '2026-12-10 13:45:00' AS ts")
+    assert str(duckdb.sql(sql).fetchone()[0]) == "2026-12-10 13:00:00"

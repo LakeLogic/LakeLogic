@@ -150,6 +150,15 @@ class DuckDBAdapter(EngineAdapter):
                         continue
                     except Exception as e:
                         logger.warning(f"DuckLake link '{link.name}' ({_table_ref}) failed: {e}")
+                # A local run (LAKELOGIC_TABLE_ROOT): a table link is the Delta folder under it,
+                # as on the polars engine. Skipping it failed every gold that joins another table
+                # "Table ... does not exist" (LakeConform gold_fact_trip, gold_document_index).
+                from lakelogic.engines.catalog_resolver import local_table_path
+
+                _local = local_table_path(link.path) if not link.table else None
+                if _local:
+                    link = link.model_copy(update={"path": _local, "type": "delta"})
+                    table_path = None
                 # Skip table-type links (Spark-only)
                 if link.table or (link.type and link.type.lower() == "table") or table_path:
                     table_name = link.table or table_path or link.path
@@ -523,24 +532,42 @@ class DuckDBAdapter(EngineAdapter):
             sql = replace_source_table(sql, table_name)
 
         view_name = f"_transform_{id(sql) & 0xFFFFFF:06x}"
-        try:
-            self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS {sql}")
-            return self._one_column_per_name(table_name, view_name)
-        except Exception as e:
-            # Contracts are written in Spark SQL: `SHA2(x, 256)` and `x RLIKE '...'` do not exist
-            # in DuckDB, so a contract that runs on Databricks errored here (LakeWell member match
-            # and customer feedback, 2026-12-03). Only SQL DuckDB refused is translated, so
-            # anything that already ran keeps running exactly as written.
-            translated = self._spark_to_duckdb(sql)
-            if translated and translated != sql:
-                try:
-                    self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS {translated}")
-                    logger.info("DuckDB SQL transform ran after translating Spark SQL to DuckDB")
-                    return self._one_column_per_name(table_name, view_name)
-                except Exception as e2:
-                    logger.warning(f"DuckDB SQL transform failed, also after translation: {e2}")
-            logger.warning(f"DuckDB SQL transform failed: {e}")
-            raise
+        # Contracts are written in Spark SQL: `SHA2(x, 256)` and `x RLIKE '...'` do not exist in
+        # DuckDB (LakeWell member match and customer feedback, 2026-12-03), and REGEXP_REPLACE or a
+        # backslash in a string literal run but mean something else. duckdb_candidates puts the Spark translation
+        # first for those and second (a retry) for everything else, so SQL that already ran keeps
+        # running exactly as written.
+        from lakelogic.engines.duckdb_sql import duckdb_candidates
+
+        attempts = duckdb_candidates(sql)
+        first_error = None
+        for q in attempts:
+            try:
+                self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS {q}")
+                if q != sql:
+                    logger.info("DuckDB SQL transform ran as DuckDB SQL translated from Spark SQL")
+                return self._one_column_per_name(table_name, view_name)
+            except Exception as e:
+                first_error = first_error or e
+                logger.warning(f"DuckDB SQL transform failed: {e}")
+        raise first_error
+
+    def _duck_expr(self, expr: str, table: str) -> str:
+        """A Spark SQL expression (row rule, filter, derive) as DuckDB runs it on ``table``: the first
+        of ``duckdb_candidates`` that binds, else ``expr`` as written (its error then surfaces where
+        it is used). Rules went to DuckDB raw, so `x RLIKE '...'` failed the whole table."""
+        from lakelogic.engines.duckdb_sql import duckdb_candidates
+
+        attempts = duckdb_candidates(expr)
+        if len(attempts) == 1:
+            return expr
+        for q in attempts:
+            try:
+                self.con.execute(f"SELECT ({q}) FROM {table} LIMIT 0")
+                return q
+            except Exception:  # noqa: BLE001 - try the next form
+                continue
+        return expr
 
     @staticmethod
     def _spark_to_duckdb(sql: str) -> Optional[str]:
@@ -753,7 +780,7 @@ class DuckDBAdapter(EngineAdapter):
             if trans.derive and trans_phase == "pre":
                 logger.debug(f"Pre-Transform [Derive]: {trans.derive.field}")
                 derive_sql = self._transpile_derive_sql(trans.derive)
-                derive_sql = self._normalize_spark_sql(derive_sql)
+                derive_sql = self._duck_expr(self._normalize_spark_sql(derive_sql), current)
                 field_name = trans.derive.field
                 cols = self._get_current_columns(current)
                 view_name = f"_pre_derive_{field_name}"
@@ -772,8 +799,9 @@ class DuckDBAdapter(EngineAdapter):
 
             if trans.filter and trans_phase == "pre":
                 logger.debug(f"Pre-Transform [Filter]: {trans.filter}")
-                filter_sql = self._normalize_spark_sql(
-                    trans.filter.sql if hasattr(trans.filter, "sql") else str(trans.filter)
+                filter_sql = self._duck_expr(
+                    self._normalize_spark_sql(trans.filter.sql if hasattr(trans.filter, "sql") else str(trans.filter)),
+                    current,
                 )
                 view_name = f"_pre_filter_{id(filter_sql) & 0xFFFFFF:06x}"
                 try:
@@ -901,7 +929,7 @@ class DuckDBAdapter(EngineAdapter):
                 field_name = trans.derive.field
                 logger.debug(f"Post-Transform [Derive]: {field_name}")
                 derive_sql = self._transpile_derive_sql(trans.derive)
-                derive_sql = self._normalize_spark_sql(derive_sql)
+                derive_sql = self._duck_expr(self._normalize_spark_sql(derive_sql), current)
                 cols = self._get_current_columns(current)
                 view_name = f"_post_derive_{field_name}"
 
@@ -919,7 +947,7 @@ class DuckDBAdapter(EngineAdapter):
 
             if trans.filter:
                 raw_filter = trans.filter.sql if hasattr(trans.filter, "sql") else str(trans.filter)
-                filter_sql = self._normalize_spark_sql(raw_filter)
+                filter_sql = self._duck_expr(self._normalize_spark_sql(raw_filter), current)
                 view_name = f"_post_filter_{id(filter_sql) & 0xFFFFFF:06x}"
                 try:
                     self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS SELECT * FROM {current} WHERE {filter_sql}")
@@ -1350,7 +1378,8 @@ class DuckDBAdapter(EngineAdapter):
             # Build rule evaluation expressions
             rule_cols = []
             for i, rule in enumerate(row_rules):
-                rule_cols.append(f"CAST(({rule.sql}) AS BOOLEAN) AS {prefix}{i}")
+                rule_sql = self._duck_expr(self._normalize_spark_sql(rule.sql), current_table)
+                rule_cols.append(f"CAST(({rule_sql}) AS BOOLEAN) AS {prefix}{i}")
 
             if rule_cols:
                 eval_sql = f"SELECT *, {', '.join(rule_cols)} FROM {current_table}"
@@ -1459,8 +1488,18 @@ class DuckDBAdapter(EngineAdapter):
                 )
                 continue
             try:
+                from lakelogic.engines.duckdb_sql import duckdb_candidates
+
                 sql = rule.sql.replace("{dataset}", table_name)
-                res = self.con.sql(sql).fetchone()
+                attempts = duckdb_candidates(sql)
+                for n, q in enumerate(attempts):
+                    try:
+                        res = self.con.sql(q).fetchone()
+                        sql = q
+                        break
+                    except Exception:
+                        if n == len(attempts) - 1:
+                            raise
                 val = res[0] if res else None
 
                 passed = True

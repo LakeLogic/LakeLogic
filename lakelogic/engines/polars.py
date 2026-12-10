@@ -8,6 +8,7 @@ import polars as pl
 from loguru import logger
 
 from lakelogic.core.markers import CARRIED_MARKERS
+from lakelogic.engines.duckdb_sql import duckdb_candidates, unescape_spark_literals
 from lakelogic.engines.base import EngineAdapter, TransformationFailed, struct_drift_errors, null_means_no_rows
 from lakelogic.core.models import runtime_category
 from lakelogic.core.plain_values import plain_text
@@ -349,7 +350,10 @@ class PolarsAdapter(EngineAdapter):
             _safe_alias = _alias_name.rstrip("/").split("/")[-1]
             ctx.register(_safe_alias, _cloud_lf)
         try:
-            res = ctx.execute(sql)
+            # Spark unescapes string literals ('\\d' is the regex \d); polars SQL takes them as
+            # written, so a rule or transform spelled for Spark never matched. `sql` itself stays
+            # Spark-escaped: the DuckDB fallback translates it from Spark.
+            res = ctx.execute(unescape_spark_literals(sql))
             return res.collect().lazy()
         except Exception as exc:
             import os
@@ -406,23 +410,42 @@ class PolarsAdapter(EngineAdapter):
                         con.execute(link_sql)
                 except Exception:
                     continue
+            # Table links (and any other relation the polars context holds) are read into the
+            # polars context by _register_links; the loop above only reads file links, so a gold
+            # joining another table failed "Table ... does not exist" here (LakeConform
+            # gold_fact_trip, LakeFreight gold_fact_customs_clearance).
             try:
-                rel = con.query(sql)
-            except Exception as duck_exc:
-                # Contracts are authored in Spark SQL. Spark-only functions (`to_date`,
-                # `date_format`, ...) fail on both Polars and DuckDB, so a gold transform
-                # written for Databricks quarantined every row here. Translate and retry —
-                # only after the SQL as written has failed, so SQL that already runs is
-                # never rewritten.
-                from lakelogic.engines.duckdb_sql import spark_to_duckdb
-
-                translated = spark_to_duckdb(sql)
-                if translated is None:  # not translatable: report the original error
-                    raise duck_exc
-                if translated == sql:
-                    raise
-                logger.info("SQL transform: retrying as DuckDB SQL translated from Spark SQL")
-                rel = con.query(translated)
+                _have = {
+                    r[0]
+                    for r in con.execute(
+                        "SELECT table_name FROM duckdb_tables() UNION ALL SELECT view_name FROM duckdb_views()"
+                    ).fetchall()
+                }
+                _ctx_tables = ctx.tables()
+            except Exception:  # noqa: BLE001 - nothing more to register
+                _have, _ctx_tables = set(), []
+            _have |= {"source", self.contract.dataset or "source"}
+            for _name in _ctx_tables:
+                if _name in _have:
+                    continue
+                try:
+                    con.register(_name, ctx.execute(f'SELECT * FROM "{_name}"').collect().to_arrow())
+                except Exception as _e:  # noqa: BLE001 - the query reports a missing table itself
+                    logger.debug(f"DuckDB fallback could not register '{_name}': {_e}")
+            # Contracts are authored in Spark SQL. Spark-only functions (`to_date`, `date_format`,
+            # ...) fail on both Polars and DuckDB, so the translation is the retry; SQL that DuckDB
+            # runs differently from Spark (REGEXP_REPLACE replaces the first match only, '\\d' in a
+            # literal) is translated first (duckdb_sql.duckdb_candidates).
+            _attempts = duckdb_candidates(sql)
+            for _n, _q in enumerate(_attempts):
+                try:
+                    rel = con.query(_q)
+                    if _q != sql:
+                        logger.info("SQL transform: ran as DuckDB SQL translated from Spark SQL")
+                    break
+                except Exception:
+                    if _n == len(_attempts) - 1:
+                        raise
             out = rel.pl()
             con.close()
             # DuckDB renamed a repeated column `x_1` and kept the INPUT value under `x`: the
@@ -435,6 +458,54 @@ class PolarsAdapter(EngineAdapter):
                     warn_shadowed(set(copies) - shadowed_warned)
                 out = out.with_columns([pl.col(c).alias(b) for b, c in copies.items()]).drop(list(copies.values()))
             return out.lazy()
+
+    @staticmethod
+    def _spark_string_to_boolean(col: pl.Expr) -> pl.Expr:
+        """A string column cast to BOOLEAN as Spark casts it: trimmed, case-insensitive 't', 'true',
+        'y', 'yes', '1' -> true; 'f', 'false', 'n', 'no', '0' -> false; anything else -> null.
+        Polars refuses a direct String->Boolean cast ("Utf8View to Boolean not supported")."""
+        _bnorm = col.cast(pl.Utf8, strict=False).str.strip_chars().str.to_lowercase()
+        return (
+            pl.when(_bnorm.is_in(["true", "t", "1", "yes", "y"]))
+            .then(pl.lit(True))
+            .when(_bnorm.is_in(["false", "f", "0", "no", "n"]))
+            .then(pl.lit(False))
+            .otherwise(pl.lit(None, dtype=pl.Boolean))
+        )
+
+    @staticmethod
+    def _spark_string_to_datetime(col: pl.Expr, dtype) -> pl.Expr:
+        """A string column cast to a Datetime/Date. A plain String->Datetime cast accepts only the 'T'
+        separator: the "2026-10-01 09:00:00" form that Spark, SQL databases, Excel and most CSV
+        exports write became NULL (found reading MongoDB, 2026-10-07). The common forms are parsed
+        explicitly; the plain cast stays as the final fallback so nothing that parsed before
+        regresses. With an offset ("...+02:00", "...Z") first: parsed as an instant and converted to
+        the target's zone, so a timestamp_tz keeps the moment it names (2026-11-19). Naive forms
+        after, read as UTC wall time."""
+        _t = col.str.strip_chars()
+        _target = pl.Datetime("us") if dtype == pl.Date else dtype
+        _cands = (
+            [
+                _t.str.to_datetime(fmt, strict=False, time_zone="UTC").cast(_target, strict=False)
+                for fmt in (
+                    "%Y-%m-%dT%H:%M:%S%.f%:z",
+                    "%Y-%m-%d %H:%M:%S%.f%:z",
+                    "%Y-%m-%dT%H:%M:%S%.f%z",
+                )
+            ]
+            + [
+                _t.str.to_datetime(fmt, strict=False).cast(_target, strict=False)
+                for fmt in (
+                    "%Y-%m-%d %H:%M:%S%.f",
+                    "%Y-%m-%dT%H:%M:%S%.f",
+                    "%Y-%m-%dT%H:%M:%S%.fZ",
+                    "%Y-%m-%d",
+                )
+            ]
+            + [col.cast(_target, strict=False)]
+        )
+        out = pl.coalesce(_cands)
+        return out.dt.date() if dtype == pl.Date else out
 
     def _regex_sql(self, field: str, pattern: str) -> str:
         """Polars SQL regex predicate.
@@ -771,14 +842,7 @@ class PolarsAdapter(EngineAdapter):
                     # whole contract. Map the common textual truthy/falsy tokens
                     # explicitly; anything unrecognized becomes null and is
                     # quarantined as a type mismatch, identical to the numeric path.
-                    _bnorm = pl.col(field.name).cast(pl.Utf8, strict=False).str.strip_chars().str.to_lowercase()
-                    cast_expr = (
-                        pl.when(_bnorm.is_in(["true", "t", "1", "yes", "y"]))
-                        .then(pl.lit(True))
-                        .when(_bnorm.is_in(["false", "f", "0", "no", "n"]))
-                        .then(pl.lit(False))
-                        .otherwise(pl.lit(None, dtype=pl.Boolean))
-                    )
+                    cast_expr = self._spark_string_to_boolean(pl.col(field.name))
                     err_col = f"__type_err_{field.name}"
                     self._type_err_cols.append(err_col)
                     msg = f"Type Mismatch: {field.name} cannot be cast to {field.type}"
@@ -805,34 +869,7 @@ class PolarsAdapter(EngineAdapter):
                         # write became NULL and the row was quarantined as a type mismatch (found
                         # reading MongoDB, 2026-10-07). Parse the common forms explicitly; the old
                         # cast stays as the final fallback so nothing that parsed before regresses.
-                        _t = pl.col(field.name).str.strip_chars()
-                        _target = pl.Datetime("us") if dtype == pl.Date else dtype
-                        # With an offset ("…+02:00", "…Z") first: parsed as an instant and converted
-                        # to the target's zone, so a timestamp_tz keeps the moment it names
-                        # (2026-11-19). Naive forms after, read as UTC wall time.
-                        _cands = (
-                            [
-                                _t.str.to_datetime(fmt, strict=False, time_zone="UTC").cast(_target, strict=False)
-                                for fmt in (
-                                    "%Y-%m-%dT%H:%M:%S%.f%:z",
-                                    "%Y-%m-%d %H:%M:%S%.f%:z",
-                                    "%Y-%m-%dT%H:%M:%S%.f%z",
-                                )
-                            ]
-                            + [
-                                _t.str.to_datetime(fmt, strict=False).cast(_target, strict=False)
-                                for fmt in (
-                                    "%Y-%m-%d %H:%M:%S%.f",
-                                    "%Y-%m-%dT%H:%M:%S%.f",
-                                    "%Y-%m-%dT%H:%M:%S%.fZ",
-                                    "%Y-%m-%d",
-                                )
-                            ]
-                            + [pl.col(field.name).cast(_target, strict=False)]
-                        )
-                        cast_expr = pl.coalesce(_cands)
-                        if dtype == pl.Date:
-                            cast_expr = cast_expr.dt.date()
+                        cast_expr = self._spark_string_to_datetime(pl.col(field.name), dtype)
                     else:
                         cast_expr = pl.col(field.name).cast(dtype, strict=False)
                     err_col = f"__type_err_{field.name}"
@@ -1116,7 +1153,11 @@ class PolarsAdapter(EngineAdapter):
                 ctx = self._get_context(lf)
             rule_exprs = []
             for i, rule in enumerate(row_rules):
-                rule_sql = f'"{native_rule_cols[i]}"' if i in native_rule_cols else self._normalize_sql(rule.sql)
+                rule_sql = (
+                    f'"{native_rule_cols[i]}"'
+                    if i in native_rule_cols
+                    else unescape_spark_literals(self._normalize_sql(rule.sql))
+                )
                 rule_exprs.append(f"CAST(({rule_sql}) AS BOOLEAN) as {prefix}{i}")
 
             dataset_name = self.contract.dataset or "source"
@@ -1479,7 +1520,19 @@ class PolarsAdapter(EngineAdapter):
                     if col not in existing:
                         continue
                     dtype = self._to_polars_dtype(dtype_name) or pl.Utf8
-                    exprs.append(pl.col(col).cast(dtype, strict=False).alias(col))
+                    # The same string parsing as schema enforcement (Spark's cast semantics): a
+                    # direct cast raised on String->Boolean ("Utf8View to Boolean not supported",
+                    # LakeConform silver_alpha_exam) and nulled 'yyyy-MM-dd HH:mm:ss' timestamps
+                    # in silence (silver_alpha_claim).
+                    src = current_lf.collect_schema().get(col)
+                    if src in (pl.Utf8, pl.String) and dtype == pl.Boolean:
+                        exprs.append(self._spark_string_to_boolean(pl.col(col)).alias(col))
+                    elif src in (pl.Utf8, pl.String) and (
+                        isinstance(dtype, pl.Datetime) or dtype in (pl.Datetime, pl.Date)
+                    ):
+                        exprs.append(self._spark_string_to_datetime(pl.col(col), dtype).alias(col))
+                    else:
+                        exprs.append(pl.col(col).cast(dtype, strict=False).alias(col))
                 if exprs:
                     current_lf = current_lf.with_columns(exprs)
                     existing = set(current_lf.collect_schema().names())
@@ -1564,7 +1617,8 @@ class PolarsAdapter(EngineAdapter):
                     try:
                         ctx = pl.SQLContext()
                         ctx.register("source", current_lf)
-                        current_lf = ctx.execute(f"SELECT * FROM source WHERE {filter_cfg.sql}")
+                        _where = unescape_spark_literals(filter_cfg.sql)
+                        current_lf = ctx.execute(f"SELECT * FROM source WHERE {_where}")
                     except Exception as e:
                         raise TransformationFailed(f"Pre-Transform [Filter] failed: {e}") from e
                 elif dedupe_cfg:
