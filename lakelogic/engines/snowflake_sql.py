@@ -21,6 +21,9 @@ leaves alone are rewritten here on its parse tree (mirrors ``bigquery_sql``):
   Spark's RLIKE matches anywhere.
 - ``CONCAT_WS(sep, a, ..)`` -> ``ARRAY_TO_STRING(ARRAY_CONSTRUCT_COMPACT(a, ..), sep)``: Spark
   skips NULL parts; sqlglot's COALESCE(a, '') keeps a separator for each.
+- ``MAX(arr)`` / ``MIN(arr)`` (an array column, e.g. aliased from ``COLLECT_SET``) ->
+  ``CAST(GET(ARRAY_AGG(arr) WITHIN GROUP (ORDER BY arr DESC), 0) AS ARRAY)``: Snowflake's MAX
+  refuses an ARRAY; ``CONCAT_WS(sep, arr)`` joins the array's elements (``ARRAY_TO_STRING``).
 - ``SPLIT(s, p)`` -> ``SPLIT(s, literal)`` (sqlglot writes REGEXP_SPLIT, not a Snowflake function);
   a real regex goes through ``REGEXP_REPLACE`` to CHR(31) first.
 - ``FROM_JSON(j, schema)`` -> ``PARSE_JSON(j)`` (a VARIANT; fields read with ``:``).
@@ -260,11 +263,15 @@ def _rewrite_node(node: exp.Expression) -> exp.Expression:  # noqa: C901 - one d
         # ("Function DATE_TRUNC does not support VARCHAR argument type"). TO_TIMESTAMP takes a
         # TIMESTAMP, DATE or default-layout string alike, so wrap anything not already typed.
         x = node.this
-        typed = isinstance(x, (exp.Cast, exp.TryCast)) or (
-            isinstance(x, _T("Anonymous"))
-            and x.name.upper() in ("TO_TIMESTAMP", "TRY_TO_TIMESTAMP", "TO_DATE", "TRY_TO_DATE", "DATEADD")
-        ) or isinstance(
-            x, _T("CurrentTimestamp", "CurrentDate", "TsOrDsToDate", "StrToTime", "StrToDate", "TimestampTrunc")
+        typed = (
+            isinstance(x, (exp.Cast, exp.TryCast))
+            or (
+                isinstance(x, _T("Anonymous"))
+                and x.name.upper() in ("TO_TIMESTAMP", "TRY_TO_TIMESTAMP", "TO_DATE", "TRY_TO_DATE", "DATEADD")
+            )
+            or isinstance(
+                x, _T("CurrentTimestamp", "CurrentDate", "TsOrDsToDate", "StrToTime", "StrToDate", "TimestampTrunc")
+            )
         )
         if x is not None and not typed:
             new = node.copy()
@@ -293,6 +300,113 @@ def _rewrite_node(node: exp.Expression) -> exp.Expression:  # noqa: C901 - one d
             return exp.cast(node.this, to)
         return exp.TryCast(this=exp.cast(node.this, exp.DataType.build("VARCHAR")), to=to)
     return node
+
+
+#: Spark nodes whose value is an ARRAY (sqlglot class names; COLLECT_SET is ArrayUniqueAgg /
+#: SetAgg, COLLECT_LIST is ArrayAgg).
+_ARRAY_NODES = (
+    "ArrayAgg",
+    "ArrayUniqueAgg",
+    "SetAgg",
+    "ArraySort",
+    "SortArray",
+    "Array",
+    "ArrayDistinct",
+    "ArrayConcat",
+    "ArrayCompact",
+    "ArrayFilter",
+    "ArraySlice",
+    "ArrayIntersect",
+    "ArrayExcept",
+    "ArrayUnion",
+    "RegexpSplit",
+    "Split",
+    "Flatten",
+)
+_ARRAY_FUNCS = {
+    "COLLECT_SET",
+    "COLLECT_LIST",
+    "ARRAY_SORT",
+    "SORT_ARRAY",
+    "ARRAY_DISTINCT",
+    "ARRAY_UNION",
+    "ARRAY_INTERSECT",
+    "ARRAY_EXCEPT",
+    "ARRAY_COMPACT",
+    "SPLIT",
+    "ARRAY_UNIQUE_AGG",
+    "ARRAY_CONSTRUCT",
+    "ARRAY_CONSTRUCT_COMPACT",
+    "ARRAY_CAT",
+}
+
+
+def _array_aliases(tree: exp.Expression) -> set:
+    """Lower-cased names of columns that some SELECT in ``tree`` defines as an array
+    (``ARRAY_SORT(COLLECT_SET(sku)) AS sku_set``). By name, not scope: good enough to tell
+    ``MAX(s.sku_set)`` takes an array, which Snowflake's MAX refuses."""
+    names: set = set()
+    for alias in tree.find_all(exp.Alias):
+        if _is_array(alias.this, names):
+            names.add(alias.alias.lower())
+    return names
+
+
+def _is_array(node: Optional[exp.Expression], names: set) -> bool:
+    if node is None:
+        return False
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, (exp.Cast, exp.TryCast)):
+        to = node.args.get("to")
+        return to is not None and to.is_type(exp.DataType.Type.ARRAY)
+    if type(node).__name__ in _ARRAY_NODES:
+        return True
+    if isinstance(node, _T("Anonymous")) and node.name.upper() in _ARRAY_FUNCS:
+        return True
+    if isinstance(node, exp.Column):
+        return node.name.lower() in names
+    if isinstance(node, _T("Max", "Min")):
+        return _is_array(node.this, names)
+    return False
+
+
+def _array_rewrite(names: set):
+    """MAX / MIN of an array and CONCAT_WS over an array, for Snowflake.
+
+    - ``MAX(arr)`` / ``MIN(arr)``: Spark orders arrays element by element; Snowflake's MAX
+      refuses an ARRAY ("Function MAX does not support ARRAY argument type", LakeConform
+      gold_fact_order_summary 2026-12-10). Written as the first of the group's arrays in that
+      order: ``CAST(GET(ARRAY_AGG(arr) WITHIN GROUP (ORDER BY arr DESC), 0) AS ARRAY)``
+      (ARRAY_AGG skips NULLs, as MAX does). A windowed MAX is left alone.
+    - ``CONCAT_WS(sep, arr, ..)``: Spark joins an array's elements; wrapping it in
+      ARRAY_CONSTRUCT_COMPACT made one element of the whole array. Parts are concatenated
+      (scalars as one-element arrays), NULLs dropped, then joined."""
+
+    def fn(node: exp.Expression) -> exp.Expression:
+        if (
+            isinstance(node, _T("Max", "Min"))
+            and not isinstance(node.parent, exp.Window)
+            and _is_array(node.this, names)
+        ):
+            x = node.this
+            order = exp.Ordered(this=x.copy(), desc=isinstance(node, _T("Max")))
+            agg = exp.WithinGroup(this=_anon("ARRAY_AGG", x.copy()), expression=exp.Order(expressions=[order]))
+            return exp.cast(_anon("GET", agg, exp.Literal.number(0)), exp.DataType.build("ARRAY"))
+        if (
+            isinstance(node, _T("ConcatWs"))
+            and len(node.expressions) >= 2
+            and any(_is_array(p, names) for p in node.expressions[1:])
+        ):
+            sep, *parts = node.expressions
+            arrs = [p if _is_array(p, names) else _anon("ARRAY_CONSTRUCT", p) for p in parts]
+            joined = arrs[0]
+            for a in arrs[1:]:
+                joined = _anon("ARRAY_CAT", joined, a)
+            return _anon("ARRAY_TO_STRING", _anon("ARRAY_COMPACT", joined), sep)
+        return node
+
+    return fn
 
 
 def _post_order(tree: exp.Expression, fn) -> exp.Expression:
@@ -370,6 +484,9 @@ def _lateral_to_flatten(select: exp.Select) -> None:
                 return _raw(f"{view}.INDEX")
             if table == value_col and not node.args.get("db"):
                 # v.field: a struct field of the exploded value -> a VARIANT path.
+                return _raw(f"{view}.VALUE:{name}")
+            if table == value_col and node.args.get("db") and node.args["db"].name == view:
+                # t.v.field: the same struct field, qualified with the view's name.
                 return _raw(f"{view}.VALUE:{name}")
             return node
 
@@ -461,7 +578,8 @@ def translate(sql: str, *, fragment: bool = False, upper_quoted: bool = True) ->
     trees = sqlglot.parse(text, read="spark")
     if len(trees) != 1 or trees[0] is None or isinstance(trees[0], _T("Command")):
         raise SnowflakeTranslationError("not a single SQL statement")
-    tree = _post_order(trees[0], _rewrite_node)
+    tree = _post_order(trees[0], _array_rewrite(_array_aliases(trees[0])))
+    tree = _post_order(tree, _rewrite_node)
     tree = _post_order(tree, _no_series_left)
     for select in list(tree.find_all(exp.Select)):
         _lateral_to_flatten(select)

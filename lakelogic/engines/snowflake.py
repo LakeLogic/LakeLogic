@@ -327,8 +327,13 @@ class SnowflakeAdapter(EngineAdapter):
         strategy: str,
         merge_keys: Optional[List[str]] = None,
         columns: Optional[List[Tuple[str, str]]] = None,
+        scd2: Optional[Dict[str, Any]] = None,
     ) -> int:
         """Write the rows of ``source_sql`` to ``target`` without leaving Snowflake.
+
+        ``scd2`` (with ``strategy="scd2"``) is the contract's ``materialization.scd2`` block:
+        see :meth:`_write_scd2_in_place`. It is not in ``_NATIVE_WRITE_STRATEGIES``, so the
+        processor's ``materialize_native`` (which has no scd2 config to hand) still refuses it.
 
         ``append`` inserts, ``overwrite``/``replace`` rebuilds, ``merge``/``upsert`` updates
         rows whose ``merge_keys`` match and inserts the rest (one row per key from the source).
@@ -341,6 +346,8 @@ class SnowflakeAdapter(EngineAdapter):
         overwritten whatever its contract's strategy said (2026-11-02).
         """
         strategy = (strategy or "append").lower()
+        if strategy == "scd2":
+            return self._write_scd2_in_place(conn, source_sql, target, merge_keys, columns, scd2 or {})
         if strategy not in self._NATIVE_WRITE_STRATEGIES:
             raise NotImplementedError(
                 f"Snowflake writes in place with {sorted(self._NATIVE_WRITE_STRATEGIES)}, not '{strategy}'."
@@ -392,6 +399,141 @@ class SnowflakeAdapter(EngineAdapter):
             )
             row = cur.fetchone() or ()
             return int(sum(int(v or 0) for v in row))
+        finally:
+            cur.close()
+
+    def _write_scd2_in_place(
+        self,
+        conn,
+        source_sql: str,
+        target: str,
+        merge_keys: Optional[List[str]],
+        columns: Optional[List[Tuple[str, str]]],
+        cfg: Dict[str, Any],
+    ) -> int:
+        """SCD2 inside Snowflake: close each changed current version, insert the new one.
+
+        Same meaning as the polars/delta path (``_scd2_frames``): a key seen for the first time
+        gets version 1 from ``effective_from_default`` (1900-01-01); a key whose tracked columns
+        changed has its current row closed (``effective_to`` = the change date, ``is_current``
+        false) and a new version inserted from that date; a key re-sent unchanged writes
+        nothing. The change date is ``timestamp_field`` / ``change_date_field`` when the source
+        has it and it is not null, else this run's time. The Snowflake runtime used to
+        write_pandas(overwrite=True) every scd2 run, so the dimension was rebuilt from the
+        latest batch and never held a second version (LakeConform on Snowflake, 2026-12-10).
+        Returns the number of versions inserted.
+        """
+        from datetime import datetime, timezone
+
+        keys = [_fold(k) for k in (merge_keys or [])]
+        if not keys:
+            raise ValueError("scd2 needs the contract's primary_key.")
+        ef = _fold(cfg.get("effective_from_field") or "effective_from")
+        et = _fold(cfg.get("effective_to_field") or "effective_to")
+        cf = _fold(cfg.get("current_flag_field") or "is_current")
+        ver = _fold(cfg.get("version_column", "_version") or "") or None
+        reason = _fold(cfg.get("change_reason_column", "_change_reason") or "") or None
+        sk = _fold(cfg.get("surrogate_key", "_sk") or "") or None
+        sk_uuid = str(cfg.get("surrogate_key_strategy", "hash")).lower() == "uuid"
+        to_default = (
+            cfg.get("end_date_default") if "end_date_default" in cfg else cfg.get("effective_to_default", "9999-12-31")
+        )
+        from_default = (
+            cfg.get("start_date_default")
+            if "start_date_default" in cfg
+            else cfg.get("effective_from_default", "1900-01-01")
+        )
+        now = cfg.get("default_effective_from") or datetime.now(timezone.utc).replace(
+            microsecond=0, tzinfo=None
+        ).isoformat(sep=" ")
+
+        def lit_ts(v):
+            return "NULL::TIMESTAMP_NTZ" if v is None else "'" + str(v).replace("'", "''") + "'::TIMESTAMP_NTZ"
+
+        control = {c for c in (ef, et, cf, ver, reason, sk) if c}
+        cur = conn.cursor()
+        try:
+            if columns is None:
+                cur.execute(f"SELECT * FROM ({source_sql}) LIMIT 0")
+                columns = [(d[0], _column_type(d)) for d in cur.description]
+            # Schema alignment can hand the control columns over as NULLs: the writer owns them.
+            biz = [(c, t) for c, t in columns if c not in control]
+            cols = [c for c, _ in biz]
+            missing_keys = [k for k in keys if k not in cols]
+            if missing_keys:
+                raise ValueError(f"scd2 primary key column(s) missing from the source: {missing_keys}")
+            control_types = [(ef, "TIMESTAMP_NTZ"), (et, "TIMESTAMP_NTZ"), (cf, "BOOLEAN")]
+            control_types += [(c, t) for c, t in ((ver, "NUMBER(38,0)"), (reason, "VARCHAR"), (sk, "VARCHAR")) if c]
+            try:
+                cur.execute(f"SELECT * FROM {target} LIMIT 0")
+                have = {d[0] for d in cur.description}
+            except Exception as exc:  # noqa: BLE001 - only "does not exist" is expected here
+                if "does not exist" not in str(exc):
+                    raise
+                typed = ", ".join(f'NULL::{t} AS "{c}"' for c, t in control_types)
+                q_biz = ", ".join(f'"{c}"' for c in cols)
+                cur.execute(f"CREATE TABLE {target} AS SELECT {q_biz}, {typed} FROM ({source_sql}) LIMIT 0")
+                have = set(cols) | {c for c, _ in control_types}
+            for name, sql_type in biz + control_types:
+                if name not in have:
+                    cur.execute(f'ALTER TABLE {target} ADD COLUMN "{name}" {sql_type}')
+
+            part = ", ".join(f'"{k}"' for k in keys)
+            ts_field = cfg.get("timestamp_field") or cfg.get("change_date_field")
+            ts_col = _fold(ts_field) if ts_field else None
+            if ts_col and ts_col in cols:
+                order = f'"{ts_col}" DESC NULLS LAST'
+                change = f'COALESCE(TRY_CAST(TO_VARCHAR(s."{ts_col}") AS TIMESTAMP_NTZ), {lit_ts(now)})'
+            else:
+                order = part
+                change = lit_ts(now)
+            src = (
+                f"SELECT {', '.join(chr(34) + c + chr(34) for c in cols)} FROM ({source_sql}) "
+                f"QUALIFY ROW_NUMBER() OVER (PARTITION BY {part} ORDER BY {order}) = 1"
+            )
+            track = [_fold(c) for c in (cfg.get("track_columns") or [])]
+            track = [c for c in track if c in cols] or [
+                c for c in cols if c not in keys and not c.upper().startswith("_LAKELOGIC_")
+            ]
+            changed = " OR ".join(f't."{c}" IS DISTINCT FROM s."{c}"' for c in track) or "FALSE"
+            on_t = " AND ".join(f't."{k}" = s."{k}"' for k in keys)
+
+            # 1. Close the current version of every key whose tracked columns changed.
+            cur.execute(
+                f'UPDATE {target} t SET "{et}" = {change}, "{cf}" = FALSE FROM ({src}) s '
+                f'WHERE {on_t} AND t."{cf}" = TRUE AND ({changed})'
+            )
+            # 2. Insert a version for every key left with no current row: new keys, and the
+            #    keys just closed. A key re-sent unchanged still has its current row: nothing.
+            prev_ver = f'MAX(t."{ver}")' if ver else "NULL"
+            prev = (
+                f"SELECT {', '.join(f't.{chr(34)}{k}{chr(34)}' for k in keys)}, COUNT(*) AS n, "
+                f'COALESCE({prev_ver}, COUNT(*)) AS v, MAX(IFF(t."{cf}", 1, 0)) AS live '
+                f"FROM {target} t GROUP BY {', '.join(f't.{chr(34)}{k}{chr(34)}' for k in keys)}"
+            )
+            on_p = " AND ".join(f'p."{k}" = s."{k}"' for k in keys)
+            ef_expr = f"IFF(p.n IS NULL, {lit_ts(from_default)}, {change})"
+            out_cols = cols + [ef, et, cf]
+            out_vals = [f's."{c}"' for c in cols] + [ef_expr, lit_ts(to_default), "TRUE"]
+            if ver:
+                out_cols.append(ver)
+                out_vals.append("COALESCE(p.v, 0) + 1")
+            if reason:
+                out_cols.append(reason)
+                out_vals.append("IFF(p.n IS NULL, 'initial_load', 'changed')")
+            if sk:
+                out_cols.append(sk)
+                if sk_uuid:
+                    out_vals.append("SUBSTR(REPLACE(UUID_STRING(), '-', ''), 1, 16)")
+                else:
+                    sk_parts = ", ".join(f'TO_VARCHAR(s."{k}")' for k in keys)
+                    out_vals.append(f"SUBSTR(SHA2(CONCAT_WS('|', {sk_parts}, TO_VARCHAR({ef_expr})), 256), 1, 16)")
+            cur.execute(
+                f"INSERT INTO {target} ({', '.join(chr(34) + c + chr(34) for c in out_cols)}) "
+                f"SELECT {', '.join(out_vals)} FROM ({src}) s LEFT JOIN ({prev}) p ON {on_p} "
+                f"WHERE p.n IS NULL OR p.live = 0"
+            )
+            return int(cur.rowcount or 0)
         finally:
             cur.close()
 

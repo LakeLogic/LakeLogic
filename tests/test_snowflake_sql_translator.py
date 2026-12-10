@@ -272,3 +272,35 @@ def test_date_trunc_of_a_string_column_is_cast_to_timestamp_like_spark():
     assert "DATE_TRUNC('WEEK', TO_TIMESTAMP(activity_date))" in out
     typed = to_snowflake("SELECT DATE_TRUNC('MONTH', TO_DATE(d)) FROM s")
     assert "TO_TIMESTAMP" not in typed
+
+
+def test_posexplode_struct_field_qualified_with_the_view_name():
+    """Conformance silver_alpha_order_line: ``i.col.sku`` reached Snowflake as I.COL.SKU."""
+    from lakelogic.engines.snowflake_sql import to_snowflake
+
+    out = to_snowflake(
+        "SELECT o.id, i.pos + 1 AS line_no, i.col.sku AS sku, CAST(i.col.qty AS INT) AS qty FROM source o "
+        "LATERAL VIEW POSEXPLODE(FROM_JSON(o.items, 'array<struct<sku:string,qty:int>>')) i AS pos, col"
+    )
+    assert "GET_PATH(i.VALUE, 'sku')" in out and "GET_PATH(i.VALUE, 'qty')" in out and "i.INDEX" in out
+    assert "COL.SKU" not in out.upper().replace(" ", "")
+
+
+def test_max_of_a_collect_set_array_is_not_sent_to_snowflakes_max():
+    """Conformance gold_fact_order_summary: "Function MAX does not support ARRAY argument type"."""
+    out = to_snowflake(
+        "WITH skus AS (SELECT customer_id, ARRAY_SORT(COLLECT_SET(sku)) AS sku_set FROM lines GROUP BY customer_id) "
+        "SELECT o.customer_id, SIZE(MAX(s.sku_set)) AS n, CONCAT_WS(',', MAX(s.sku_set)) AS skus, "
+        "MAX(o.order_id) AS latest FROM orders o JOIN skus s ON o.customer_id = s.customer_id GROUP BY o.customer_id"
+    )
+    pick = "CAST(GET(ARRAY_AGG(s.sku_set) WITHIN GROUP (ORDER BY s.sku_set DESC NULLS LAST), 0) AS ARRAY)"
+    assert f"ARRAY_SIZE({pick})" in out
+    assert f"ARRAY_TO_STRING(ARRAY_COMPACT({pick}), ',')" in out
+    assert "MAX(s.sku_set)" not in out and "MAX(o.order_id)" in out
+    assert "ARRAY_CONSTRUCT_COMPACT" not in out
+    low = to_snowflake("SELECT k, MIN(COLLECT_LIST(v)) FROM t GROUP BY k")
+    assert "ORDER BY ARRAY_AGG(v)" in low and "DESC" not in low
+
+
+def test_concat_ws_of_scalars_is_unchanged():
+    assert "ARRAY_TO_STRING(ARRAY_CONSTRUCT_COMPACT(a, b), '-')" in to_snowflake("SELECT CONCAT_WS('-', a, b) FROM t")
