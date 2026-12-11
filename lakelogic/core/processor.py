@@ -368,6 +368,45 @@ def _file_checkpoint_uri(checkpoint: str) -> str:
     return str(checkpoint).replace("\\", "/").rstrip("/") + "/" + FILE_CHECKPOINT_NAME
 
 
+class _LocalCheckpointFS:
+    """The few filesystem calls the file-stream checkpoint makes, on local disk, with the stdlib.
+
+    fsspec ships only in the ``azure`` extra, so a local checkpoint must not need it: a BigQuery
+    install (``lakelogic[polars,cloud,...]``) failed every ``kind: files`` stream with
+    "No module named 'fsspec'" while its landing folder and checkpoint were both on local disk."""
+
+    @staticmethod
+    def exists(p: str) -> bool:
+        return Path(p).exists()
+
+    @staticmethod
+    def open(p: str, mode: str = "r", encoding: str = "utf-8") -> Any:
+        return open(p, mode, encoding=encoding)
+
+    @staticmethod
+    def makedirs(p: str, exist_ok: bool = True) -> None:
+        Path(p).mkdir(parents=True, exist_ok=exist_ok)
+
+    @staticmethod
+    def rm(p: str) -> None:
+        Path(p).unlink()
+
+    @staticmethod
+    def mv(src: str, dst: str) -> None:
+        os.replace(src, dst)
+
+
+def _checkpoint_fs(uri: str) -> Tuple[Any, str]:
+    """``(filesystem, path)`` for a checkpoint: the stdlib for a local path, fsspec for a URI."""
+    from lakelogic.core.paths import is_uri_path
+
+    if not is_uri_path(uri):
+        return _LocalCheckpointFS(), uri
+    import fsspec
+
+    return fsspec.core.url_to_fs(uri)
+
+
 def read_file_checkpoint(checkpoint: str) -> Dict[str, float]:
     """The files a ``kind: files`` stream has already committed: ``{path: mtime}``.
 
@@ -376,11 +415,9 @@ def read_file_checkpoint(checkpoint: str) -> Dict[str, float]:
     once, by its path, however old its mtime or partition folder."""
     import json as _json
 
-    import fsspec
-
     uri = _file_checkpoint_uri(checkpoint)
     try:
-        fs, fpath = fsspec.core.url_to_fs(uri)
+        fs, fpath = _checkpoint_fs(uri)
         if not fs.exists(fpath):
             return {}
         with fs.open(fpath, "r", encoding="utf-8") as f:
@@ -395,15 +432,13 @@ def commit_file_checkpoint(checkpoint: str, files: List[Dict[str, Any]]) -> None
     """Add ``files`` (``{path, mtime}``) to the checkpoint, written whole then moved into place."""
     import json as _json
 
-    import fsspec
-
     if not files:
         return
     done = read_file_checkpoint(checkpoint)
     for f in files:
         done[str(f.get("path"))] = float(f.get("mtime") or 0)
     uri = _file_checkpoint_uri(checkpoint)
-    fs, fpath = fsspec.core.url_to_fs(uri)
+    fs, fpath = _checkpoint_fs(uri)
     parent = fpath.rsplit("/", 1)[0]
     try:
         fs.makedirs(parent, exist_ok=True)
