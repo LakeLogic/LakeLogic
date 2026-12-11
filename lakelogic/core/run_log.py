@@ -3213,6 +3213,35 @@ def get_last_run_watermark(
             # A missing table is a first run: no watermark yet.
             return None
 
+    if table_value and backend == "snowflake":
+        # The writer logged to Snowflake but nothing read it back, so every incremental landing
+        # run on Snowflake reloaded every file: an appending bronze table gained each file again
+        # on every run (conformance, 2026-12-11). Same filter as the other backends.
+        conn = _snowflake_log_connection(metadata)
+        if conn is None:
+            return None
+        key_col, key = ("dataset", dataset) if _use_precise else ("contract", contract_title)
+        # The connection's bind style, as _snowflake_insert: a Notebook session binds with ?.
+        mark = "?" if str(getattr(conn, "_paramstyle", None) or "pyformat").lower() in ("qmark", "numeric") else "%s"
+        sql = (
+            f"SELECT MAX(max_source_mtime) FROM {table_value} "
+            f"WHERE {key_col} = {mark} AND stage NOT IN ('no_new_data', 'reprocess') "
+            "AND COALESCE(status, '') != 'failed'"
+        )
+        params = [key]
+        if data_layer:
+            sql += f" AND data_layer = {mark}"
+            params.append(data_layer)
+        cur = conn.cursor()
+        try:
+            row = cur.execute(sql, params).fetchone()
+            return float(row[0]) if row and row[0] is not None else None
+        except Exception:
+            # A missing table is a first run: no watermark yet.
+            return None
+        finally:
+            cur.close()
+
     if table_value and backend == "delta":
         try:
             from deltalake import DeltaTable
