@@ -126,3 +126,26 @@ def test_date_trunc_of_a_string_is_cast_to_timestamp_on_bigquery():
 
     out = to_bigquery("SELECT DATE_TRUNC('HOUR', reading_ts) AS h FROM source")
     assert "TIMESTAMP_TRUNC(CAST(reading_ts AS TIMESTAMP), HOUR)" in out
+
+
+def test_radians_and_degrees_become_arithmetic_on_bigquery():
+    # BigQuery has no RADIANS / DEGREES (LakeConform gold_fact_trip haversine, live 2026-12-11).
+    out = to_bigquery("SELECT COS(RADIANS(pickup_lat)) AS c, DEGREES(a) AS d FROM t")
+    assert "RADIANS" not in out and "DEGREES" not in out
+    assert "COS(((pickup_lat) * ACOS(-1) / 180))" in out
+    assert "((a) * 180 / ACOS(-1))" in out
+
+
+def test_a_sorted_collect_set_sorts_inside_the_aggregate():
+    # ARRAY(SELECT .. FROM UNNEST(ARRAY_AGG(..))) fails: "Aggregate function ARRAY_AGG not allowed
+    # in UNNEST" (LakeConform gold_fact_order_summary, live 2026-12-11).
+    sql = "SELECT customer_id, ARRAY_SORT(COLLECT_SET(sku)) AS sku_set FROM lines GROUP BY customer_id"
+    out = to_bigquery(sql)
+    assert "UNNEST" not in out
+    assert "ARRAY_AGG(DISTINCT sku IGNORE NULLS ORDER BY sku) AS sku_set" in out
+    desc = to_bigquery("SELECT SORT_ARRAY(COLLECT_SET(sku), false) FROM t GROUP BY c")
+    assert "ARRAY_AGG(DISTINCT sku IGNORE NULLS ORDER BY sku DESC)" in desc
+    distinct = to_bigquery("SELECT ARRAY_SORT(ARRAY_DISTINCT(COLLECT_LIST(sku))) FROM t GROUP BY c")
+    assert "ARRAY_AGG(DISTINCT sku IGNORE NULLS ORDER BY sku)" in distinct
+    # Sorting a plain array column still goes through UNNEST.
+    assert "UNNEST(arr)" in to_bigquery("SELECT ARRAY_SORT(arr) FROM t")

@@ -621,6 +621,34 @@ class BigQueryAdapter(EngineAdapter):
                 f"CREATE OR REPLACE TEMP TABLE {self.contract.dataset} AS SELECT * FROM {self._quote_table(table_name)}",  # noqa: E501
             )
 
+    #: Steps that reshape the source rows and columns. The Polars engine (the reference) runs
+    #: these before schema enforcement whatever their ``phase``, in contract order with the
+    #: ``phase: pre`` SQL/derive steps (``PolarsAdapter._apply_pre_transformations``). Running
+    #: them post on BigQuery put a ``rename`` after the schema check, so every row of
+    #: silver_alpha_customer was quarantined as drift (missing customer_name, unknown
+    #: full_name) while Polars, DuckDB and Spark kept all 10 (LakeConform, live 2026-12-11).
+    _ALWAYS_PRE_STEPS = (
+        "rename",
+        "select",
+        "drop",
+        "cast",
+        "trim",
+        "lower",
+        "upper",
+        "coalesce",
+        "split",
+        "explode",
+        "map_values",
+        "filter",
+        "deduplicate",
+    )
+
+    def _effective_phase(self, trans) -> str:
+        """``pre`` or ``post``: the phase this step runs in, the same as on Polars."""
+        if not getattr(trans, "sql", None) and any(getattr(trans, k, None) for k in self._ALWAYS_PRE_STEPS):
+            return "pre"
+        return (trans.phase or "post").lower()
+
     def _apply_transformations(self, client, table_name: str, phase: str) -> str:
         """
         Apply contract transformations for the given phase.
@@ -636,7 +664,7 @@ class BigQueryAdapter(EngineAdapter):
         current = table_name
         idx = 0
         for trans in self.contract.transformations:
-            trans_phase = (trans.phase or "post").lower()
+            trans_phase = self._effective_phase(trans)
             if phase == "pre" and trans_phase != "pre":
                 continue
             if phase == "post" and trans_phase == "pre":

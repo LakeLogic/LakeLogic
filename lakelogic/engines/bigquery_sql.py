@@ -203,11 +203,25 @@ def _rewrite_node(node: exp.Expression) -> exp.Expression:  # noqa: C901 - one d
             arg = f"CAST({_bq(node.this)} AS TIMESTAMP)" if fn == "TIMESTAMP_TRUNC" else f"DATE({_bq(node.this)})"
             return _raw(f"{fn}({arg}, {unit})")
         return node
+    if isinstance(node, _T("Radians", "Degrees")):
+        # BigQuery has neither RADIANS nor DEGREES (LakeConform gold_fact_trip, live 2026-12-11).
+        x = _bq(node.this.transform(_rewrite_node))
+        return _raw(f"(({x}) * ACOS(-1) / 180)" if isinstance(node, _T("Radians")) else f"(({x}) * 180 / ACOS(-1))")
     if isinstance(node, _T("ArrayUniqueAgg")):
         return _raw(f"ARRAY_AGG(DISTINCT {_bq(node.this)} IGNORE NULLS)")
     if isinstance(node, _T("SortArray", "ArraySort")):
         asc = node.args.get("asc")
         desc = " DESC" if isinstance(asc, _T("Boolean")) and not asc.this else ""
+        inner = node.this
+        if isinstance(inner, _T("ArrayDistinct")) and isinstance(inner.this, _T("ArrayAgg")):
+            inner = inner.this  # ARRAY_DISTINCT(COLLECT_LIST(x)) is COLLECT_SET(x)
+        if isinstance(inner, _T("ArrayUniqueAgg", "ArrayAgg")):
+            # A sorted aggregate (ARRAY_SORT(COLLECT_SET(x))) sorts inside the aggregate: BigQuery
+            # rejects an aggregate under UNNEST ("Aggregate function ARRAY_AGG not allowed in
+            # UNNEST", LakeConform gold_fact_order_summary, live 2026-12-11).
+            x = _bq(inner.this.transform(_rewrite_node))
+            distinct = "" if isinstance(inner, _T("ArrayAgg")) and inner is node.this else "DISTINCT "
+            return _raw(f"ARRAY_AGG({distinct}{x} IGNORE NULLS ORDER BY {x}{desc})")
         return _raw(f"ARRAY(SELECT __e FROM UNNEST({_bq(_array_expr(node.this))}) AS __e ORDER BY __e{desc})")
     if isinstance(node, _T("MonthsBetween")):
         a, b = f"DATE({_bq(node.this)})", f"DATE({_bq(node.expression)})"

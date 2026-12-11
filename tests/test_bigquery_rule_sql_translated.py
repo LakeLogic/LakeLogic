@@ -129,3 +129,41 @@ def test_dataset_placeholder_names_the_table_under_test():
     adapter._execute = lambda c, sql: None
     adapter._run_dataset_rules(client, "p.d.good")
     assert client.sql == ["SELECT COUNT(*) FROM gold_fact_app_events WHERE city_sk = '-1'"]
+
+
+def test_a_rename_without_a_phase_runs_before_the_schema_like_polars():
+    # silver_alpha_customer: `cast` (phase: pre) then `rename full_name -> customer_name` with no
+    # phase. BigQuery ran the rename post, after the schema check, so every row was quarantined as
+    # drift; Polars runs rename/cast/dedup before the schema whatever their phase.
+    adapter = _adapter(
+        {
+            "version": "1.0.0",
+            "dataset": "silver_alpha_customer",
+            "model": {
+                "fields": [{"name": "customer_id", "type": "string"}, {"name": "customer_name", "type": "string"}]
+            },
+            "transformations": [
+                {"rename": {"from": "full_name", "to": "customer_name"}},
+                {"derive": {"field": "signup_date", "sql": "CAST(signup_date AS DATE)"}},
+                {"phase": "pre", "cast": {"columns": {"credit_limit": "double"}}},
+                {"deduplicate": {"by": ["customer_id"], "sort_by": ["updated_at"], "order": "desc"}},
+            ],
+        }
+    )
+    ran = []
+    adapter._execute = lambda c, sql: ran.append(sql)
+    adapter._create_source_alias = lambda c, t: None
+    adapter._temp_name = lambda s: s
+    adapter._get_columns = lambda c, t: ["customer_id", "full_name", "credit_limit", "updated_at", "signup_date"]
+
+    adapter._apply_transformations(None, "src", phase="pre")
+    pre = "\n".join(ran)
+    assert "`full_name` AS `customer_name`" in pre or "full_name AS customer_name" in pre, pre
+    assert "credit_limit" in pre and "PARTITION BY" in pre
+    assert "signup_date AS DATE" not in pre  # a derive with no phase stays post, as on Polars
+
+    ran.clear()
+    adapter._apply_transformations(None, "good", phase="post")
+    post = "\n".join(ran)
+    assert "customer_name" not in post and "PARTITION BY" not in post
+    assert "signup_date AS DATE" in post
