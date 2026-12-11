@@ -10,7 +10,18 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Documentation
 
+- Update changelog for v2.11.3
+## [2.11.3] — 2026-12-11
+
+### Documentation
+
 - Update changelog for v2.11.2
+
+### Fixed
+
+- **bigquery**: Rename and cast run before the schema as on polars; RADIANS, DEGREES and sorted collect_set translate
+- **processor**: A local file stream checkpoint needs no fsspec
+- **run_log**: Read the incremental watermark back from a Snowflake run log
 ## [2.11.2] — 2026-12-10
 
 ### Documentation
@@ -1507,7 +1518,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
-[Unreleased]: https://github.com/lakelogic/LakeLogic/compare/v2.11.2...HEAD
+[Unreleased]: https://github.com/lakelogic/LakeLogic/compare/v2.11.3...HEAD
+[2.11.3]: https://github.com/lakelogic/LakeLogic/compare/v2.11.2...v2.11.3
 [2.11.2]: https://github.com/lakelogic/LakeLogic/compare/v2.11.1...v2.11.2
 [2.11.1]: https://github.com/lakelogic/LakeLogic/compare/v2.11.0...v2.11.1
 [2.11.0]: https://github.com/lakelogic/LakeLogic/compare/v2.10.2...v2.11.0
