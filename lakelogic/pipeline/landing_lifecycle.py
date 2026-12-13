@@ -18,7 +18,9 @@ Only the files THIS load read are touched (``DataProcessor._source_files``), nev
 landing folder: a file that arrived while the load was running is left for the next one.
 
 An error is a file that could not be READ or PARSED. Rows that fail quality rules are not
-file errors; they go to quarantine and the file is cleaned up as a success.
+file errors; they go to quarantine and the file is cleaned up as a success. A DOCUMENT (PDF,
+photo, Word) whose contents could not be read is such an error too: its row is quarantined with
+the reason and its file goes to ``error/``, while the documents read beside it go to ``success/``.
 """
 
 from __future__ import annotations
@@ -88,6 +90,22 @@ def entity_folder(entity: str) -> str:
 
 def is_uri(path: str) -> bool:
     return bool(_URI.match(str(path)))
+
+
+#: Where a Fabric notebook's Python sees its default lakehouse. Spark calls the same folder ``Files/``.
+LAKEHOUSE_MOUNT = "/lakehouse/default"
+
+
+def mounted(path: str) -> str:
+    """``path`` as PYTHON opens it. On Fabric a lakehouse folder is ``Files/...`` to Spark and
+    ``/lakehouse/default/Files/...`` to everything else: Spark listed the documents and the reader
+    found none of them, and an archive step saw no file to move and said nothing (2026-12-12).
+    Any other path, and any path off Fabric, is returned unchanged."""
+    text = str(path)
+    rel = text[2:] if text.startswith("./") else text
+    if not rel.startswith("Files/") or os.path.isdir("Files"):
+        return text
+    return f"{LAKEHOUSE_MOUNT}/{rel}" if os.path.isdir(f"{LAKEHOUSE_MOUNT}/Files") else text
 
 
 def _join(root: str, *parts: str) -> str:
@@ -162,6 +180,21 @@ def _get_dbutils(spark: Any) -> Any:
             return None
 
 
+def _get_notebookutils(path: str) -> Any:
+    """Fabric's file tool, signed in as the notebook's own identity; ``None`` anywhere else.
+
+    A landing folder in ANOTHER lakehouse is an ``abfss://`` OneLake URL. Without this it went to
+    fsspec, which asks for storage keys OneLake does not have."""
+    if not path.startswith(("abfss://", "abfs://")):
+        return None
+    try:
+        import notebookutils  # Fabric runtime
+
+        return notebookutils if hasattr(notebookutils, "fs") else None
+    except Exception:
+        return None
+
+
 class _Backend:
     """Move / delete one file on one storage kind."""
 
@@ -171,10 +204,11 @@ class _Backend:
 
 def _local_backend() -> _Backend:
     def move(src: str, dst: str) -> None:
+        dst = mounted(dst)
         os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-        shutil.move(src, dst)
+        shutil.move(mounted(src), dst)
 
-    return _Backend(move, os.unlink, os.path.exists)
+    return _Backend(move, lambda p: os.unlink(mounted(p)), lambda p: os.path.exists(mounted(p)))
 
 
 def _cloud_backend(sample_path: str, spark: Any) -> _Backend:
@@ -184,6 +218,13 @@ def _cloud_backend(sample_path: str, spark: Any) -> _Backend:
             lambda s, d: dbu.fs.mv(s, d),
             lambda p: dbu.fs.rm(p, False),
             lambda p: _dbutils_exists(dbu, p),
+        )
+    nbu = _get_notebookutils(sample_path)
+    if nbu is not None:
+        return _Backend(
+            lambda s, d: nbu.fs.mv(s, d, True),  # True: create the destination's folders
+            lambda p: nbu.fs.rm(p, False),
+            lambda p: bool(nbu.fs.exists(p)),
         )
     try:
         import fsspec
@@ -308,7 +349,7 @@ def manifest_path(policy: "LandingPolicy", entity: str, fallback_root: Optional[
 
 def _read_text(path: str, spark: Any) -> Optional[str]:
     if not is_uri(path):
-        p = Path(path)
+        p = Path(mounted(path))
         return p.read_text(encoding="utf-8") if p.is_file() else None
     dbu = _get_dbutils(spark)
     if dbu is not None:
@@ -319,6 +360,9 @@ def _read_text(path: str, spark: Any) -> Optional[str]:
             if "FileNotFound" in str(exc) or "does not exist" in str(exc) or "NOT_FOUND" in str(exc):
                 return None
             raise
+    nbu = _get_notebookutils(path)
+    if nbu is not None:
+        return str(nbu.fs.head(path, 10_000_000)) if nbu.fs.exists(path) else None
     import fsspec
 
     fs, _ = fsspec.core.url_to_fs(path)
@@ -330,13 +374,17 @@ def _read_text(path: str, spark: Any) -> Optional[str]:
 
 def _write_text(path: str, text: str, spark: Any) -> None:
     if not is_uri(path):
-        p = Path(path)
+        p = Path(mounted(path))
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
         return
     dbu = _get_dbutils(spark)
     if dbu is not None:
         dbu.fs.put(path, text, True)
+        return
+    nbu = _get_notebookutils(path)
+    if nbu is not None:
+        nbu.fs.put(path, text, True)
         return
     import fsspec
 
@@ -459,7 +507,7 @@ def list_folder(folder: str) -> List[str]:
         return not name.startswith(("_", "."))
 
     if not is_uri(folder):
-        root = Path(folder)
+        root = Path(mounted(folder))
         if not root.is_dir():
             return []
         return sorted(
@@ -477,6 +525,46 @@ def list_folder(folder: str) -> List[str]:
         logger.debug(f"  cannot list {folder} for post-ingestion cleanup: {exc}")
         return []
     return sorted((f if "://" in f else f"{scheme}://{f.lstrip('/')}") for f in found if visible(f.rsplit("/", 1)[-1]))
+
+
+def _same(path: Any) -> str:
+    text = str(path).replace("\\", "/")
+    return text[7:] if text.startswith("file://") else text
+
+
+def readable(files: Iterable[str], unreadable: Iterable[str]) -> List[str]:
+    """``files`` without the ones whose contents could not be read."""
+    bad = {_same(f) for f in unreadable or ()}
+    return [str(f) for f in files if _same(f) not in bad]
+
+
+def set_unreadable_aside(
+    files: Iterable[str],
+    unreadable: Iterable[str],
+    policy: "LandingPolicy",
+    *,
+    entity: str,
+    landing_path: Optional[str],
+    spark: Any = None,
+) -> int:
+    """Documents of a load that succeeded whose own contents could not be read: moved to
+    ``.../error/`` with ``on_error: move``, left in landing without it. Never deleted or filed as
+    loaded, whatever ``action`` says: the file is the only copy of what was not read."""
+    paths = [str(f) for f in files]
+    kept = set(readable(paths, unreadable))
+    bad = [f for f in paths if f not in kept]
+    if not bad:
+        return 0
+    moved = move_failed(bad, policy, entity=entity, landing_path=landing_path, spark=spark)
+    names = ", ".join(_same(f).rsplit("/", 1)[-1] for f in bad[:5]) + (", ..." if len(bad) > 5 else "")
+    if moved:
+        logger.warning(f"  {entity}: {moved} document(s) could not be read and went to the error folder: {names}")
+    else:
+        logger.warning(
+            f"  {entity}: {len(bad)} document(s) could not be read and stay in landing: {names} "
+            "(set post_ingestion.on_error: move to set them aside)"
+        )
+    return moved
 
 
 def named_in_error(files: Iterable[str], message: str) -> List[str]:

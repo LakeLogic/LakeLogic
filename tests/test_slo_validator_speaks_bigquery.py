@@ -54,3 +54,15 @@ def test_already_quoted_and_plain_names_are_left_alone():
 def test_the_sql_branches_use_bigquery_with_its_own_cast():
     v = SLOValidator(_Registry(), bigquery_client=_Client([]))
     assert v._sql_dialect == "bigquery" and v._sql_con is not None
+
+
+def test_freshness_never_retries_a_missing_column_double_quoted_on_bigquery():
+    """BigQuery reads "col" as a string: MAX("snapshot_date") returned the name, then failed
+    "Invalid isoformat string" (LakeWell, 2026-12-11). The quoted retry is Snowflake's only."""
+    import inspect
+
+    from lakelogic.core import slo
+
+    src = inspect.getsource(slo.SLOValidator.check_freshness)
+    retry = src.index("quoted = '\"'")
+    assert 'if self._sql_dialect == "bigquery":' in src[retry - 400 : retry]

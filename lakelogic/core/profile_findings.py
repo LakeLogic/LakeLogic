@@ -434,6 +434,28 @@ def run_checks(rel: Relation, entity: str, doc: Dict[str, Any], rules: Optional[
                 c["frequencies"] = shown
                 c["values_hidden"] = hidden
 
+    from lakelogic.core import profile_formats as fmt
+
+    def no_format(c: Dict[str, Any]) -> bool:
+        if c["system"] or not is_text_type(c.get("type")) or _looks_temporal(c) or _dates_in_text(c):
+            return True
+        if fmt.format_for(c["name"]):
+            return False
+        # A sensitive column with no known format is never read; prose has no format; a short list
+        # of codes is described by its values.
+        return bool(
+            c.get("sensitive")
+            or is_free_text_name(c["name"])
+            or (c.get("len_max") or 0) > fmt.MAX_LENGTH
+            or 0 < (distincts.get(c["name"]) or 0) <= FREQUENCY_MAX_DISTINCT
+        )
+
+    unread = fmt.read_formats(rel, cols, guard, at_least=MIN_VALUE_COUNT, skip=no_format)
+    if unread:
+        out["errors"].append(
+            {"check": f"formats of {unread} more columns", "error": f"Only {fmt.MAX_COLUMNS} columns are read."}
+        )
+
     rules = rules or {}
     declared = [k for k in rules.get("primary_key") or [] if k in names]
     key = declared
@@ -653,6 +675,28 @@ def findings_for(
                     verify=f"Profile again: empty {name} should be 0.",
                 )
             )
+
+    for c in cols.values():
+        known = (c.get("formats") or {}).get("known")
+        if not known or known["not_matching"] <= 0:
+            continue
+        n, values = known["not_matching"], c["formats"]["values"]
+        out.append(
+            _finding(
+                KIND_POTENTIAL,
+                table,
+                f"{c['name']} values in an unexpected format",
+                columns=[c["name"]],
+                count=n,
+                evidence=f"{n} of {values} {c['name']} values ({_pct(n, values)}){scope} do not have the format: "
+                f"{known['label']}.",
+                why="A value in the wrong format cannot be matched to other systems or used to contact or "
+                "locate anyone.",
+                action=f"Correct them at the source. If every value must have this format, add the format as a "
+                f"rule on {c['name']}.",
+                verify=f"Profile again: {c['name']} values in an unexpected format should be 0.",
+            )
+        )
 
     required = set(rules.get("required") or [])
     for c in cols.values():

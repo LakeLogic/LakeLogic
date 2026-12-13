@@ -180,6 +180,8 @@ def sample_sql(
     why = "" if settings.get("sample_order") == ORDER_RANDOM else " (no timestamp column to order by)"
     duck = dialect == "duckdb"
     if settings.get("sample_unit") == UNIT_PERCENT:
+        if dialect == "denodo":
+            raise ValueError("A Denodo view is profiled in full, or by its newest rows: choose a number of rows.")
         p = float(settings["sample_percent"])
         if col:
             # The newest p% of rows: one window pass, same SQL in DuckDB, Databricks and Snowflake.
@@ -193,15 +195,27 @@ def sample_sql(
         if dialect == "snowflake":
             # Snowflake has no PERCENT keyword: the number IS the percentage.
             return (f"SELECT * FROM {from_sql} SAMPLE BERNOULLI ({p}) SEED (42)", f"{p:g}% at random{why}")
+        if dialect in ("bigquery", "athena"):
+            # Row by row: their own sampling takes whole blocks, which on a small table is all or nothing.
+            return (f"SELECT * FROM {from_sql} WHERE RANDOM() < {p / 100:g}", f"{p:g}% at random{why}")
         return (f"SELECT * FROM {from_sql} TABLESAMPLE ({p} PERCENT) REPEATABLE (42)", f"{p:g}% at random{why}")
     n = int(settings["sample_rows"])
+    if col and dialect == "denodo":
+        # Denodo 9.6 ignores LIMIT in a sub-query that also has ORDER BY, and reads every row.
+        newest = f"SELECT *, ROW_NUMBER() OVER (ORDER BY {quote(col)} DESC NULLS LAST) AS ll_rn FROM {from_sql}"
+        return (f"SELECT * FROM ({newest}) AS ll_s WHERE ll_rn <= {n}", f"newest first by {col}")
     if col:
         return (f"SELECT * FROM {from_sql} ORDER BY {quote(col)} DESC NULLS LAST LIMIT {n}", f"newest first by {col}")
     if duck:
         return (f"SELECT * FROM {from_sql} USING SAMPLE reservoir({n} ROWS) REPEATABLE (42)", f"at random{why}")
+    if dialect == "denodo":
+        # A view is drawn from its sources: Denodo picks the rows, so they are not called random.
+        return (f"SELECT * FROM {from_sql} LIMIT {n}", f"the first {n:,} rows Denodo returns{why}")
     if dialect == "snowflake":
         # Snowflake refuses a seed on a fixed-size sample.
         return (f"SELECT * FROM {from_sql} SAMPLE ({n} ROWS)", f"{n:,} random rows{why}")
+    if dialect in ("bigquery", "athena"):
+        return (f"SELECT * FROM {from_sql} ORDER BY RANDOM() LIMIT {n}", f"{n:,} random rows{why}")
     return (f"SELECT * FROM {from_sql} TABLESAMPLE ({n} ROWS) REPEATABLE (42)", f"{n:,} random rows{why}")
 
 

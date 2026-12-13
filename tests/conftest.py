@@ -40,7 +40,7 @@ os.environ.setdefault("SPARK_LOCAL_IP", "127.0.0.1")
 #: `RUN_SPARK_TESTS=1` runs them. Tests on the fake pyspark (`_install_fake_pyspark`) need no
 #: JVM and always run.
 RUN_SPARK = os.environ.get("RUN_SPARK_TESTS", "").strip().lower() in ("1", "true", "yes")
-_SPARK_FIXTURES = {"spark", "spark_session"}
+_SPARK_FIXTURES = {"spark", "spark_session", "iceberg_spark"}
 _REAL_SPARK_MARKERS = ("SparkSession.builder", "getOrCreate(")
 
 

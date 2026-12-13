@@ -64,6 +64,10 @@ def test_the_required_kinds_exist():
         "erasure_requests",
         "quality_checks",  # lakelogic check results (#570)
         "profiles",  # lakelogic profile --contract results
+        "match_runs",  # record matching
+        "match_evidence",
+        "match_decisions",
+        "match_members",
     }
 
 

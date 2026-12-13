@@ -179,12 +179,12 @@ quality:
     # Raw-SQL rule with severity + category + phase:
     - name: positive_amount
       sql: "amount > 0"
-      severity: error          # error | warning | info
+      severity: high          # critical | high | medium | low
       category: validity
       phase: post              # pre (default) | post - post rules run after transforms
     - name: gbp_computed
       sql: "amount_gbp IS NOT NULL"
-      severity: warning
+      severity: medium
       phase: post
     # Business-friendly shorthands:
     - not_null: customer_email

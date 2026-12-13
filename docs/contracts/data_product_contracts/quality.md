@@ -29,7 +29,7 @@ This is the **actual sequence** the engine follows for quality checks:
 | --- | --- | --- |
 | 1 | **Pre-transforms complete** | Raw data has been cleaned/renamed |
 | 2 | **Pre quality rules** (default) | Validate source columns |
-| 3 | **Good/bad split** | Quarantine rows failing error-severity rules |
+| 3 | **Good/bad split** | Quarantine rows that break any rule, at any severity |
 | 4 | **Post-transforms complete** | Derived columns now exist |
 | 5 | **Post quality rules** (`phase: post`) | Validate derived columns |
 
@@ -66,7 +66,7 @@ quality:
           name: "customer_id_required"
           category: "completeness"
           description: "Customer ID must be present"
-          severity: "error"          # error (quarantine) | warning (log) | info
+          severity: "high"          # critical | high (default) | medium | low
 
       # Multiple fields
       - not_null:
@@ -129,7 +129,7 @@ quality:
       - name: "email_domain_valid"
         sql: "email NOT LIKE '%@temp-mail.%' AND email NOT LIKE '%@disposable.%'"
         category: "validity"
-        severity: "error"
+        severity: "high"
 
       # Post-phase rule (runs AFTER transforms)
       - name: "derived_date_not_null"
@@ -161,7 +161,7 @@ row per key, add a `deduplicate` pre-transform, which runs before the rule.
           field: "email"
           name: "email_unique"
           category: "uniqueness"
-          severity: "error"
+          severity: "high"
     ```
 
 ### Null Ratio
@@ -201,11 +201,18 @@ row per key, add a `deduplicate` pre-transform, which runs before the rule.
 
 ## Severity Levels
 
-| Severity | Behaviour | Business Impact |
-| --- | --- | --- |
-| `error` | Quarantine the row (default) | Bad data never reaches downstream consumers |
-| `warning` | Log the issue, keep the row | Data flows through, but the team is alerted |
-| `info` | Log only, no action | Informational tracking for observability |
+Severity says how much a rule matters. It does not change what happens to the row: a row that breaks any rule is quarantined, so someone can investigate it.
+
+| Severity | Use it for |
+| --- | --- |
+| `critical` | The rules that matter most |
+| `high` | Rules the data must normally meet (default) |
+| `medium` | Rules worth fixing, but less urgent |
+| `low` | Minor issues to keep an eye on |
+
+A domain can set a different pass mark for each level in `slo.quality.by_severity`.
+
+`error`, `warning` and `info` are older words for high, medium and low, and are still read.
 
 ---
 

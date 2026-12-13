@@ -34,6 +34,12 @@ def check(
     dataset: Optional[str] = typer.Option(
         None, "--dataset", help="Dataset name to report under (default: the contract's)."
     ),
+    changed_column: Optional[str] = typer.Option(
+        None,
+        "--changed-column",
+        help="The column that says when a row last changed, so a later check reads only newer rows. "
+        "For a table that keeps no change record of its own; needs --results-table.",
+    ),
     results_table: Optional[str] = typer.Option(
         None,
         "--results-table",
@@ -69,12 +75,17 @@ def check(
         environment=environment,
         dataset=dataset,
         results_table=results_table,
+        changed_column=changed_column,
         **kwargs,
     )
     rows = out["result"]["rule_results"]
     for r in rows:
         tail = f" {r['failed_rows']} of {r['rows_evaluated']} rows fail" if r.get("failed_rows") else ""
         typer.echo(f"{r['status']:>13}  {r['name']}{tail}")
+    for p in (out["result"].get("standard") or {}).get("parts") or []:
+        got = "not measured" if p["good_ratio"] is None else f"{p['good_ratio']:.2%} of rows pass"
+        level = f" ({p['level']} rules)" if p["level"] else ""
+        typer.echo(f"{p['status']:>13}  domain standard{level}: {got}, at least {p['min_good_ratio']:.2%} needed")
     typer.echo(
         json.dumps(
             {

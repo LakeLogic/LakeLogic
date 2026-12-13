@@ -55,15 +55,23 @@ def _rows_to_frame(rows: list, like: Any) -> Any:
     if mod.startswith("polars"):
         import polars as pl
 
-        return pl.DataFrame(rows)
+        # Every row, not the first 100: a field first found in document 101 (or its error) crashed
+        # the run after every model call had been paid for.
+        return pl.DataFrame(rows, infer_schema_length=None)
     import pandas as pd
 
     return pd.DataFrame(rows)
 
 
-def apply_extraction(contract: Any, df: Any, engine_name: str) -> Any:
+def apply_extraction(
+    contract: Any, df: Any, engine_name: str, unreadable: Any = None, reader_failed: Any = None
+) -> Any:
     """Run the contract's ``extraction`` config over ``df`` and return the enriched
-    frame (unchanged if no extraction is configured). Engine-agnostic."""
+    frame (unchanged if no extraction is configured). Engine-agnostic.
+
+    ``unreadable``: a list that collects the path of each document whose contents could not be
+    read, before this raises or returns, so its file can be set aside.
+    ``reader_failed``: a list that collects why the model itself failed (``reader_failures``)."""
     config = getattr(contract, "extraction", None)
     if config is None:
         return df
@@ -79,6 +87,20 @@ def apply_extraction(contract: Any, df: Any, engine_name: str) -> Any:
         f"(text_column='{getattr(config, 'text_column', None)}')."
     )
     enriched = extract_batch(rows, contract)
+
+    if reader_failed is not None:
+        from lakelogic.engines.llm import reader_failures
+
+        reader_failed.extend(reader_failures(enriched))
+
+    path_column = getattr(getattr(config, "preprocessing", None), "file_column", None)
+    if unreadable is not None and path_column:
+        from lakelogic.engines.llm import read_nothing
+
+        by_file: dict = {}
+        for r in enriched:
+            by_file.setdefault(r.get(path_column), []).append(r)
+        unreadable.extend(str(p) for p, rs in by_file.items() if p and read_nothing(rs, config))
 
     # A batch where EVERY row failed used to be N ERROR log lines followed by a
     # green run over empty columns — the exact shape of the "90 PDFs, 0 fields"

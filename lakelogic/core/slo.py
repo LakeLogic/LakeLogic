@@ -12,12 +12,14 @@ data mesh. Scans materialized files and run logs to validate:
 from __future__ import annotations
 
 import datetime
+import json
 import re
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 from loguru import logger
 
+from lakelogic.core import quality_standard
 from lakelogic.core.paths import (
     enrich_azure_storage_options,
     make_table_name,
@@ -402,6 +404,15 @@ class _BigQueryConnection:
             self._rows = []
 
 
+def _counted_by_severity(report_json: Any) -> Optional[Dict[str, int]]:
+    """The bad rows per severity level a run recorded in its log row, or None when it did not."""
+    try:
+        report = json.loads(report_json) if isinstance(report_json, str) else report_json
+        return report.get("rule_failures_by_severity") or None
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 class SLOValidator:
     """
     Validates Data Contracts and Domain Registries against their defined Service Levels (SLOs).
@@ -693,6 +704,11 @@ class SLOValidator:
                         try:
                             row = self._snowflake_fetchone(f"SELECT MAX({col}) AS latest_ts FROM {table_name}")
                         except Exception:
+                            if self._sql_dialect == "bigquery":
+                                # BigQuery reads "x" as a STRING: MAX("snapshot_date") returned the
+                                # name itself, then failed as a timestamp (LakeWell, 2026-12-11).
+                                # Identifiers there are case-insensitive: a second try cannot help.
+                                raise
                             quoted = '"' + str(col).replace('"', '""') + '"'
                             row = self._snowflake_fetchone(f"SELECT MAX({quoted}) AS latest_ts FROM {table_name}")
                         latest_ts = row[0] if row else None
@@ -1160,36 +1176,50 @@ class SLOValidator:
             counts = report.get("counts", {}) or {}
             results = self._evaluate_quality_counts("pipeline", counts, quality)
 
-            # Severity-weighted checks (only available with a live report).
             total = counts.get("total") or counts.get("source") or 0
-            if quality and quality.by_severity and total > 0 and report.get("rule_failures_by_severity"):
-                failures_by_severity = report["rule_failures_by_severity"]
-                for sev in ["critical", "high", "medium", "low"]:
-                    threshold = quality.by_severity.get(sev)
-                    if not threshold:
-                        continue
-                    sev_failures = failures_by_severity.get(sev, 0)
-                    sev_good_ratio = (total - sev_failures) / total if total > 0 else 1.0
-                    if sev_good_ratio < threshold.min_good_ratio:
-                        results.append(
-                            SLOCheckResult(
-                                layer="quality",
-                                entity=f"severity_{sev}",
-                                check_type="quality",
-                                status=STATUS_QUALITY_BREACH,
-                                message=f"{sev} severity: {sev_good_ratio:.1%} good < {threshold.min_good_ratio:.1%}",
-                                passed=False,
-                                severity="fail" if sev in ("critical", "high") else "warn",
-                                quality_ratio=round(sev_good_ratio, 4),
-                                quality_min_ratio=threshold.min_good_ratio,
-                                quality_severity=sev,
-                            )
-                        )
+            results.extend(self._severity_breaches(None, total, report.get("rule_failures_by_severity"), quality))
             return results
 
         # Out-of-band scan: no live report — read the latest run-log counts so
         # scheduled SLO evaluations still gate on quarantine.
         return self._check_quality_from_run_log(quality)
+
+    @staticmethod
+    def _severity_breaches(
+        entity: Optional[str], total: int, failed: Optional[Dict[str, int]], quality: Any
+    ) -> List[SLOCheckResult]:
+        """Each level of ``slo.quality.by_severity`` this run fell below. ``failed``: the bad rows per
+        level the run counted (``processor._rows_failed_by_severity``). Which rules a level covers is
+        ``core/quality_standard.py``'s, the same for a check outside the pipeline."""
+        declared = getattr(quality, "by_severity", None) if quality else None
+        if not declared or not total:
+            return []
+        if not failed:
+            logger.warning(f"{entity or 'Pipeline'}: by_severity not checked, the run did not count rows by severity.")
+            return []
+        out = []
+        for sev in quality_standard.BANDS:
+            threshold = declared.get(sev)
+            if not threshold:
+                continue
+            ratio = (total - (failed.get(sev) or 0)) / total
+            if ratio >= threshold.min_good_ratio:
+                continue
+            out.append(
+                SLOCheckResult(
+                    layer="quality",
+                    entity=entity or f"severity_{sev}",
+                    check_type="quality",
+                    status=STATUS_QUALITY_BREACH,
+                    message=f"{sev} severity: {ratio:.1%} good < {threshold.min_good_ratio:.1%}",
+                    passed=False,
+                    severity="fail" if sev in ("critical", "high") else "warn",
+                    quality_ratio=round(ratio, 4),
+                    quality_min_ratio=threshold.min_good_ratio,
+                    quality_severity=sev,
+                )
+            )
+        return out
 
     @staticmethod
     def _evaluate_quality_counts(entity: str, counts: Dict[str, Any], quality: Any) -> List[SLOCheckResult]:
@@ -1283,6 +1313,42 @@ class SLOValidator:
             )
         return results
 
+    def _check_documents(self, contract: Any, layer: str, entity: str, run_log_table: str) -> Optional[SLOCheckResult]:
+        """A table read from documents, judged by its own contract's ``quarantine.documents`` and not
+        the domain's share of rows: one blurred photo is a whole batch. The pipeline's own rule, so
+        the two cannot disagree. None for any other table, and where no run counted documents."""
+        from lakelogic.core import document_quarantine as dq
+        from lakelogic.core.run_log import recent_document_counts
+
+        declared = getattr(contract, "contract_dict", None) or {}
+        if not dq.reads_documents(declared):
+            return None
+        quarantine = {**(getattr(self.registry, "quarantine", None) or {}), **(declared.get("quarantine") or {})}
+        limit = dq.limit_of({"quarantine": quarantine})
+        engine = "spark" if self.spark else "duckdb" if self.duckdb_con else "polars"
+        metadata = {
+            **(getattr(self.registry, "metadata", None) or {}),
+            "run_log_table": resolve_run_log_ref(run_log_table, "spark") if self.spark else run_log_table,
+        }
+        names = [entity, self._entity_table_name(contract, layer, entity)]
+        found = recent_document_counts(metadata, names, layer, limit.documents, engine)
+        if not found:
+            return None
+        (read, rejected), earlier = found[0], found[1:]
+        reason = dq.over_the_limit(read, rejected, limit, earlier)
+        return SLOCheckResult(
+            layer="quality",
+            entity=entity,
+            check_type="quality",
+            status=STATUS_QUALITY_BREACH if reason else STATUS_OK,
+            message=reason or f"{rejected} of {read} documents rejected, within what its contract allows",
+            passed=not reason,
+            severity="fail" if reason else "pass",
+            quality_ratio=round((read - rejected) / read, 4),
+            quality_quarantine_ratio=round(rejected / read, 4),
+            quality_max_quarantine_ratio=limit.share,
+        )
+
     def _check_quality_from_run_log(self, quality: Any) -> List[SLOCheckResult]:
         """Evaluate quality for scheduled/out-of-band runs from the run log.
 
@@ -1291,7 +1357,9 @@ class SLOValidator:
         engine and a configured ``run_log_table``; returns ``[]`` otherwise.
         """
         results: List[SLOCheckResult] = []
-        if not self.spark and not self.polars and not self.duckdb_con:
+        # Snowflake and BigQuery too: this guard once left them out, so the domain's quality
+        # standard was never checked there and nothing said so.
+        if not self._has_engine():
             return results
 
         run_log_table = self._run_log_table()
@@ -1305,6 +1373,10 @@ class SLOValidator:
         for contract in self.registry.get_active_contracts():
             layer = contract.layer
             entity = contract.entity
+            documents = self._check_documents(contract, layer, entity, run_log_table) if quality else None
+            if documents is not None:
+                results.append(documents)
+                continue
             counts: Optional[Dict[str, Any]] = None
             try:
                 if self.spark:
@@ -1318,7 +1390,9 @@ class SLOValidator:
                     """
                     _q_cols = "counts_source, counts_total, counts_good, counts_quarantined"
                     try:
-                        row = self.spark.sql(f"SELECT {_q_cols}, pipeline_run_id, run_id {_q_where}").first()
+                        row = self.spark.sql(
+                            f"SELECT {_q_cols}, pipeline_run_id, run_id, report_json {_q_where}"
+                        ).first()
                     except Exception:
                         row = self.spark.sql(f"SELECT {_q_cols} {_q_where}").first()
                     if row:
@@ -1331,10 +1405,14 @@ class SLOValidator:
                                 row["pipeline_run_id"] if "pipeline_run_id" in row.__fields__ else None
                             ),
                             "_run_id": row["run_id"] if "run_id" in row.__fields__ else None,
+                            "_report": row["report_json"] if "report_json" in row.__fields__ else None,
                         }
-                elif self.duckdb_con:
+                elif self._sql_con or self.duckdb_con:
+                    _q_fetch = (
+                        self._snowflake_fetchone if self._sql_con else lambda q: self.duckdb_con.execute(q).fetchone()
+                    )
                     _q_where = f"""
-                        FROM {duckdb_ref}
+                        FROM {run_log_table if self._sql_con else duckdb_ref}
                         WHERE data_layer = '{layer}'
                           AND {self._dataset_predicate(contract, layer, entity)}
                           AND stage NOT IN ('no_new_data', 'reprocess')
@@ -1343,11 +1421,9 @@ class SLOValidator:
                     """
                     _q_cols = "counts_source, counts_total, counts_good, counts_quarantined"
                     try:
-                        res = self.duckdb_con.execute(
-                            f"SELECT {_q_cols}, pipeline_run_id, run_id {_q_where}"
-                        ).fetchone()
+                        res = _q_fetch(f"SELECT {_q_cols}, pipeline_run_id, run_id, report_json {_q_where}")
                     except Exception:
-                        res = self.duckdb_con.execute(f"SELECT {_q_cols} {_q_where}").fetchone()
+                        res = _q_fetch(f"SELECT {_q_cols} {_q_where}")
                     if res:
                         counts = {
                             "source": res[0],
@@ -1356,6 +1432,7 @@ class SLOValidator:
                             "quarantined": res[3],
                             "_pipeline_run_id": res[4] if len(res) > 4 else None,
                             "_run_id": res[5] if len(res) > 5 else None,
+                            "_report": res[6] if len(res) > 6 else None,
                         }
                 else:
                     import polars as pl
@@ -1383,6 +1460,7 @@ class SLOValidator:
                             "quarantined": d.get("counts_quarantined"),
                             "_pipeline_run_id": d.get("pipeline_run_id"),
                             "_run_id": d.get("run_id"),
+                            "_report": d.get("report_json"),
                         }
             except Exception as e:
                 logger.debug(f"Quality run-log read failed for {entity}: {e}")
@@ -1393,7 +1471,10 @@ class SLOValidator:
                 # which has no run log behind it — so the produced-by ids are stamped
                 # here, where the row was actually read, rather than threaded
                 # through a signature that cannot always supply it.
-                for r in self._evaluate_quality_counts(entity, counts, quality):
+                total = counts.get("total") or counts.get("source") or 0
+                found = self._evaluate_quality_counts(entity, counts, quality)
+                found += self._severity_breaches(entity, total, _counted_by_severity(counts.get("_report")), quality)
+                for r in found:
                     r.produced_by_pipeline_run_id = counts.get("_pipeline_run_id")
                     r.produced_by_run_id = counts.get("_run_id")
                     results.append(r)
@@ -1563,6 +1644,45 @@ class SLOValidator:
             produced_by_pipeline_run_id=produced_by_pipeline_run_id,
         )
 
+    def _check_match_history(self, now: datetime.datetime) -> List[SLOCheckResult]:
+        """Matching history held longer than its contract allows.
+
+        Each match run removes it, with the same function that finds it here, so a breach means the
+        match has stopped running. Only a contract with its own ``compliance.retention`` is checked:
+        the run applies no other period."""
+        from lakelogic.core.match_tables import overdue_rows, retention_cutoff
+
+        out: List[SLOCheckResult] = []
+        for c in self.registry.get_active_contracts():
+            document = getattr(c, "contract_dict", None) or {}
+            match = document.get("match") if isinstance(document, dict) else None
+            if not match or not _contract_retention(document):
+                continue
+            try:
+                period, cutoff = retention_cutoff(document, now)
+                engine = "spark" if self.spark else None
+                overdue = overdue_rows(document.get("metadata") or {}, match["name"], cutoff, engine)
+            except Exception as exc:
+                logger.warning(f"  Retention of matching history for {c.entity} not checked: {type(exc).__name__}")
+                continue
+            count = sum(len(ids) for ids in overdue.values())
+            out.append(
+                SLOCheckResult(
+                    layer=c.layer,
+                    entity=c.entity,
+                    check_type="retention",
+                    status=STATUS_BREACHED if count else STATUS_OK,
+                    passed=not count,
+                    severity="fail" if count else "pass",
+                    message=f"{count} row(s) of matching history older than {period}"
+                    if count
+                    else f"no matching history older than {period}",
+                    retention_period=period,
+                    retention_source="contract",
+                )
+            )
+        return out
+
     def check_retention(self) -> List[SLOCheckResult]:
         """
         Check that no table contains records older than its layer's retention period.
@@ -1613,6 +1733,8 @@ class SLOValidator:
                 )
                 continue
             retention_by_layer[_layer] = (_iso, _minutes)
+
+        results.extend(self._check_match_history(now))
 
         for reg_contract in self.registry.get_active_contracts():
             layer = reg_contract.layer

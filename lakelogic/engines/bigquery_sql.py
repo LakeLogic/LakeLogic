@@ -164,6 +164,18 @@ def _rewrite_node(node: exp.Expression) -> exp.Expression:  # noqa: C901 - one d
         # Spark's TIMESTAMP is an instant: BigQuery's TIMESTAMP (sqlglot would write DATETIME,
         # which then fails beside every real TIMESTAMP column).
         return exp.DataType.build("TIMESTAMPTZ")
+    if isinstance(node, _T("Cast", "TryCast")) and isinstance(node.to, _T("DataType")) and node.to.expressions:
+        # BigQuery refuses a sized type in CAST ("Parameterized types are not allowed in CAST
+        # expressions", LakeWell gold 2026-12-11). DECIMAL(14, 2) casts to NUMERIC; precision is
+        # the column's, not the cast's. Round where a scale was given so the value still matches.
+        to = node.to
+        scale = to.expressions[1] if len(to.expressions) > 1 else None
+        bare = exp.DataType(this=to.this, nested=to.args.get("nested"))
+        cast = node.copy()
+        cast.set("to", bare)
+        if scale is not None and to.this in (exp.DataType.Type.DECIMAL, exp.DataType.Type.BIGDECIMAL):
+            return _anon("ROUND", cast, scale.this if isinstance(scale, _T("DataTypeParam")) else scale)
+        return cast
     if isinstance(node, _T("ConcatWs")) and len(node.expressions) >= 2:
         # Both skip NULLs; BigQuery has no CONCAT_WS.
         sep, *parts = node.expressions

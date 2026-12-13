@@ -815,7 +815,7 @@ def test_generator_regex_emit_covers_quantifiers_shorthands_and_negated_classes(
 
     assert emitted[:2] in {"ab", "cd"}
     assert any(ch.isdigit() for ch in emitted)
-    assert "X" in instance._expand_char_class("^X")
+    assert "X" not in instance._expand_char_class("^X")
     assert instance._generate_from_regex(r"\d{bad}") is None
 
 

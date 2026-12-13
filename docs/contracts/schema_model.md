@@ -37,14 +37,14 @@ model:
       foreign_key:
         contract: "silver_agents"
         column: "agent_id"
-        severity: "error"
+        severity: "high"
 
       # Field-level quality rules
       rules:
         - name: "customer_id_positive"
           sql: "customer_id > 0"
           category: "correctness"
-          severity: "error"
+          severity: "high"
 ```
 
 ---

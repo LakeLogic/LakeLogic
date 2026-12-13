@@ -425,3 +425,88 @@ def test_older_mapping_form_still_imports():
     contract = DataContract(**doc)
     assert contract.tier == "gold"
     assert {"property": "costCentre", "value": "CC-42"} in contract.to_odcs()["customProperties"]
+
+
+_LABELLED = {
+    "version": "1.0",
+    "info": {"title": "tenancies", "table_name": "tenancies"},
+    "model": {
+        "fields": [
+            {"name": "ref", "type": "string"},
+            {"name": "rent", "type": "double"},
+            {"name": "status", "type": "string", "rules": [{"name": "status_lower", "sql": "status = LOWER(status)"}]},
+        ]
+    },
+    "quality": {
+        "row_rules": [
+            {
+                "name": "ref_required",
+                "sql": "ref IS NOT NULL",
+                "description": "Has a reference",
+                "severity": "critical",
+                "category": "completeness",
+            },
+            {"name": "unclassified", "sql": "rent <> 1", "severity": "low"},
+            {"not_null": {"fields": ["ref", "rent"], "severity": "medium"}},
+            {"accepted_values": {"field": "status", "values": ["active", "ended"], "name": "status_values"}},
+            {"range": {"field": "rent", "min": 0, "max": 1000, "name": "rent_range"}},
+        ],
+        "dataset_rules": [
+            {"unique": {"field": "ref", "name": "ref_unique", "severity": "critical"}},
+            {"unique": ["ref", "status"]},
+            {"row_count_between": {"min": 10, "max": 200}},
+            {"null_ratio": {"field": "rent", "max": 0.05, "name": "rent_filled"}},
+        ],
+    },
+}
+
+
+def test_export_keeps_every_rules_name_severity_and_dimension():
+    table = DataContract(**_LABELLED).to_odcs()["schema"][0]
+    by_name = {q["name"]: q for q in table["quality"]}
+    assert {n: (q["severity"], q.get("dimension")) for n, q in by_name.items()} == {
+        "ref_required": ("critical", "completeness"),
+        "unclassified": ("low", None),
+        "ref_not_null": ("medium", "completeness"),
+        "rent_not_null": ("medium", "completeness"),
+        "status_values": ("high", "conformity"),
+        "rent_range": ("high", "conformity"),
+        "ref_unique": ("critical", "uniqueness"),
+        "ref_status_unique": ("high", "uniqueness"),
+        "row_count_between": ("high", "completeness"),
+        "rent_filled": ("high", "completeness"),
+    }
+    assert not [q for q in table["quality"] if q["type"] == "text"]
+    count = by_name["row_count_between"]
+    assert (count["rule"], count["mustBeBetween"]) == ("rowCount", [10, 200])
+    assert by_name["status_values"]["query"] == "status IN ('active', 'ended')"
+    assert "FROM tenancies" in by_name["rent_filled"]["query"]
+    assert table["properties"][2]["quality"][0]["name"] == "status_lower"
+
+
+def test_rules_read_back_from_an_export_are_the_same_rules():
+    first = DataContract(**_LABELLED).to_odcs()
+    again = DataContract(**first).to_odcs()
+
+    def checks(doc):
+        table = doc["schema"][0]
+        return sorted(
+            (q["name"], q["severity"], q.get("dimension"), str(q.get("columns") or q.get("column") or ""))
+            for q in table["quality"] + [i for p in table["properties"] for i in p.get("quality", [])]
+        )
+
+    assert checks(again) == checks(first)
+
+
+def test_a_row_count_with_one_exact_value_is_valid_odcs():
+    doc = DataContract(**{**_LABELLED, "quality": {"dataset_rules": [{"row_count_between": {"min": 5, "max": 5}}]}})
+    item = doc.to_odcs()["schema"][0]["quality"][0]
+    assert item["mustBe"] == 5 and "mustBeBetween" not in item
+
+
+def test_labelled_rules_are_valid_against_the_official_odcs_schema():
+    import json
+
+    jsonschema = pytest.importorskip("jsonschema")
+    doc = json.loads(json.dumps(DataContract(**_LABELLED).to_odcs(), default=str))
+    assert not list(jsonschema.Draft201909Validator(_odcs_schema("3.0.2")).iter_errors(doc))

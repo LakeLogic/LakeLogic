@@ -130,7 +130,9 @@ _KNOWN_MODES = {"validate", "ingest"}
 _KNOWN_EVOLUTION = {"strict", "append", "merge", "overwrite", "compatible", "allow"}
 _KNOWN_STRATEGIES = {"append", "merge", "scd2", "overwrite"}
 _KNOWN_LOAD_MODES = {"full", "incremental", "cdc"}
-_KNOWN_SEVERITY = {"error", "warning", "info"}
+#: The first four are the words to write; error, warning and info are older words for high, medium
+#: and low, still read everywhere (``quality_standard.band_of``).
+_KNOWN_SEVERITY = {"critical", "high", "medium", "low", "error", "warning", "info"}
 from lakelogic.core.models import QUALITY_CATEGORIES as _RECOGNISED  # noqa: E402
 
 _KNOWN_CATEGORIES = set(_RECOGNISED)
@@ -561,7 +563,7 @@ class _ContractValidator:
                 self._err(f"{rp}.name", "Rule is missing 'name'")
             if "sql" not in rule:
                 self._err(f"{rp}.sql", f"Rule '{rule.get('name', i)}' is missing 'sql'")
-            sev = rule.get("severity", "error")
+            sev = rule.get("severity") or "high"
             if sev not in _KNOWN_SEVERITY:
                 self._warn(
                     f"{rp}.severity",
@@ -865,7 +867,8 @@ def _augment_schema(schema: Dict[str, Any]) -> None:
         schema,
         ["$defs", "QualityRule", "properties", "severity"],
         sorted(_KNOWN_SEVERITY),
-        "Severity: error quarantines the row, warning logs only",
+        "How much the rule matters: critical, high (default), medium or low. "
+        "error, warning and info are read as high, medium and low.",
     )
 
     # field type hint

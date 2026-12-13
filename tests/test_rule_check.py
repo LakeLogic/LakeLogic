@@ -373,3 +373,27 @@ def test_the_platform_memory_drives_the_same_decision_as_the_results_table():
         plan_scope(last=nxt, current_version=9, fingerprint="f", now_iso="2026-10-21T00:00:00", table_id="a")["scope"]
         == "changed"
     )
+
+
+def test_a_written_whole_table_rule_reads_the_table_being_checked():
+    """It says ``FROM repairs``, the contract's own name; the table checked is called something else."""
+    import duckdb
+
+    from lakelogic.core.rule_check import DuckDBExecutor, check_rules
+
+    con = duckdb.connect()
+    con.execute("CREATE TABLE _src AS SELECT * FROM (VALUES ('A'), ('B'), (NULL)) t(priority)")
+    contract = {
+        "dataset": "repairs",
+        "quality": {
+            "dataset_rules": [
+                {
+                    "name": "filled",
+                    "sql": "SELECT AVG(CASE WHEN priority IS NULL THEN 0.0 ELSE 1.0 END) FROM repairs",
+                    "must_be_greater_than": 0.5,
+                }
+            ]
+        },
+    }
+    out = check_rules(DuckDBExecutor(con), "_src", contract)
+    assert [r["status"] for r in out["rule_results"]] == ["passed"], out

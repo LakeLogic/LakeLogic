@@ -148,6 +148,7 @@ TIER_VALID_CANONICAL = {"bronze", "silver", "gold", "reference"}
 # inverted here; shapes carrying runtime validators/methods stay below
 # and will invert via subclassing in a later phase.
 from olc.models import _nested as _olcn  # noqa: E402  (base classes for runtime subclasses)
+from olc.models.matching import GoldenRecordConfig, MatchConfig  # noqa: E402
 from olc.models._nested import (  # noqa: E402,F401
     TransformationDeduplicateByLatest,
     DltEndpointConfig,
@@ -658,6 +659,18 @@ _LL_TYPE_TO_LOGICAL: Dict[str, str] = {
     "datetime": "date",
 }
 
+# LakeLogic quality category → ODCS quality `dimension` (a closed list that says "conformity"
+# where LakeLogic says "validity"), and back. A category ODCS has no word for is left out.
+_CATEGORY_TO_ODCS_DIMENSION: Dict[str, str] = {
+    "completeness": "completeness",
+    "uniqueness": "uniqueness",
+    "validity": "conformity",
+    "consistency": "consistency",
+    "accuracy": "accuracy",
+    "timeliness": "timeliness",
+}
+_ODCS_DIMENSION_TO_CATEGORY: Dict[str, str] = {v: k for k, v in _CATEGORY_TO_ODCS_DIMENSION.items()}
+
 # ODCS quality operator keys, most-specific first
 _ODCS_OPERATORS = (
     "mustBeGreaterOrEqualTo",
@@ -791,7 +804,14 @@ def _odcs_process_quality_list(
             desc or (f"{col}_quality" if col else "quality_rule"),
             fallback=(f"{col}_quality" if col else "quality_rule"),
         )
-        severity = q.get("severity") or "error"
+        # ODCS 3 gives a check its own `name`. Use it as written when it can be a rule name, so a
+        # contract sent out and read back keeps the names its results are recorded under.
+        if q.get("name"):
+            given = str(q["name"]).strip()
+            base_name = given if given.replace("_", "a").isalnum() else _odcs_slug(given, fallback=base_name)
+        severity = q.get("severity") or "high"
+        category = _ODCS_DIMENSION_TO_CATEGORY.get(str(q.get("dimension") or "").strip().lower())
+        labels = {"category": category} if category else {}
 
         # type: text — documentation only, no execution
         if qtype == "text":
@@ -804,7 +824,7 @@ def _odcs_process_quality_list(
                 continue
             op, val = _odcs_extract_operator(q)
             if op:
-                rule = {"name": base_name, "sql": query, "description": desc, "severity": severity}
+                rule = {"name": base_name, "sql": query, "description": desc, "severity": severity, **labels}
                 if _odcs_apply_operator(rule, op, val):
                     dataset_rules.append(rule)
                 else:
@@ -812,7 +832,7 @@ def _odcs_process_quality_list(
                         "ODCS quality operator '%s' is not representable; skipping rule '%s'.", op, base_name
                     )
             else:
-                row_rules.append({"name": base_name, "sql": query, "description": desc, "severity": severity})
+                row_rules.append({"name": base_name, "sql": query, "description": desc, "severity": severity, **labels})
             continue
 
         # type: library (or any rule-bearing entry)
@@ -829,13 +849,15 @@ def _odcs_process_quality_list(
                             "sql": f"{col} IS NOT NULL",
                             "description": desc,
                             "severity": severity,
-                            "category": "completeness",
+                            "category": category or "completeness",
                         }
                     )
                 continue
             if rule_name in ("duplicatecount", "uniquecheck", "unique", "distinctcheck", "duplicate"):
-                if col:
-                    dataset_rules.append({"unique": {"field": col, "name": base_name, "severity": severity}})
+                key = {"field": col} if col else {"columns": q["columns"]} if q.get("columns") else None
+                if key:
+                    said = {"description": q["description"]} if q.get("description") else {}
+                    dataset_rules.append({"unique": {**key, "name": base_name, "severity": severity, **labels, **said}})
                 continue
             if valid_values is not None and col:
                 values_sql = ", ".join(_odcs_sql_literal(v) for v in valid_values)
@@ -845,14 +867,14 @@ def _odcs_process_quality_list(
                         "sql": f"{col} IN ({values_sql})",
                         "description": desc,
                         "severity": severity,
-                        "category": "consistency",
+                        "category": category or "consistency",
                     }
                 )
                 continue
             if op:
                 sql = _odcs_library_aggregate_sql(rule_name, col, table_ref)
                 if sql:
-                    rule = {"name": base_name, "sql": sql, "description": desc, "severity": severity}
+                    rule = {"name": base_name, "sql": sql, "description": desc, "severity": severity, **labels}
                     if _odcs_apply_operator(rule, op, val):
                         dataset_rules.append(rule)
                         continue
@@ -1268,6 +1290,9 @@ def to_odcs(contract: "DataContract") -> Dict[str, Any]:
             prop["criticalDataElement"] = True
         elif f.classification:
             prop["classification"] = f.classification
+        own = [i for r in (getattr(f, "rules", None) or []) for i in _rule_to_odcs_quality(r, is_dataset=False)]
+        if own:
+            prop["quality"] = own
         properties.append(prop)
 
     schema_obj: Dict[str, Any] = {
@@ -1280,16 +1305,13 @@ def to_odcs(contract: "DataContract") -> Dict[str, Any]:
 
     # ── quality[] (reverse of the import mapping) ────────────────────────────
     quality_items: List[Dict[str, Any]] = []
+    dataset_name = getattr(contract, "dataset", None) or (info.table_name if info else None)
     quality = getattr(contract, "quality", None)
     if quality is not None:
         for r in list(getattr(quality, "row_rules", []) or []):
-            item = _rule_to_odcs_quality(r, is_dataset=False)
-            if item:
-                quality_items.append(item)
+            quality_items.extend(_rule_to_odcs_quality(r, is_dataset=False, dataset=dataset_name))
         for r in list(getattr(quality, "dataset_rules", []) or []):
-            item = _rule_to_odcs_quality(r, is_dataset=True)
-            if item:
-                quality_items.append(item)
+            quality_items.extend(_rule_to_odcs_quality(r, is_dataset=True, dataset=dataset_name))
     if quality_items:
         schema_obj["quality"] = quality_items
 
@@ -1356,38 +1378,69 @@ def _odcs_split_custom_properties(custom: Any) -> tuple:
     return (ll if isinstance(ll, dict) else None), others
 
 
-def _rule_to_odcs_quality(rule: Any, is_dataset: bool) -> Optional[Dict[str, Any]]:
-    """Reverse-map a LakeLogic quality rule object to an ODCS quality entry."""
-    # Structured dataset unique rule
-    if isinstance(rule, DatasetRuleUnique):
-        from lakelogic.engines.base import unique_rule_columns
+def _expanded_rules(rule: Any, is_dataset: bool, dataset: Optional[str] = None) -> List["QualityRule"]:
+    """A built-in check (``not_null``, ``range``, ``row_count_between`` …) as the rules a run
+    evaluates, through the engines' own expansion, so an export says what is really checked."""
+    from types import SimpleNamespace
 
-        cols = unique_rule_columns(rule)
-        item: Dict[str, Any] = {"type": "library", "rule": "uniqueCheck", "mustBe": 0}
-        if len(cols) == 1:
-            item["column"] = cols[0]
-        elif cols:
-            item["columns"] = cols
-        return item
+    from lakelogic.engines.base import EngineAdapter
 
-    # Plain QualityRule (row predicate or dataset aggregate)
-    if isinstance(rule, QualityRule):
-        item = {"type": "sql", "query": rule.sql, "description": rule.description or rule.name}
-        if is_dataset:
-            if rule.must_be_between is not None:
-                item["mustBeBetween"] = rule.must_be_between
-            elif rule.must_be_greater_than is not None:
-                item["mustBeGreaterThan"] = rule.must_be_greater_than
-            elif rule.must_be_less_than is not None:
-                item["mustBeLessThan"] = rule.must_be_less_than
-        return item
-
-    # Other structured business rules — emit a descriptive sql entry best-effort.
+    # Only the expansion is used: no connection is opened, and names stay unquoted for any tool.
+    writer = type("_RuleWriter", (EngineAdapter,), {"_quote_ident": lambda self, name: name})
+    writer.__abstractmethods__ = frozenset()
+    engine = writer.__new__(writer)
+    engine.contract = SimpleNamespace(dataset=dataset)
     try:
-        dumped = rule.model_dump(exclude_none=True)
-    except Exception:
-        return None
-    return {"type": "text", "description": str(dumped)}
+        found = engine._expand_dataset_rule(rule) if is_dataset else engine._expand_row_rule(rule)
+    except Exception:  # noqa: BLE001 - a form the engines cannot read is written as text, never dropped
+        return []
+    return [r for r in (found if isinstance(found, list) else [found]) if isinstance(r, QualityRule)]
+
+
+def _rule_to_odcs_quality(rule: Any, is_dataset: bool, dataset: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Reverse-map a LakeLogic quality rule object to ODCS quality entries, each with the rule's
+    ``name``, ``severity`` and ``dimension``."""
+    built_in = not isinstance(rule, QualityRule)
+    rules = _expanded_rules(rule, is_dataset, dataset) if built_in else [rule]
+    if not rules:
+        # A check no engine can read: documented, not dropped.
+        try:
+            return [{"type": "text", "description": str(rule.model_dump(exclude_none=True))}]
+        except Exception:
+            return []
+    out: List[Dict[str, Any]] = []
+    for r in rules:
+        item: Dict[str, Any] = {"name": r.name}
+        if isinstance(rule, DatasetRuleUnique):
+            from lakelogic.engines.base import unique_rule_columns
+
+            cols = unique_rule_columns(rule)
+            item.update({"type": "library", "rule": "uniqueCheck", "mustBe": 0})
+            item.update({"column": cols[0]} if len(cols) == 1 else {"columns": cols})
+        elif isinstance(rule, DatasetRuleRowCountBetween):
+            item.update({"type": "library", "rule": "rowCount", **_odcs_bounds(r)})
+        else:
+            item.update({"type": "sql", "query": r.sql, **(_odcs_bounds(r) if is_dataset else {})})
+        if r.description or not built_in:
+            item["description"] = r.description or r.name
+        item["severity"] = r.severity
+        dimension = _CATEGORY_TO_ODCS_DIMENSION.get(r.category or "")
+        if dimension:
+            item["dimension"] = dimension
+        out.append(item)
+    return out
+
+
+def _odcs_bounds(rule: "QualityRule") -> Dict[str, Any]:
+    """The rule's threshold as an ODCS operator. ODCS refuses a range whose ends are equal."""
+    if rule.must_be_between is not None:
+        low, high = rule.must_be_between
+        return {"mustBe": low} if low == high else {"mustBeBetween": [low, high]}
+    if rule.must_be_greater_than is not None:
+        return {"mustBeGreaterThan": rule.must_be_greater_than}
+    if rule.must_be_less_than is not None:
+        return {"mustBeLessThan": rule.must_be_less_than}
+    return {}
 
 
 def declared_schema_policy(contract: Any, server: Any = None) -> Optional["SchemaPolicy"]:
@@ -1598,6 +1651,10 @@ class DataContract(BaseModel):
     external_logic: Optional[ExternalLogic] = None
     observatory: Optional[Dict[str, Any]] = None
 
+    # RECORD MATCHING: who is the same person or thing, then one row for each
+    match: Optional[MatchConfig] = None
+    golden_record: Optional[GoldenRecordConfig] = None
+
     # LLM EXTRACTION (unstructured → structured)
     extraction: Optional[ExtractionConfig] = None
 
@@ -1671,6 +1728,8 @@ class DataContract(BaseModel):
         "materialization",
         "logic",
         "external_logic",
+        "match",
+        "golden_record",
         "extraction",
         "upstream",
         "downstream",

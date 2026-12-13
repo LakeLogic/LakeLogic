@@ -59,6 +59,81 @@ EVIDENCE_COLUMNS: Dict[str, Dict[str, str]] = {
         "status": "string",
         "detail": "string",
     },
+    # Record matching: see lakelogic.core.match_tables for what each one is for.
+    "match_runs": {
+        "run_id": "string",
+        "timestamp": "timestamp_tz",
+        "match_name": "string",
+        "contract": "string",
+        "contract_version": "string",
+        "domain": "string",
+        "system": "string",
+        "method": "string",
+        "model": "string",
+        "rules_version": "string",
+        "accept_at": "double",
+        "review_at": "double",
+        "status": "string",
+        "detail": "string",
+        "records_read": "bigint",
+        "records_matched": "bigint",
+        "records_for_review": "bigint",
+        "records_not_matched": "bigint",
+        "records_not_compared": "bigint",
+        "pairs_compared": "bigint",
+        "pairs_matched": "bigint",
+        "pairs_for_review": "bigint",
+        "decisions_applied": "bigint",
+        "ids_found": "bigint",
+    },
+    "match_evidence": {
+        "row_id": "string",
+        "run_id": "string",
+        "timestamp": "timestamp_tz",
+        "match_name": "string",
+        "about": "string",  # pair | record
+        "record_source": "string",
+        "record_key": "string",
+        "other_source": "string",
+        "other_key": "string",
+        "result": "string",  # matched | review | not_matched | not_compared | ended
+        "score": "double",
+        "reason": "string",
+        "field_results": "string",  # JSON: field -> same | close | different ...; never a value
+        "fingerprint": "string",
+        "decision_id": "string",
+        "rules_version": "string",
+    },
+    "match_decisions": {
+        "decision_id": "string",
+        "timestamp": "timestamp_tz",
+        "match_name": "string",
+        "record_source": "string",
+        "record_key": "string",
+        "other_source": "string",
+        "other_key": "string",
+        "decision": "string",  # same | different
+        "reason": "string",
+        "decided_by": "string",
+        "score_seen": "double",
+        "fingerprint": "string",
+        "replaces": "string",
+    },
+    "match_members": {
+        "row_id": "string",
+        "run_id": "string",
+        "timestamp": "timestamp_tz",
+        "match_name": "string",
+        "record_source": "string",
+        "record_key": "string",
+        "matched_id": "string",
+        "previous_id": "string",
+        "status": "string",  # present | gone (its table no longer has the record)
+        # What the two ids are called in the data, so an erasure request that says
+        # `resident_id = 42` finds the record from any system of the domain.
+        "key_column": "string",
+        "id_column": "string",
+    },
 }
 
 
@@ -120,9 +195,16 @@ def _coerce(rows: List[Dict[str, Any]], cols: Dict[str, str]) -> List[Dict[str, 
 
 
 def write_evidence_rows(
-    kind: str, rows: List[Dict[str, Any]], metadata: Dict[str, Any], engine_name: Optional[str] = None
+    kind: str,
+    rows: List[Dict[str, Any]],
+    metadata: Dict[str, Any],
+    engine_name: Optional[str] = None,
+    strict: bool = False,
 ) -> Optional[str]:
-    """Append ``rows`` to the ``kind`` evidence table. Returns the target written, or None."""
+    """Append ``rows`` to the ``kind`` evidence table. Returns the target written, or None.
+
+    ``strict`` raises instead of warning, for a table the next run depends on.
+    """
     if not rows:
         return None
     cols = EVIDENCE_COLUMNS[kind]
@@ -140,14 +222,142 @@ def write_evidence_rows(
             return _write_delta(target, records, cols)
         if backend == "spark":
             return _write_spark(target, records, cols)
-        logger.warning(
+        unsupported = (
             f"{metadata_table_name(kind)}: run-log backend '{backend}' is not supported for evidence "
-            f"tables (spark, delta, duckdb, sqlite). The run-log row still records the action."
+            f"tables (spark, delta, duckdb, sqlite)."
         )
+        if strict:
+            raise ValueError(unsupported)
+        logger.warning(f"{unsupported} The run-log row still records the action.")
         return None
     except Exception as exc:
+        if strict:
+            raise
         logger.warning(f"Failed to write {kind} to {target}: {exc}")
         return None
+
+
+def delete_evidence_rows(
+    kind: str, ids: List[str], metadata: Dict[str, Any], engine_name: Optional[str] = None, *, id_column: str
+) -> int:
+    """Delete matching rows by their own id (erasure and retention). Raises when it cannot: data
+    someone asked to be removed must never be reported gone while it is still there."""
+    resolved = resolve_evidence_target(kind, metadata, engine_name)
+    if resolved is None or not ids:
+        return 0
+    backend, target, database = resolved
+    if backend not in ("spark", "delta", "duckdb", "sqlite"):
+        raise ValueError(f"{metadata_table_name(kind)}: run-log backend '{backend}' is not supported")
+    for start in range(0, len(ids), 1000):
+        listed = ", ".join("'" + str(i).replace("'", "''") + "'" for i in ids[start : start + 1000])
+        where = f"{id_column} IN ({listed})"
+        if backend == "spark":
+            from pyspark.sql import SparkSession
+
+            SparkSession.builder.getOrCreate().sql(f"DELETE FROM {target} WHERE {where}")
+        elif backend == "delta":
+            from deltalake import DeltaTable
+
+            from lakelogic.core.run_log import _build_cloud_opts, _is_cloud_path
+
+            options = _build_cloud_opts(target) if _is_cloud_path(target) else None
+            DeltaTable(target, storage_options=options).delete(where)
+        elif backend == "duckdb":
+            import duckdb
+
+            from lakelogic.core.run_log import _duckdb_schema_ref
+
+            con = duckdb.connect(database=str(database))
+            try:
+                schema, _, table = target.rpartition(".")
+                name = f"{_duckdb_schema_ref(con, schema.split('.')[-1])}.{table}" if schema else target
+                con.execute(f"DELETE FROM {name} WHERE {where}")
+            finally:
+                con.close()
+        else:
+            import sqlite3
+
+            con = sqlite3.connect(str(database))
+            try:
+                con.execute(f"DELETE FROM {target} WHERE {where}")
+                con.commit()
+            finally:
+                con.close()
+    return len(ids)
+
+
+def read_evidence_rows(
+    kind: str, metadata: Dict[str, Any], engine_name: Optional[str] = None, *, match_name: Optional[str]
+) -> List[Dict[str, Any]]:
+    """Every row of a matching table for one match, or for all of them (``None``).
+    A table nobody has written yet is empty; any other failure raises, because "could not read" must
+    never look like "nothing there"."""
+    resolved = resolve_evidence_target(kind, metadata, engine_name)
+    if resolved is None:
+        return []
+    backend, target, database = resolved
+    cols = list(EVIDENCE_COLUMNS[kind])
+    if backend == "spark":
+        from pyspark.sql import SparkSession
+        from pyspark.sql import functions as F
+
+        spark = SparkSession.builder.getOrCreate()
+        if not spark.catalog.tableExists(target):
+            return []
+        found = spark.table(target).select(*cols)
+        if match_name is not None:
+            found = found.where(F.col("match_name") == match_name)
+        found = found.collect()
+        return [r.asDict() for r in found]
+    if backend == "delta":
+        from deltalake import DeltaTable
+
+        from lakelogic.core.run_log import _build_cloud_opts, _is_cloud_path
+
+        options = _build_cloud_opts(target) if _is_cloud_path(target) else None
+        if not DeltaTable.is_deltatable(target, storage_options=options):
+            return []
+        import polars as pl
+
+        frame = pl.from_arrow(DeltaTable(target, storage_options=options).to_pyarrow_table())
+        if match_name is not None:
+            frame = frame.filter(pl.col("match_name") == match_name)
+        return frame.select(cols).to_dicts()
+    if backend not in ("duckdb", "sqlite"):
+        raise ValueError(
+            f"{metadata_table_name(kind)}: run-log backend '{backend}' is not supported (spark, delta, duckdb, sqlite)"
+        )
+    if not Path(database).exists():
+        return []
+    sql = f"SELECT {', '.join(cols)} FROM {{}}" + (" WHERE match_name = ?" if match_name is not None else "")
+    params = [match_name] if match_name is not None else []
+    if backend == "sqlite":
+        import sqlite3
+
+        con = sqlite3.connect(str(database))
+        try:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE name = ?", [target]).fetchone():
+                return []
+            return [dict(zip(cols, r)) for r in con.execute(sql.format(target), params).fetchall()]
+        finally:
+            con.close()
+    import duckdb
+
+    con = duckdb.connect(database=str(database))
+    try:
+        schema, _, table = target.rpartition(".")
+        if not con.execute(
+            "SELECT 1 FROM information_schema.tables WHERE table_name = ? AND table_schema = ?",
+            [table, schema.split(".")[-1].strip('"') or "main"],
+        ).fetchone():
+            return []
+        if schema:
+            from lakelogic.core.run_log import _duckdb_schema_ref
+
+            target = f"{_duckdb_schema_ref(con, schema.split('.')[-1])}.{table}"
+        return [dict(zip(cols, r)) for r in con.execute(sql.format(target), params).fetchall()]
+    finally:
+        con.close()
 
 
 def _write_duckdb(target: str, database: str, records, cols) -> str:
@@ -169,9 +379,13 @@ def _write_duckdb(target: str, database: str, records, cols) -> str:
         # A table created before a column was added gains it, so an older estate keeps writing.
         for c, t in cols.items():
             con.execute(f"ALTER TABLE {target} ADD COLUMN IF NOT EXISTS {c} {ddl_type(t, 'duckdb')}")
-        ph = ", ".join(["?"] * len(cols))
-        for rec in records:
-            con.execute(f"INSERT INTO {target} ({', '.join(cols)}) VALUES ({ph})", [rec[c] for c in cols])
+        if len(records) > 500:  # matching writes a row per record: one INSERT each took minutes
+            con.register("_evidence_rows", _arrow_table(records, cols))
+            con.execute(f"INSERT INTO {target} ({', '.join(cols)}) SELECT {', '.join(cols)} FROM _evidence_rows")
+        else:
+            ph = ", ".join(["?"] * len(cols))
+            for rec in records:
+                con.execute(f"INSERT INTO {target} ({', '.join(cols)}) VALUES ({ph})", [rec[c] for c in cols])
     finally:
         con.close()
     logger.info(f"Wrote {len(records)} evidence row(s) to DuckDB {db_path}:{target}")
@@ -279,6 +493,12 @@ _CONFLICT_MARKERS = (
     "MetadataChanged",
     "ProtocolChanged",
     "DELTA_CONCURRENT",
+    # Apache Iceberg's wording of the same lost race (AWS Glue, 2026-12-12).
+    "Found conflicting",
+    "concurrently modified",
+    "CommitFailedException",
+    "metadata location",
+    "Table UUID does not match",
 )
 
 

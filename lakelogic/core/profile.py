@@ -235,6 +235,11 @@ DIALECTS: Dict[str, _Dialect] = {
     "spark": _Dialect("spark", _bq, "APPROX_COUNT_DISTINCT({c})", "LENGTH(CAST({c} AS STRING))"),
     "snowflake": _Dialect("snowflake", _dq, "APPROX_COUNT_DISTINCT({c})", "LENGTH(TO_VARCHAR({c}))"),
     "postgres": _Dialect("postgres", _dq, None, "LENGTH(CAST({c} AS TEXT))"),
+    # Rewritten to VQL by its executor (``core/denodo.py``), so LENGTH and TEXT are spelled as here.
+    "denodo": _Dialect("denodo", _dq, None, "LENGTH(CAST({c} AS TEXT))"),
+    # Written in DuckDB's words and translated by their executors (``core/cloud_sql.py``).
+    "bigquery": _Dialect("bigquery", _dq, "APPROX_COUNT_DISTINCT({c})", "LENGTH(CAST({c} AS VARCHAR))"),
+    "athena": _Dialect("athena", _dq, "APPROX_COUNT_DISTINCT({c})", "LENGTH(CAST({c} AS VARCHAR))"),
     "tsql": _Dialect("tsql", _sq, "APPROX_COUNT_DISTINCT({c})", "LEN(CAST({c} AS NVARCHAR(MAX)))"),
 }
 _DIALECT_ALIASES = {

@@ -774,6 +774,10 @@ class EngineAdapter(ABC):
         if read_dialect == target:
             return sql
         try:
+            if read_dialect == "duckdb" and ("~" in sql or "REGEXP_FULL_MATCH" in sql.upper()):
+                from lakelogic.core.pattern_sql import read_rule
+
+                return read_rule(sql).sql(dialect=target)
             result = sqlglot.transpile(sql, read=read_dialect, write=target)
             return result[0] if result else sql
         except sqlglot.errors.ErrorLevel:
@@ -1303,7 +1307,7 @@ class EngineAdapter(ABC):
                 sql=f"{qfield} IS NOT NULL",
                 category=cfg.get("category", "completeness"),
                 description=cfg.get("description"),
-                severity=cfg.get("severity", "error"),
+                severity=cfg.get("severity", "high"),
             )
 
         if isinstance(spec, RowRuleNotNull):
@@ -1353,7 +1357,7 @@ class EngineAdapter(ABC):
                 sql=f"{qfield} IN ({value_sql})",
                 category=cfg.get("category", "validity"),
                 description=cfg.get("description"),
-                severity=cfg.get("severity", "error"),
+                severity=cfg.get("severity", "high"),
             )
 
         if isinstance(spec, RowRuleRegexMatch):
@@ -1368,7 +1372,7 @@ class EngineAdapter(ABC):
                 sql=self._regex_sql(field, pattern),
                 category=cfg.get("category", "validity"),
                 description=cfg.get("description"),
-                severity=cfg.get("severity", "error"),
+                severity=cfg.get("severity", "high"),
             )
 
         if isinstance(spec, RowRuleRange):
@@ -1396,7 +1400,7 @@ class EngineAdapter(ABC):
                 sql=sql,
                 category=cfg.get("category", "validity"),
                 description=cfg.get("description"),
-                severity=cfg.get("severity", "error"),
+                severity=cfg.get("severity", "high"),
             )
 
         if isinstance(spec, RowRuleReferentialIntegrity):
@@ -1436,7 +1440,7 @@ class EngineAdapter(ABC):
                 sql=f"{qfield} IN (SELECT {qkey} FROM {reference})",
                 category=cfg.get("category", "consistency"),
                 description=cfg.get("description"),
-                severity=cfg.get("severity", "error"),
+                severity=cfg.get("severity", "high"),
             )
 
         if isinstance(spec, RowRuleLifecycleWindow):
@@ -1484,7 +1488,7 @@ class EngineAdapter(ABC):
                 sql=sql,
                 category=cfg.get("category", "consistency"),
                 description=cfg.get("description"),
-                severity=cfg.get("severity", "error"),
+                severity=cfg.get("severity", "high"),
             )
 
         return None
@@ -1596,7 +1600,7 @@ class EngineAdapter(ABC):
                 sql=f"SELECT COUNT(*) - COUNT(DISTINCT {distinct_expr}) FROM {dataset}",
                 category=unique_rule_label(spec, "category") or "uniqueness",
                 description=unique_rule_label(spec, "description"),
-                severity=unique_rule_label(spec, "severity") or "error",
+                severity=unique_rule_label(spec, "severity") or "high",
                 must_be_less_than=1,
             )
 
@@ -1620,7 +1624,7 @@ class EngineAdapter(ABC):
                 sql=sql,
                 category=cfg.get("category", "completeness"),
                 description=cfg.get("description"),
-                severity=cfg.get("severity", "error"),
+                severity=cfg.get("severity", "high"),
                 must_be_less_than=threshold_val,
             )
 
@@ -1636,7 +1640,7 @@ class EngineAdapter(ABC):
                 sql=f"SELECT COUNT(*) FROM {dataset}",
                 category=cfg.get("category", "completeness"),
                 description=cfg.get("description"),
-                severity=cfg.get("severity", "error"),
+                severity=cfg.get("severity", "high"),
             )
             if minimum is not None and maximum is not None:
                 rule.must_be_between = [minimum, maximum]

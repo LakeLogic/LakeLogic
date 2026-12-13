@@ -30,8 +30,10 @@ def test_polars_evaluates_the_milestone_rule():
 def test_duckdb_evaluates_the_milestone_rule():
     duckdb = pytest.importorskip("duckdb")
     pd = pytest.importorskip("pandas")
-    t = pd.DataFrame(ROWS)  # noqa: F841 - read by DuckDB by name
-    assert [r[0] for r in duckdb.sql(f"SELECT {SQL} AS ok FROM t").fetchall()] == EXPECTED
+    # Its own connection: on the shared one, a table `t` another test created hides this frame.
+    con = duckdb.connect()
+    con.register("t", pd.DataFrame(ROWS))
+    assert [r[0] for r in con.sql(f"SELECT {SQL} AS ok FROM t").fetchall()] == EXPECTED
 
 
 def test_the_generated_rule_is_the_one_tested_here():

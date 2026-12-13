@@ -319,3 +319,42 @@ def test_a_pattern_label_is_not_said_twice(tmp_path):
     }
     text = _pdf_text(generate_documents(contract, tmp_path, rows=1)[0])
     assert "Incident id:" not in text and "Incident ID " in text
+
+
+def test_item_lines_are_drawn_as_a_table_the_reader_reads(tmp_path):
+    """A delivery note's `extraction_task: table` fields: each line read back with its product,
+    its quantity and the note's number (Dataproc quarantined all 200 lines, 2026-12-12)."""
+    import pdfplumber
+
+    from lakelogic.core.models import ExtractionConfig
+    from lakelogic.engines.llm import _extract_pdfplumber
+
+    fields = [
+        {
+            "name": "delivery_note_no",
+            "type": "string",
+            "extraction_task": "metadata",
+            "extraction_examples": [r"Delivery note no:\s*(\S+)"],
+        },
+        {"name": "sku", "type": "string", "extraction_task": "table"},
+        {"name": "delivered_qty", "type": "integer", "extraction_task": "table"},
+    ]
+    contract = {
+        "version": "1.0.0",
+        "dataset": "notes",
+        "info": {"title": "Delivery notes"},
+        "model": {"fields": fields},
+        "source": {"type": "landing", "path": "notes", "format": "pdf"},
+        "extraction": {"provider": "pdfplumber"},
+    }
+    paths = generate_documents(contract, tmp_path, rows=8, seed=3)
+    config = ExtractionConfig(provider="pdfplumber", output_schema=fields)
+    per_document = []
+    for path in paths:
+        with pdfplumber.open(path) as pdf:
+            drawn = pdf.pages[0].extract_tables()[0][1:]
+        rows = _extract_pdfplumber(str(path), config)
+        assert [[r["sku"], r["delivered_qty"]] for r in rows] == drawn
+        assert all(r["delivery_note_no"] and r["sku"] and int(r["delivered_qty"]) >= 0 for r in rows)
+        per_document.append(len(rows))
+    assert min(per_document) >= 1 and max(per_document) > 1

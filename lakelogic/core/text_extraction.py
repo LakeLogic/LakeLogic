@@ -193,11 +193,8 @@ def _pdf(path: Path) -> ExtractedText:
             # Scanned pages: render and OCR them, if OCR is installed. Otherwise say so.
             try:
                 ocr = _rapidocr()
-            except ExtractionUnavailable:
-                note = (
-                    f"{len(blank_pages)} of {pages} page(s) have no text layer (scanned); "
-                    f"install OCR to read them: {INSTALL_HINT}"
-                )
+            except ExtractionUnavailable as e:
+                note = f"{len(blank_pages)} of {pages} page(s) have no text layer (scanned). {e}"
             else:
                 read = 0
                 for i in blank_pages:
@@ -216,11 +213,13 @@ def _rapidocr():
     # what an older install still has.
     try:
         from rapidocr import RapidOCR
-    except ImportError:
+    except ImportError as missing:
+        first = missing  # the name in ``except`` is cleared when its block ends
         try:
             from rapidocr_onnxruntime import RapidOCR
-        except ImportError as e:
-            raise ExtractionUnavailable(f"Reading text in images needs RapidOCR: {INSTALL_HINT}") from e
+        except ImportError:
+            # ``first`` names what is missing: RapidOCR itself, or a package it needs (OpenCV).
+            raise ExtractionUnavailable(f"Reading text in images needs RapidOCR ({first}): {INSTALL_HINT}") from first
     global _OCR_ENGINE
     if _OCR_ENGINE is None:
         _OCR_ENGINE = RapidOCR()

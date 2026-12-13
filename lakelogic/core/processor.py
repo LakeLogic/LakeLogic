@@ -1900,6 +1900,11 @@ class DataProcessor:
         self.pipeline_run_id: Optional[str] = pipeline_run_id
         self.last_source_path: Optional[str] = None
         self._source_files: List[Dict[str, Any]] = []
+        #: Documents of this load whose contents could not be read: their files are set aside as
+        #: errors (``landing_lifecycle``), never cleaned up as loaded ones.
+        self._unreadable_files: List[str] = []
+        #: Why the READER failed on documents of this load (a model that could not be called).
+        self._reader_failures: List[str] = []
         self._source_max_mtime: Optional[float] = None
         # Hive-style landing keys (`country=GB/`) the CONTRACT declares as fields. Resolved
         # per read (see `_declared_path_keys`); empty for every contract that declares none,
@@ -2099,19 +2104,31 @@ class DataProcessor:
             raise PreflightError(name, findings)
 
     @staticmethod
-    def _extract_file_via_spark(spark, file_path: str, config, extract) -> list:
+    def _extract_file_via_spark(spark, file_path: str, config, extract, storage_options=None) -> list:
         """Run a local-file extractor (pdfplumber / easyocr) on a file Spark can read.
 
         The providers open files with the local filesystem, so a remote URI
         (abfss://, s3://, gs://, dbfs:/, ...) fails with ENOENT. Read its bytes through
         Spark's binaryFile reader into a temp file, extract, then put the original
-        path back wherever the temp path leaked into a row.
+        path back wherever the temp path leaked into a row. Without Spark (polars, duckdb)
+        fsspec fetches it, as it does for every other remote file those engines read.
         """
         if "://" not in str(file_path) or str(file_path).startswith("file://"):
-            return extract(file_path, config)
+            from lakelogic.pipeline.landing_lifecycle import mounted
+
+            local = mounted(str(file_path))
+            if local == str(file_path):
+                return extract(file_path, config)
+            return [{k: (file_path if v == local else v) for k, v in r.items()} for r in extract(local, config)]
         import tempfile
 
-        content = spark.read.format("binaryFile").load(file_path).select("content").head()
+        if spark is None:
+            import fsspec
+
+            with fsspec.open(str(file_path), "rb", **(storage_options or {})) as fh:
+                content = (fh.read(),)
+        else:
+            content = spark.read.format("binaryFile").load(file_path).select("content").head()
         if content is None:
             raise FileNotFoundError(file_path)
         suffix = os.path.splitext(str(file_path))[1]
@@ -2135,7 +2152,13 @@ class DataProcessor:
         fetched through Spark exactly as the file readers fetch it. ``preprocess_row`` then sees
         the text already present and does not read the file a second time.
         """
-        from lakelogic.engines.llm import _PREPROCESSORS
+        from lakelogic.engines.llm import (
+            _PREPROCESSORS,
+            DOCUMENT_PICTURES,
+            _sends_pictures,
+            document_pictures,
+            pack_pictures,
+        )
 
         cfg = self.contract.extraction
         if not getattr(cfg, "output_schema", None):
@@ -2153,9 +2176,15 @@ class DataProcessor:
         content_type = (getattr(prep, "content_type", None) if prep else None) or fmt or "pdf"
         reader = _PREPROCESSORS.get(content_type) or _PREPROCESSORS["document"]
         options = ((getattr(prep, "ocr", None) or {}) if prep else {}) or {}
+        pictures = _sends_pictures(cfg)
+        columns = [file_col, text_col] + ([DOCUMENT_PICTURES] if pictures else [])
 
         def _one(local_path: str, _config: Any) -> list:
-            return [{file_col: local_path, text_col: reader(local_path, options)}]
+            row = {file_col: local_path, text_col: reader(local_path, options)}
+            if pictures:
+                # Read here, where a remote file is a local copy: the model sees the scan itself.
+                row[DOCUMENT_PICTURES] = pack_pictures(document_pictures(local_path))
+            return [row]
 
         spark = None
         if self.engine_name == "spark":
@@ -2166,21 +2195,28 @@ class DataProcessor:
         errors: list = []
         for fp in file_paths:
             try:
-                rows.extend(self._extract_file_via_spark(spark, fp, cfg, _one) if spark else _one(fp, cfg))
+                rows.extend(
+                    self._extract_file_via_spark(
+                        spark, fp, cfg, _one, None if spark else self._get_cloud_storage_options(fp)
+                    )
+                )
             except Exception as exc:  # noqa: BLE001 — one unreadable file must not hide the rest
                 logger.warning(f"could not read the text of {fp}: {exc}")
                 errors.append(f"{fp}: {exc}")
+                # Its row stays, with no text: extraction marks it failed, so it is quarantined by
+                # name. Left out, the batch was one document short and nothing said so.
+                rows.append({file_col: fp, text_col: ""})
         self._raise_if_all_files_failed(str(getattr(cfg, "provider", "")), file_paths, errors)
         logger.info(f"Model extraction: {len(rows)} document(s) read to text for provider={cfg.provider}")
 
         if spark is not None:
             from pyspark.sql.types import StringType, StructField, StructType
 
-            schema = StructType([StructField(file_col, StringType(), True), StructField(text_col, StringType(), True)])
-            return spark.createDataFrame([(r[file_col], r[text_col]) for r in rows], schema)
+            schema = StructType([StructField(c, StringType(), True) for c in columns])
+            return spark.createDataFrame([tuple(r.get(c) for c in columns) for r in rows], schema)
         import polars as pl
 
-        return pl.DataFrame(rows, schema={file_col: pl.Utf8, text_col: pl.Utf8})
+        return pl.DataFrame([{c: r.get(c) for c in columns} for r in rows], schema={c: pl.Utf8 for c in columns})
 
     def _raise_if_all_files_failed(self, provider: str, file_paths: list, errors: list) -> None:
         """Fail the run when a file provider could not read a single matched file.
@@ -2223,9 +2259,11 @@ class DataProcessor:
             loaded = self._apply_stage_overrides(contract)
             loaded = self._apply_fact_governance(loaded)
             return self._apply_cdc_defaults(loaded)
+        from lakelogic.core.shared_definitions import for_run
+
         if isinstance(contract, dict):
             self._enforce_strict(contract)
-            loaded = DataContract(**contract)
+            loaded = DataContract(**for_run(contract, contract.get("__file__")))
             # Anchor _base_path to the contract YAML's directory so packaging
             # artefacts referenced by relative path (external_logic.path,
             # schema includes, contract-bundled fixtures) resolve consistently
@@ -2257,7 +2295,7 @@ class DataProcessor:
         if isinstance(contract, str) and ("\n" in contract or "version:" in contract):
             data = _load_yaml_no_on_bool(contract)
             self._enforce_strict(data)
-            contract_obj = DataContract(**data)
+            contract_obj = DataContract(**for_run(data, None))
             loaded = self._apply_stage_overrides(contract_obj)
             loaded = self._apply_fact_governance(loaded)
             return self._apply_cdc_defaults(loaded)
@@ -2271,7 +2309,7 @@ class DataProcessor:
         with open(path, "r", encoding="utf-8") as f:
             data = _load_yaml_no_on_bool(f)
             self._enforce_strict(data)
-            contract_obj = DataContract(**data)
+            contract_obj = DataContract(**for_run(data, path))
             try:
                 contract_obj._base_path = path.parent
                 contract_obj._contract_path = path
@@ -2347,7 +2385,7 @@ class DataProcessor:
                                 f"({end_col} IS NULL) OR ({start_col} IS NULL) OR "
                                 f"(CAST({end_col} AS TIMESTAMP) >= CAST({start_col} AS TIMESTAMP))"
                             ),
-                            severity="error",
+                            severity="high",
                             category="consistency",
                             description=(
                                 f"Auto-generated Fact milestone constraint: {end_col} must occur after {start_col}"
@@ -2510,13 +2548,31 @@ class DataProcessor:
             from lakelogic.core.extraction import apply_extraction
 
             _pre_ex = time.perf_counter()
-            df = apply_extraction(self.contract, df, self.engine_name)
+            df = apply_extraction(self.contract, df, self.engine_name, self._unreadable_files, self._reader_failures)
             self._active_trace_steps.append(
                 TraceStep(
                     step=f"Extraction ({self.contract.extraction.provider})",
                     timestamp=time.time(),
                     duration_ms=(time.perf_counter() - _pre_ex) * 1000,
                     details={"provider": self.contract.extraction.provider},
+                    status="ok",
+                )
+            )
+
+        # ── RECORD MATCHING ──
+        # Before the engine runs, so the link table and the golden record meet the same schema and
+        # quality rules as any other output.
+        if getattr(self.contract, "match", None) or getattr(self.contract, "golden_record", None):
+            from lakelogic.core.record_matching import apply_record_matching
+
+            _pre_match = time.perf_counter()
+            df, _matched = apply_record_matching(self.contract, df, self.engine_name, self.adapter, self.last_run_id)
+            self._active_trace_steps.append(
+                TraceStep(
+                    step=_matched.pop("step"),
+                    timestamp=time.time(),
+                    duration_ms=(time.perf_counter() - _pre_match) * 1000,
+                    details=_matched,
                     status="ok",
                 )
             )
@@ -3214,6 +3270,10 @@ class DataProcessor:
             # Per-contract SLO checks are deferred to the pipeline level.
             slos = []
         self.last_report = self._build_report(contract_title, counts, slos, row_rule_failures, drift)
+        # Bad rows per severity level, for the domain's `slo.quality.by_severity`. Absent = not counted.
+        _by_level = self._rows_failed_by_severity(bad_df, bad)
+        if _by_level is not None:
+            self.last_report["rule_failures_by_severity"] = _by_level
         # Every run says how it ended, in the run log's `status` (it was empty for normal runs,
         # and a quarantined batch looked like 100% failed rows; 2026-11-18). A run that fails
         # raises before here; capture_failure() records "failed".
@@ -3741,9 +3801,9 @@ class DataProcessor:
                     source_files = self._expand_partitioned_paths(path, effective_cfg)
                 else:
                     # No lookback constraint — scan everything
-                    source_files = self._expand_source_files(path + "/**/*")
+                    source_files = self._matching_source_files(path + "/**/*")
                     if not source_files:
-                        source_files = self._expand_source_files(path)
+                        source_files = self._matching_source_files(path)
             else:
                 # Apply runtime lookback_days override if provided
                 effective_cfg = partition_cfg
@@ -3782,9 +3842,9 @@ class DataProcessor:
                 and not any(ch in str(path) for ch in ["*", "?", "["])
                 and not _is_table
             ):
-                source_files = self._expand_source_files(str(path).rstrip("/") + "/*")
+                source_files = self._matching_source_files(str(path).rstrip("/") + "/*")
                 if not source_files:
-                    source_files = self._expand_source_files(path)
+                    source_files = self._matching_source_files(path)
             else:
                 # For landing sources with a bare directory path (no glob),
                 # auto-append /* so the file scanner discovers contents.
@@ -3816,17 +3876,17 @@ class DataProcessor:
                     and "." not in _last_seg
                 )
                 if _is_bare_dir or _is_cloud_bare_dir:
-                    source_files = self._expand_source_files(str(path).rstrip("/") + "/**/*")
+                    source_files = self._matching_source_files(str(path).rstrip("/") + "/**/*")
                     if not source_files:
-                        source_files = self._expand_source_files(str(path).rstrip("/") + "/*")
+                        source_files = self._matching_source_files(str(path).rstrip("/") + "/*")
                 else:
-                    source_files = self._expand_source_files(path)
+                    source_files = self._matching_source_files(path)
         load_mode = getattr(self.contract.source, "load_mode", "full") if self.contract.source else "full"
         _fs_ckpt = getattr(self, "_file_stream_checkpoint", None)
         self._file_stream_pending = []
         if _fs_ckpt and not source_files and not any(ch in str(path) for ch in ["*", "?", "["]):
             # Spark's file stream looks in nested (partition) folders (recursiveFileLookup).
-            source_files = self._expand_source_files(str(path).rstrip("/\\") + "/**/*")
+            source_files = self._matching_source_files(str(path).rstrip("/\\") + "/**/*")
         if _fs_ckpt and source_files and not _is_reprocess:
             # A file stream: each file once, by path (the checkpoint), not by mtime.
             _done = read_file_checkpoint(_fs_ckpt)
@@ -3863,6 +3923,8 @@ class DataProcessor:
                     self._run_log_already_written = True
                     return ValidationResult(self._empty_frame(), self._empty_frame(), self._empty_frame())
         self._source_files = source_files or []
+        self._unreadable_files = []
+        self._reader_failures = []
         # One named local file (no wildcard) is not expanded, so it was missing from the list and
         # its load had no retry key: a retried append doubled the rows. Fingerprint it too.
         self._fingerprint_files = list(self._source_files)
@@ -3984,7 +4046,7 @@ class DataProcessor:
             if _early_ext_prov in MODEL_EXTRACT_PROVIDERS:
                 with self.trace_step("Load Source", path=str(path)):
                     df = self._model_document_frame(file_paths, _early_fmt)
-                return self.run(df, source_path=path, reset_trace=False)
+                return self._run_documents(df, path)
 
         with self.trace_step("Load Source", path=str(path)):
             if self.engine_name in ("polars", "duckdb"):
@@ -4073,7 +4135,9 @@ class DataProcessor:
                                             f"extraction.output_schema: {_mirror_exc}"
                                         )
                             try:
-                                from ..engines.llm import extract_file as _extract_file
+                                from ..engines.llm import extract_file as _extract_file, read_nothing as _read_nothing
+                                from ..engines.llm import reader_failures as _reader_failures
+                                from ..engines.llm import unreadable_document as _unreadable
                             except Exception as _imp_err:
                                 logger.error(
                                     f"extraction.provider={_ext_prov} requires lakelogic.engines.llm — {_imp_err}"
@@ -4085,12 +4149,22 @@ class DataProcessor:
                                 _file_errors: list[str] = []
                                 for _fp in file_paths:
                                     try:
-                                        _all_rows.extend(_extract_file(_fp, _ext_cfg))
+                                        _got = self._extract_file_via_spark(
+                                            None, _fp, _ext_cfg, _extract_file, self._get_cloud_storage_options(_fp)
+                                        )
+                                        _all_rows.extend(_got)
+                                        self._reader_failures.extend(_reader_failures(_got))
+                                        if _read_nothing(_got, _ext_cfg):
+                                            self._unreadable_files.append(str(_fp))
                                     except Exception as _fe:
                                         logger.warning(f"extract_file failed for {_fp}: {_fe}")
                                         _file_errors.append(f"{_fp}: {_fe}")
+                                        if isinstance(_fe, ImportError):
+                                            self._reader_failures.append(str(_fe))
+                                        self._unreadable_files.append(str(_fp))
+                                        _all_rows.extend(filter(None, [_unreadable(_fp, _ext_cfg, _fe)]))
                                 self._raise_if_all_files_failed(_ext_prov, file_paths, _file_errors)
-                                df = pl.DataFrame(_all_rows) if _all_rows else pl.DataFrame()
+                                df = pl.DataFrame(_all_rows, infer_schema_length=None) if _all_rows else pl.DataFrame()
                                 self._file_extraction_applied = True
                         elif _scannable:
                             # Lazy: scan each file and concat lazily.
@@ -5032,7 +5106,9 @@ class DataProcessor:
                         _ext_prov = str(getattr(_ext_cfg, "provider", "") or "").lower()
                         if _ext_cfg and _ext_prov in FILE_PROVIDERS and file_paths:
                             try:
-                                from ..engines.llm import extract_file as _extract_file
+                                from ..engines.llm import extract_file as _extract_file, read_nothing as _read_nothing
+                                from ..engines.llm import reader_failures as _reader_failures
+                                from ..engines.llm import unreadable_document as _unreadable
                             except Exception as _imp_err:
                                 logger.error(
                                     f"extraction.provider={_ext_prov} requires lakelogic.engines.llm — {_imp_err}"
@@ -5044,12 +5120,18 @@ class DataProcessor:
                                 _file_errors: list[str] = []
                                 for _fp in file_paths:
                                     try:
-                                        _all_rows.extend(
-                                            self._extract_file_via_spark(spark, _fp, _ext_cfg, _extract_file)
-                                        )
+                                        _got = self._extract_file_via_spark(spark, _fp, _ext_cfg, _extract_file)
+                                        _all_rows.extend(_got)
+                                        self._reader_failures.extend(_reader_failures(_got))
+                                        if _read_nothing(_got, _ext_cfg):
+                                            self._unreadable_files.append(str(_fp))
                                     except Exception as _fe:
                                         logger.warning(f"extract_file failed for {_fp}: {_fe}")
                                         _file_errors.append(f"{_fp}: {_fe}")
+                                        if isinstance(_fe, ImportError):
+                                            self._reader_failures.append(str(_fe))
+                                        self._unreadable_files.append(str(_fp))
+                                        _all_rows.extend(filter(None, [_unreadable(_fp, _ext_cfg, _fe)]))
                                 self._raise_if_all_files_failed(_ext_prov, file_paths, _file_errors)
                                 self._file_extraction_applied = True
                                 if _all_rows:
@@ -5067,7 +5149,7 @@ class DataProcessor:
                                 else:
                                     df = spark.createDataFrame([], schema="value string").limit(0)
                             # Skip the regular tabular reader path below
-                            return self.run(df, source_path=path, reset_trace=False)
+                            return self._run_documents(df, path)
 
                         # Formats and settings Spark has no reader for are read with the
                         # shared readers (driver side) so every engine gives one answer.
@@ -5353,6 +5435,19 @@ class DataProcessor:
                 _shutil.rmtree(_tmp_dir, ignore_errors=True)
         result = self.run(df, source_path=path, reset_trace=False)
 
+        self._clean_up_landing(path)
+        return result
+
+    def _run_documents(self, df: Any, path: Any) -> ValidationResult:
+        """Documents read by a model, or on Spark: the run, then the same landing cleanup a table
+        file gets. They returned before it, so their files always stayed in landing (2026-12-12).
+        ``PipelineRunner`` cleans up itself, AFTER it has committed the rows."""
+        result = self.run(df, source_path=path, reset_trace=False)
+        if not getattr(self, "_landing_entity", None):
+            self._clean_up_landing(path)
+        return result
+
+    def _clean_up_landing(self, path: Any) -> None:
         # ── Post-ingestion cleanup (source-level) ────────────────────────
         # When source.post_ingestion.action is set, clean up landing files
         # after a successful run.  This mirrors PipelineRunner's server-level
@@ -5364,7 +5459,9 @@ class DataProcessor:
             # success. With on_error: move they go to <archive>/<table>/error/ so the next run
             # does not read and reject them again; otherwise they stay in landing (2026-11-18).
             self._move_quarantined_batch_files(_src_cfg, str(path))
-        elif _pi and getattr(_pi, "action", "retain") != "retain":
+        else:
+            self._set_unreadable_files_aside(_src_cfg, str(path))
+        if not getattr(self, "batch_quarantined", None) and _pi and getattr(_pi, "action", "retain") != "retain":
             _action = _pi.action
             _source_path = str(path)
             _archive_path = getattr(_pi, "archive_path", None)
@@ -5380,7 +5477,26 @@ class DataProcessor:
                         f"Pipeline continues (cleanup_is_blocking=false)."
                     )
 
-        return result
+    def _set_unreadable_files_aside(self, source_cfg: Any, source_path: str) -> None:
+        """A standalone run's documents that could not be read: to the error folder, or left in
+        landing (``on_error``). ``PipelineRunner`` does this itself after its commit."""
+        from lakelogic.pipeline import landing_lifecycle as _ll
+
+        if not self._unreadable_files or getattr(self, "_landing_entity", None):
+            return
+        try:
+            src_dict = source_cfg.model_dump() if hasattr(source_cfg, "model_dump") else dict(source_cfg or {})
+            server = getattr(self.contract, "server", None)
+            server_dict = server.model_dump() if hasattr(server, "model_dump") else server
+            _ll.set_unreadable_aside(
+                [str(f["path"]) for f in (self._source_files or []) if f.get("path")],
+                self._unreadable_files,
+                _ll.resolve_policy(src_dict, server_dict, None),
+                entity=self._landing_entity_name(),
+                landing_path=source_path,
+            )
+        except Exception as exc:  # noqa: BLE001 - the rows are already in quarantine
+            logger.warning(f"Could not set the unreadable documents aside: {exc}")
 
     def _move_quarantined_batch_files(self, source_cfg: Any, source_path: str) -> None:
         """Send a quarantined batch's landing files to the error folder (``on_error: move``),
@@ -5434,6 +5550,10 @@ class DataProcessor:
             for f in (self._source_files or [])
             if "path" in f and _Path(f["path"]).exists() and _Path(f["path"]).resolve().parent == src
         ]
+        from lakelogic.pipeline.landing_lifecycle import readable
+
+        _keep = set(readable([str(f) for f in ingested_files], getattr(self, "_unreadable_files", ())))
+        ingested_files = [f for f in ingested_files if str(f) in _keep]
 
         if not ingested_files:
             logger.debug(f"Post-ingestion: no ingested files to clean up in {source_path}")
@@ -6031,6 +6151,31 @@ class DataProcessor:
         candidate = f"{prefix}/{str(path).lstrip('/')}"
         return candidate if candidate != path else None
 
+    #: Formats read one document per file, where a file of another kind is not data.
+    _DOCUMENT_SOURCE_FORMATS = ("pdf", "image", "docx", "pptx")
+
+    def _matching_source_files(self, path: str) -> Optional[List[Dict[str, Any]]]:
+        """The files a source pattern names, as ``[{path, mtime}]``, or None.
+
+        Documents match by KIND, whatever the case: storage is case-sensitive, so ``*.pdf`` missed
+        the ``SCAN.PDF`` a scanner wrote, and one ``*.png`` missed every ``.jpg`` in a folder of
+        photos. ``**/*`` reads every extension of ``source.format``; ``**/*.pdf`` reads that one.
+        A pattern naming part of a file name (``INV-*.pdf``) is used exactly as written.
+        """
+        src_fmt = str(getattr(getattr(self.contract, "source", None), "format", None) or "").lower()
+        folder, _, last = path.replace("\\", "/").rpartition("/")
+        if src_fmt not in self._DOCUMENT_SOURCE_FORMATS or not folder or not re.fullmatch(r"\*(\.\w+)?", last):
+            return self._expand_source_files(path)
+        exts = (last[2:].lower(),) if len(last) > 1 else self._PARTITION_FORMAT_EXTENSIONS[src_fmt]
+        listed = self._expand_source_files(f"{folder}/*") or []
+        kept = [f for f in listed if str(f["path"]).lower().endswith(tuple(f".{e}" for e in exts))]
+        if listed and not kept:
+            logger.warning(
+                f"{len(listed)} file(s) under {folder} but none end in "
+                f"{', '.join('.' + e for e in exts)}. Nothing was loaded."
+            )
+        return kept or None
+
     def _expand_source_files(self, path: str) -> Optional[List[Dict[str, Any]]]:
         """
         Expand file patterns into concrete file paths and mtimes.
@@ -6202,6 +6347,8 @@ class DataProcessor:
         every incremental run (2026-12-07)."""
         src_fmt = getattr(getattr(self.contract, "source", None), "format", None)
         exts = self._PARTITION_FORMAT_EXTENSIONS.get(str(src_fmt).lower()) if src_fmt else None
+        if exts and str(src_fmt).lower() in self._DOCUMENT_SOURCE_FORMATS:
+            exts = (*exts, *(e.upper() for e in exts))  # cameras and scanners write .JPG and .PDF
         return [f"*.{e}" for e in exts] if exts else ["*"]
 
     def _unmatched_partition_files(self, base: str, partition_dirs, patterns: List[str]) -> Optional[str]:
@@ -6388,6 +6535,10 @@ class DataProcessor:
         # File pattern: partition.file_pattern, else the path's own glob, else one derived from
         # source.format. The path's glob must win over the derived one: format `image` derives
         # "*.image", which never matches the ".jpg" files the path names.
+        # A document path ending in a bare "*" names no file type either: the format does.
+        _src_fmt = str(getattr(getattr(self.contract, "source", None), "format", None) or "").lower()
+        if path_glob == "*" and _src_fmt in self._DOCUMENT_SOURCE_FORMATS:
+            path_glob = None
         file_pattern = partition_cfg.file_pattern or path_glob
         file_patterns = [file_pattern] if file_pattern else self._partition_file_globs()
 
@@ -7128,7 +7279,9 @@ class DataProcessor:
         tmp = None
         for p in paths:
             if not self._is_uri_path(str(p)):
-                out.append(str(p))
+                from lakelogic.pipeline.landing_lifecycle import mounted
+
+                out.append(mounted(str(p)))
                 continue
             import fsspec
 
@@ -8299,6 +8452,35 @@ class DataProcessor:
 
             return _non_null_ratio(df, field, self.engine_name)
         except ImportError:
+            return None
+
+    def _rows_failed_by_severity(self, bad_df: Any, bad: Optional[int]) -> Optional[Dict[str, int]]:
+        """Quarantined ROWS per level of the domain's quality standard (``core/quality_standard.py``).
+
+        A row that breaks two High rules is one High row, so this reads each row's own list of
+        errors, not the per-rule counts. None when the rows' errors could not be read: not
+        counted, never zero."""
+        from collections import Counter
+
+        from lakelogic.core.quality_standard import count_rows, rule_name
+
+        if not bad:
+            return count_rows([], {})
+        error_col = getattr(self.adapter, "ERROR_COLUMN", "_lakelogic_errors")
+        try:
+            if bad_df is None or error_col not in bad_df.columns:
+                return None
+            if self.engine_name == "spark" and hasattr(bad_df, "groupBy"):  # pragma: no cover
+                groups = [(tuple(r[error_col] or ()), r["count"]) for r in bad_df.groupBy(error_col).count().collect()]
+            else:
+                lists = bad_df[error_col].to_list() if hasattr(bad_df, "to_dicts") else bad_df[error_col].tolist()
+                if any(isinstance(e, str) for e in lists):
+                    return None
+                groups = list(Counter(tuple(e) if e is not None else () for e in lists).items())
+            severities = {r.name: r.severity for r in self.adapter.get_row_rules()}
+            return count_rows((({rule_name(e) for e in errors}, n) for errors, n in groups if errors), severities)
+        except Exception as exc:  # noqa: BLE001 - a count for a later check never fails a load
+            logger.debug(f"Rows per severity not counted: {exc}")
             return None
 
     def _extract_row_rule_failures(self, bad_df: Any) -> list:

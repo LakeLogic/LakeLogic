@@ -3371,6 +3371,15 @@ def _effective_partition_by(gen: "DataGenerator") -> List[str]:
     return [str(c) for c in (combined.get("partition_by") or [])]
 
 
+def _matches(pattern: str, value: str) -> bool:
+    """Whether ``value`` contains a match, as ``RLIKE`` asks. True when Python cannot read the
+    pattern: that is the contract's problem, not grounds to refuse the value."""
+    try:
+        return re.search(str(pattern), value) is not None
+    except re.error:
+        return True
+
+
 def _fits_field_rules(value: Any, rules: Dict[str, Any]) -> bool:
     """Whether a generated value satisfies the field rules the generator itself honours:
     ``accepted_values``, ``regex_match``, ``min_length`` / ``max_length``, ``min`` / ``max``."""
@@ -3410,6 +3419,17 @@ def _fits_field_rules(value: Any, rules: Dict[str, Any]) -> bool:
 
 _SQL_IDENT = r"`?([A-Za-z_][A-Za-z0-9_]*)`?"
 _SQL_NUM = r"(-?\d+(?:\.\d+)?)"
+_SQL_NUMBER_CAST = re.compile(
+    rf"\b(?:TRY_|SAFE_)?CAST\( ?{_SQL_IDENT} AS (?:DOUBLE(?: PRECISION)?|FLOAT(?:64|8|4)?|REAL|INT(?:EGER|64)?|BIGINT"
+    r"|(?:DECIMAL|NUMERIC|NUMBER)(?: ?\([0-9, ]+\))?) ?\)",
+    re.IGNORECASE,
+)
+#: One column against one pattern: ``ref RLIKE 'p'``, ``ref ~ 'p'``, ``REGEXP_LIKE(ref, 'p')``.
+_SQL_PATTERN = re.compile(
+    rf"{_SQL_IDENT} ?(?:RLIKE|REGEXP|~) ?'((?:[^']|'')*)'"
+    rf"|REGEXP_(?:LIKE|MATCHES|FULL_MATCH|CONTAINS) ?\({_SQL_IDENT} ?, ?r?'((?:[^']|'')*)'\)",
+    re.IGNORECASE,
+)
 _SQL_FLIP = {">=": "<=", ">": "<", "<=": ">=", "<": ">"}
 _SQL_BOUND = {">=": "min", ">": "min_exclusive", "<=": "max", "<": "max_exclusive"}
 
@@ -3517,13 +3537,14 @@ def _sql_rule_constraints(
     Returns ``(constraints, comparisons)``:
 
     * ``constraints`` — ``(column, key, value)`` with key ``accepted_values``, ``min``, ``max``,
-      ``min_exclusive``, ``max_exclusive`` or ``not_null``.
+      ``min_exclusive``, ``max_exclusive``, ``regex_match`` or ``not_null``.
     * ``comparisons`` — ``(smaller, op, larger)`` with op ``<=`` or ``<``, for two-column rules
       such as ``cancelled_at >= requested_at``.
 
     Understood: ``col IS NULL OR <condition>`` guards; ``AND`` of ``col IN (literals)``,
     ``col BETWEEN a AND b``, ``col <op> number`` (either side), ``col <op> col``,
-    ``col IS NOT NULL`` and ``col LIKE '...'``. A column the condition names but no ``IS NULL``
+    ``col IS NOT NULL``, ``col LIKE '...'`` and ``col RLIKE '...'`` (or ``~``, ``REGEXP_LIKE``),
+    a number cast of the column included. A column the condition names but no ``IS NULL``
     guard covers is ``not_null``: SQL evaluates the rule to NULL on a null and the row fails.
     Anything else yields nothing — an unrecognised rule is never guessed at, and a top-level
     ``OR`` of two real conditions is skipped because neither side alone is required.
@@ -3533,6 +3554,9 @@ def _sql_rule_constraints(
     # here, the rule was not understood at all, so VALID rows left a required key empty and a
     # dedup key rule quarantined them (2026-10-20). Only identifiers: string literals use '...'.
     text = re.sub(r'"([A-Za-z_][A-Za-z0-9_]*)"|`([A-Za-z_][A-Za-z0-9_]*)`', lambda m: m.group(1) or m.group(2), text)
+    # A number read out of a text column asks the same as the column itself:
+    # `TRY_CAST(weekly_rent AS DOUBLE) BETWEEN 0 AND 1000`.
+    text = _SQL_NUMBER_CAST.sub(r"\1", text)
     text = re.sub(
         rf"{_SQL_IDENT} BETWEEN {_SQL_NUM} AND {_SQL_NUM}", r"\1 >= \2 AND \1 <= \3", text, flags=re.IGNORECASE
     )
@@ -3564,6 +3588,10 @@ def _sql_rule_constraints(
             referenced.append(m.group(1))
         elif m := re.fullmatch(rf"{_SQL_IDENT} (?:NOT )?I?LIKE '.*'", atom, re.IGNORECASE):
             referenced.append(m.group(1))
+        elif m := _SQL_PATTERN.fullmatch(atom):
+            column, pattern = m.group(1) or m.group(3), m.group(2) if m.group(1) else m.group(4)
+            constraints.append((column, "regex_match", pattern.replace("''", "'")))
+            referenced.append(column)
         elif m := re.fullmatch(rf"{_SQL_IDENT} ?(>=|>|<=|<) ?{_SQL_NUM}", atom):
             constraints.append((m.group(1), _SQL_BOUND[m.group(2)], _sql_number(m.group(3))))
             referenced.append(m.group(1))
@@ -7141,9 +7169,24 @@ class DataGenerator:
         # String — try regex_match first if defined, otherwise semantic generation
         regex_pat = rules.get("regex_match")
         if regex_pat:
+            # A loose pattern (`[^@ ]+@[^@ ]+`) says little about the value: a realistic one that
+            # fits (a real-looking email) is better than letters drawn from the pattern.
+            if "[^" in regex_pat or re.search(r"(?<!\\)\.(?![^\[]*\])", regex_pat):
+                val = self._string_value(name)
+                if _matches(regex_pat, val):
+                    return val
             val = self._generate_from_regex(regex_pat)
             if val:
                 return val
+
+        # A text column held to a number range holds numbers (`TRY_CAST(rent AS DOUBLE) BETWEEN 0 AND 1000`).
+        bounds = [b for b in (min_val, max_val) if b is not None]
+        if bounds and all(isinstance(b, (int, float)) and not isinstance(b, bool) for b in bounds):
+            lo = float(min_val) if min_val is not None else min(0.0, float(max_val) - 1_000.0)
+            hi = float(max_val) if max_val is not None else lo + 1_000.0
+            return (
+                f"{self._rng.uniform(lo, hi):.2f}" if hi - lo > 1 else str(min_val if min_val is not None else max_val)
+            )
 
         val = self._string_value(name)
 
@@ -7644,12 +7687,17 @@ class DataGenerator:
         - ``(a|b|c)`` — alternation groups
         - Literal characters
 
-        Returns ``None`` if the pattern is too complex to handle.
+        Returns ``None`` if the pattern is too complex to handle: a value is returned only when
+        it really matches, so a look-ahead or a back reference is never answered with a wrong one.
         """
-        try:
-            return self._regex_emit(pattern)
-        except (ValueError, IndexError, KeyError):
-            return None
+        for _ in range(20):
+            try:
+                value = self._regex_emit(pattern)
+            except (ValueError, IndexError, KeyError):
+                return None
+            if _matches(pattern, value):
+                return value
+        return None
 
     def _regex_emit(self, pattern: str) -> str:
         """Recursive regex-to-string emitter."""
@@ -7678,7 +7726,7 @@ class DataGenerator:
                     elif pattern[j] == ")":
                         depth -= 1
                     j += 1
-                inner = pattern[i + 1 : j - 1]
+                inner = pattern[i + 1 : j - 1].removeprefix("?:")
                 # Split on top-level pipe
                 options = self._split_alternation(inner)
 
@@ -7691,7 +7739,7 @@ class DataGenerator:
             elif ch == "[":
                 j = i + 1
                 if j < n and pattern[j] == "^":
-                    j += 1  # skip negation (unsupported, treat as normal)
+                    j += 1
                 while j < n and pattern[j] != "]":
                     j += 1
                 class_str = pattern[i + 1 : j]
@@ -7775,9 +7823,9 @@ class DataGenerator:
         """Expand a regex character class like ``A-Z0-9`` into a list of chars."""
         chars: List[str] = []
         i = 0
-        # Strip leading ^ (negation — unsupported, just ignore)
         if class_str.startswith("^"):
-            class_str = class_str[1:]
+            excluded = set(DataGenerator._expand_char_class(class_str[1:])) if class_str[1:] else set()
+            return [c for c in string.ascii_lowercase + string.digits if c not in excluded] or ["-"]
         n = len(class_str)
         while i < n:
             if i + 2 < n and class_str[i + 1] == "-":
@@ -8235,6 +8283,8 @@ class DataGenerator:
                             entry.setdefault("accepted_values", list(value))
                     elif key == "not_null":
                         entry["not_null"] = True
+                    elif key == "regex_match":
+                        entry.setdefault("regex_match", value)
                     else:
                         bound = key.split("_", 1)[0]
                         if key.endswith("_exclusive"):

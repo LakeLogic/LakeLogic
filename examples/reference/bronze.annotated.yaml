@@ -160,7 +160,7 @@ quality:
   row_rules:
     - name: positive_amount
       sql: "amount > 0"
-      severity: error          # error | warning | info
+      severity: high          # critical | high | medium | low
       category: validity       # correctness | completeness | consistency | validity | accuracy | timeliness | uniqueness | integrity
     - name: known_status
       sql: "status IN ('pending','shipped','delivered','returned','cancelled')"

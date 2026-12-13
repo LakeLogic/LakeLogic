@@ -149,3 +149,12 @@ def test_a_sorted_collect_set_sorts_inside_the_aggregate():
     assert "ARRAY_AGG(DISTINCT sku IGNORE NULLS ORDER BY sku)" in distinct
     # Sorting a plain array column still goes through UNNEST.
     assert "UNNEST(arr)" in to_bigquery("SELECT ARRAY_SORT(arr) FROM t")
+
+
+def test_sized_cast_drops_the_size_and_keeps_the_scale():
+    """BigQuery refuses DECIMAL(14, 2) in a CAST (LakeWell gold, 2026-12-11)."""
+    from lakelogic.engines.bigquery_sql import to_bigquery
+
+    out = to_bigquery("SELECT CAST(a AS DECIMAL(14, 2)) AS a, CAST(b AS VARCHAR(10)) AS b")
+    assert "(14" not in out and "(10)" not in out
+    assert "ROUND(SAFE_CAST(a AS NUMERIC), 2)" in out and "SAFE_CAST(b AS STRING)" in out

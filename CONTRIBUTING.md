@@ -335,7 +335,7 @@ Contributors will be:
 ## 📞 Questions?
 
 - **Technical questions**: [GitHub Discussions](https://github.com/lakelogic/LakeLogic/discussions)
-- **Security issues**: security@lakelogic.io
+- **Security issues**: support@lakelogic.io (see [SECURITY.md](SECURITY.md))
 - **Code of Conduct**: conduct@lakelogic.io
 - **General inquiries**: hello@lakelogic.io
 

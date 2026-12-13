@@ -221,6 +221,6 @@ lakelogic export-odcs --contract contracts/customers.yaml                 # → 
 lakelogic export-odcs --contract contracts/customers.yaml -o out.odcs.json  # → JSON file
 ```
 
-The export emits `apiVersion: v3.0.2`, `kind`, `id`, `name`, `version`, `status`, `description`, `team[]` (from owner), a single `schema[]` entry with `properties[]` (LakeLogic `type` → `logicalType`, `required`, `primaryKey`, `classification`/`criticalDataElement` from `pii`/`sensitive`, `partitioned`), `quality[]` (row/dataset rules → ODCS `sql`/`library` quality), and `slaProperties[]` (from `service_levels`).
+The export emits `apiVersion: v3.0.2`, `kind`, `id`, `name`, `version`, `status`, `description`, `team[]` (from owner), a single `schema[]` entry with `properties[]` (LakeLogic `type` → `logicalType`, `required`, `primaryKey`, `classification`/`criticalDataElement` from `pii`/`sensitive`, `partitioned`), `quality[]` (row/dataset rules → ODCS `sql`/`library` quality, each with the rule's `name`, `severity` and `dimension`; `validity` is written as ODCS's `conformity`, and `row_count_between` as the `rowCount` library rule), and `slaProperties[]` (from `service_levels`).
 
 The full LakeLogic execution context (`source`, `materialization`, `tier`, `target_layer`) is written into `customProperties.lakelogic`, so the exported document **round-trips**: re-importing it via `DataContract(**doc)` yields an equivalent, executable LakeLogic contract.

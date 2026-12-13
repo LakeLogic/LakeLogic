@@ -528,7 +528,7 @@ model:
       foreign_key:
         contract: "silver_agents"
         column: "agent_id"
-        severity: "error"
+        severity: "high"
       # Generator samples from PK pool of referenced contract
       # Business value: Referential integrity + synthetic data generation
 
@@ -552,7 +552,7 @@ model:
         - name: "customer_id_positive"
           sql: "customer_id > 0"
           category: "correctness"
-          severity: "error"
+          severity: "high"
           # Business value: Field-specific validation
     
     - name: "email"
@@ -969,8 +969,8 @@ quality:
         name: "customer_id_required"
         category: "completeness"
         description: "Customer ID must be present"
-        severity: "error"
-      # Severity: error (quarantine), warning (log only), info
+        severity: "high"
+      # Severity: critical, high (default), medium, low. A row that breaks any rule is quarantined
     
     # Multiple not-null checks
     - not_null:
@@ -1030,7 +1030,7 @@ quality:
       sql: "email NOT LIKE '%@temp-mail.%' AND email NOT LIKE '%@disposable.%'"
       category: "validity"
       description: "Block disposable email domains"
-      severity: "error"
+      severity: "high"
       # Business value: Business-specific validation
     
     # Post-phase rule (runs AFTER transforms — can reference derived columns)
@@ -1057,7 +1057,7 @@ quality:
         name: "email_unique"
         category: "uniqueness"
         description: "Email addresses must be unique"
-        severity: "error"
+        severity: "high"
     
     # Null ratio threshold
     - null_ratio:

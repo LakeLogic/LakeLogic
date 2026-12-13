@@ -70,7 +70,25 @@ _RUN_LOG_STATUS = {
     # Not every row, but more than half. Same verdict: the run completed and the data did not
     # survive it, so it must not be counted beside a run that produced what it read.
     "mostly_quarantined": "partial",
+    # Documents rejected, but within what the contract allows: a warning, not a failure.
+    "documents_quarantined": "partial",
+    # More documents rejected than the contract allows (``quarantine.documents``).
+    "too_many_documents_rejected": "partial",
 }
+
+
+def rejected_documents_only(processor: Any) -> bool:
+    """Whether the rows a contract rejected are DOCUMENTS that could not be read well enough.
+
+    Documents arrive a few at a time and a blurred one is an ordinary event, so "more rejected than
+    kept" says nothing about the pipeline: one poor photo on its own is 100%. They wait in
+    quarantine by name, and ``quarantine.documents`` says how many fail the run. Not when the reader
+    itself failed: with a
+    wrong key or a model that is down every document looks unreadable, and that must fail the run.
+    """
+    from lakelogic.core.document_quarantine import reads_documents
+
+    return reads_documents(getattr(processor, "contract", None)) and not getattr(processor, "_reader_failures", None)
 
 
 def run_log_status(pipeline_status: str) -> str:
@@ -188,7 +206,7 @@ class PipelineRunSummary:
     #: `partial`, but `has_failures` counted only `failed`, so the notebook did not raise and
     #: the job reported success: on Fabric, Stripe charges quarantined all 1,247,517 rows and
     #: the pipeline said Completed (2026-11-28).
-    QUARANTINE_FAILURES = ("all_rows_quarantined", "mostly_quarantined")
+    QUARANTINE_FAILURES = ("all_rows_quarantined", "mostly_quarantined", "too_many_documents_rejected")
 
     def _failed(self) -> list:
         return [r for r in self.results if r.get("status") in ("failed", *self.QUARANTINE_FAILURES)]
@@ -209,6 +227,9 @@ class PipelineRunSummary:
         for r in fails:
             name = r.get("contract") or r.get("table_name") or "?"
             layer = r.get("layer") or "?"
+            if r.get("status") == "too_many_documents_rejected" and r.get("error"):
+                parts.append(f"{name} [{layer}]: {r['error']}")
+                continue
             if r.get("status") in self.QUARANTINE_FAILURES:
                 parts.append(
                     f"{name} [{layer}]: quarantined {r.get('rows_bad')} row(s) and kept {r.get('rows_good') or 0} "
@@ -1661,6 +1682,7 @@ class LakehousePipeline:
         dry_run: bool,
         partition_filter: Optional[Dict[str, str]] = None,
         case_ref: Optional[str] = None,
+        include_matching: bool = True,
     ):
         """GDPR Right to be Forgotten target masking.
 
@@ -1674,6 +1696,8 @@ class LakehousePipeline:
 
         privacy_events: List[Dict[str, Any]] = []
         outcome = {"tables": 0, "failed": 0}
+        # Looked up BEFORE anything is erased: afterwards the ids that lead to the person are gone.
+        matched = self._find_matched(active_contracts, subject_col, subject_ids) if include_matching else None
 
         partition_msg = ""
         if partition_filter:
@@ -1830,6 +1854,10 @@ class LakehousePipeline:
             from lakelogic.core.privacy_evidence import emit_privacy_action_events
 
             emit_privacy_action_events(self.registry, privacy_events)
+        if matched:
+            self._erase_matched(
+                "gdpr", matched, active_contracts, strategy, salt, dry_run, partition_filter, case_ref, outcome
+            )
         return outcome
 
     def _write_erasure_evidence_row(
@@ -2136,12 +2164,14 @@ class LakehousePipeline:
         dry_run: bool,
         partition_filter: Optional[Dict[str, str]] = None,
         case_ref: Optional[str] = None,
+        include_matching: bool = True,
     ):
         """HIPAA Safe Harbor PHI masking.
 
         ``case_ref`` becomes ``reason`` on each evidence row. Returns ``{"tables": n, "failed": n}``.
         """
         outcome = {"tables": 0, "failed": 0}
+        matched = self._find_matched(active_contracts, patient_col, patient_ids) if include_matching else None
         from lakelogic.core.hipaa import _get_phi_column_names, generate_hipaa_erasure_report
 
         partition_msg = ""
@@ -2293,7 +2323,146 @@ class LakehousePipeline:
                         RemoteObserver().report(report)
                     except Exception:
                         pass
+        if matched:
+            self._erase_matched(
+                "hipaa", matched, active_contracts, strategy, salt, dry_run, partition_filter, case_ref, outcome
+            )
         return outcome
+
+    # ── Erasure, for records that were matched ───────────────────────────────
+
+    def _matching_metadata(self, active_contracts: List[RegistryContract]) -> Optional[Dict[str, Any]]:
+        """Where this domain's matching tables are: beside the run log. None when there is none."""
+        for c in active_contracts:
+            metadata = (c.contract_dict or {}).get("metadata") or {}
+            table = str(metadata.get("run_log_table") or "")
+            backend = str(metadata.get("run_log_backend") or "").lower()
+            if table and "{" not in table and backend in ("", "spark", "delta", "duckdb", "sqlite"):
+                return metadata
+        return None
+
+    def _find_matched(self, active_contracts: List[RegistryContract], column: str, ids: List[Any]):
+        """``(metadata, match -> {record: permanent id})``, or None when no match knows this person.
+
+        Read from the matching tables, which the whole domain shares, so a request handled by one
+        system's pipeline still finds what another system's contract matched."""
+        from lakelogic.core.match_tables import find_records
+
+        metadata = self._matching_metadata(active_contracts)
+        if metadata is None:
+            return None
+        found = find_records(metadata, column, ids, getattr(self, "engine", None))
+        return (metadata, found) if found else None
+
+    def _erase_matched(
+        self, framework, matched, active_contracts, strategy, salt, dry_run, partition_filter, case_ref, outcome
+    ) -> None:
+        """Take a person out of what matching built from them.
+
+        The link table names a record by ``record_source`` and ``record_key``, and the golden record
+        only by the permanent id, so a request for ``resident_id = 42`` matches neither by itself.
+
+        Only the records the request names are erased in the link table. Records of the same person
+        under another key are counted in the log, never erased here: a match is a judgement, and a
+        wrong one must not delete somebody else's data. The golden record is cleared whole, and the
+        next run fills it again from the records that remain.
+        """
+        from lakelogic.core.match_tables import forget_records
+
+        metadata, found = matched
+        execute = self._execute_gdpr_pass if framework == "gdpr" else self._execute_hipaa_pass
+
+        def carry(result) -> None:
+            outcome["tables"] += (result or {}).get("tables", 0)
+            outcome["failed"] += (result or {}).get("failed", 0)
+
+        for match_name, records in found.items():
+            if partition_filter:
+                # The same key can be two people in two partitions, and matching keeps no partition.
+                outcome["failed"] += 1
+                logger.error(
+                    f"Matching '{match_name}': not erased, because the request is limited to one partition of "
+                    f"'{partition_filter['column']}' and matched records do not carry it. Erase without the limit."
+                )
+                continue
+            people = sorted(set(records.values()))
+            others = self._count_others(metadata, match_name, records, people)
+            if others:
+                logger.warning(
+                    f"Matching '{match_name}': {others} other record(s) were matched to the same person and are "
+                    "NOT erased by this request. Make a request for each if it should cover them."
+                )
+            links = [
+                c for c in active_contracts if ((c.contract_dict or {}).get("match") or {}).get("name") == match_name
+            ]
+            id_column = next(
+                (c.contract_dict["match"]["id_column"] for c in links if c.contract_dict["match"].get("id_column")),
+                f"{match_name}_id",
+            )
+
+            def holds_id(c) -> bool:
+                fields = ((c.contract_dict or {}).get("model") or {}).get("fields") or []
+                return any(f.get("name") == id_column for f in fields)
+
+            described = [c for c in active_contracts if c not in links and holds_id(c)]
+            for c in links:
+                for source in sorted({r[0] for r in records}):
+                    keys = [k for s, k in sorted(records) if s == source]
+                    only = {"column": "record_source", "value": source}
+                    carry(execute([c], "record_key", keys, strategy, salt, dry_run, only, case_ref, False))
+            if described:
+                carry(execute(described, id_column, people, strategy, salt, dry_run, None, case_ref, False))
+            if not links:
+                logger.warning(
+                    f"Matching '{match_name}': its contract is not in this run, so its link table and golden record "
+                    "keep this person until they are next built."
+                )
+            try:
+                removed = forget_records(metadata, match_name, list(records), getattr(self, "engine", None), dry_run)
+                status = "completed"
+            except Exception as exc:
+                logger.error(f"Matching '{match_name}': reasons and ids not erased: {type(exc).__name__}")
+                removed, status = {"match_evidence": 0}, "failed"
+                outcome["failed"] += 1
+            for kind, rows in removed.items():
+                if rows or status == "failed":
+                    outcome["tables"] += 1
+                    self._write_match_erasure_evidence(
+                        framework, metadata, kind, match_name, len(records), rows, dry_run, status, case_ref
+                    )
+
+    def _count_others(self, metadata, match_name: str, records, people: List[str]) -> int:
+        from lakelogic.core.match_tables import read_members
+
+        current, _ = read_members(match_name, metadata, getattr(self, "engine", None))
+        return sum(
+            1
+            for r, row in current.items()
+            if row["matched_id"] in people and row["status"] == "present" and r not in records
+        )
+
+    def _write_match_erasure_evidence(
+        self, framework, metadata, kind, match_name, subjects, rows, dry_run, status, reason
+    ) -> None:
+        from datetime import datetime, timezone
+
+        from lakelogic.core.evidence_tables import write_evidence_rows
+        from lakelogic.core.metadata_names import metadata_table_name
+
+        row = {
+            "run_id": self.run_id,
+            "timestamp": datetime.now(timezone.utc),
+            "profile": framework,
+            "dataset": match_name,
+            "table_name": metadata_table_name(kind),
+            "subject_count": subjects,
+            "rows_affected": rows,
+            "reason": reason,
+            "status": "dry_run" if dry_run else status,
+            "domain": metadata.get("domain") or getattr(self.registry, "domain", None),
+            "system": metadata.get("system") or getattr(self.registry, "system", None),
+        }
+        write_evidence_rows("erasure_evidence", [row], metadata, engine_name=getattr(self, "engine", None))
 
     def process_erasure_requests(
         self,
@@ -3019,10 +3188,21 @@ class LakehousePipeline:
           - If cleanup_is_blocking is True, a cleanup failure raises.
         """
         policy = self._landing_policy(c)
-        if policy.action == "retain":
-            return
         landing_path = ((c.contract_dict or {}).get("source") or {}).get("path")
         files = self._landed_files(processor)
+        unreadable = list(getattr(processor, "_unreadable_files", None) or [])
+        if unreadable:
+            landing_lifecycle.set_unreadable_aside(
+                files,
+                unreadable,
+                policy,
+                entity=self._landing_table_name(c),
+                landing_path=landing_path,
+                spark=self.spark,
+            )
+            files = landing_lifecycle.readable(files, unreadable)
+        if policy.action == "retain":
+            return
         if not files:
             logger.debug(f"  No landing files tracked for {c.entity} — skipping post-ingestion cleanup")
             return
@@ -3070,7 +3250,10 @@ class LakehousePipeline:
         files = self._landed_files(processor)
         batch = not getattr(processor, "_validation_started", True)
         if not batch:
-            files = landing_lifecycle.named_in_error(files, str(exc) if exc is not None else "")
+            kept = set(landing_lifecycle.readable(files, getattr(processor, "_unreadable_files", None) or []))
+            named = set(landing_lifecycle.named_in_error(files, str(exc) if exc is not None else ""))
+            # A document nothing could be read from (a model reads after the read stage began).
+            files = [f for f in files if f in named or f not in kept]
         if not files:
             return
         landing_path = ((c.contract_dict or {}).get("source") or {}).get("path")
@@ -3086,6 +3269,31 @@ class LakehousePipeline:
             logger.warning(
                 f"  📂 {c.entity}: the load failed on a file; moved {moved} file(s) ({how}) to the error folder"
             )
+
+    def _too_many_documents(
+        self, c: RegistryContract, layer: str, processor: Any, report: Dict[str, Any], good: Any, bad: Any
+    ) -> Optional[str]:
+        """Why this batch's rejected documents fail the run, or None. Counts the batch's documents
+        into the run report, which is where the next small batch finds them."""
+        from lakelogic.core import document_quarantine as dq
+
+        counted = dq.count_documents(processor.contract, good, bad)
+        if counted is None:
+            return None
+        read, rejected = counted
+        report["documents"] = {"read": read, "rejected": rejected}
+        if not rejected:
+            return None
+        limit = dq.limit_of(processor.contract)
+        earlier = dq.earlier_documents(
+            getattr(processor.contract, "metadata", None),
+            [report.get("dataset"), c.entity],
+            report.get("data_layer") or layer,
+            read,
+            limit,
+            self.engine,
+        )
+        return dq.over_the_limit(read, rejected, limit, earlier)
 
     def _process_single_contract(
         self,
@@ -3297,6 +3505,24 @@ class LakehousePipeline:
                 )
                 _status = "mostly_quarantined"
 
+            _nothing_kept = _status == "all_rows_quarantined"
+            _documents_reason = ""
+            # A batch with nothing rejected is counted too, or good documents go missing from the
+            # earlier ones the next small batch is judged with.
+            if rejected_documents_only(processor) and (rows_good or rows_bad):
+                _documents_reason = self._too_many_documents(c, layer, processor, _report, df_good, df_bad) or ""
+                if _documents_reason:
+                    logger.error(f"{c.entity} [{layer}]: {_documents_reason}")
+                    _status = "too_many_documents_rejected"
+                elif _status in summary.QUARANTINE_FAILURES:
+                    _status = "documents_quarantined"
+            elif _status in summary.QUARANTINE_FAILURES:
+                if getattr(processor, "_reader_failures", None):
+                    logger.error(
+                        f"{c.entity} [{layer}]: the reader failed, so these are not poor documents: "
+                        f"{processor._reader_failures[0]}"
+                    )
+
             _is_empty_run = (is_good_empty or rows_good == 0) and (is_bad_empty or rows_bad == 0 or rows_bad is None)
 
             if _is_empty_run:
@@ -3355,6 +3581,7 @@ class LakehousePipeline:
                 rows_raw=rows_raw,
                 rows_good=rows_good,
                 rows_bad=rows_bad,
+                error=_documents_reason if _status == "too_many_documents_rejected" else "",
                 table_name=_table_name,
                 duration_seconds=round(time.monotonic() - _started, 1),
             )
@@ -3379,7 +3606,7 @@ class LakehousePipeline:
                 # seeing. `partial` is in the DEFAULT emit_on set, so this emits and reads
                 # as not-success on every consumer that already understands the enum.
                 _report["status"] = run_log_status(_status)
-                if _status == "all_rows_quarantined":
+                if _nothing_kept:
                     _report["all_rows_quarantined"] = True
                 # A run that read NOTHING is not the same as a run that processed
                 # everything, but both reported plain "succeeded" — which is how a

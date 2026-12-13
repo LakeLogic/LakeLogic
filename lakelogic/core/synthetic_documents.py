@@ -373,6 +373,8 @@ def generate_documents(
     records = frame.to_dicts()
 
     rng = random.Random(f"{seed}:documents")
+    # `extraction_task: table` fields are the document's item lines, drawn as a ruled table.
+    tables = _table_rows(doc, len(records), seed=seed, rng=random.Random(f"{seed}:tables")) if fmt == "pdf" else []
     names = [f["name"] for f in fields]
     droppable = _required_fields(doc, names)
     n_invalid = int(len(records) * max(0.0, float(invalid_ratio))) if droppable else 0
@@ -390,7 +392,8 @@ def generate_documents(
         # it, whether it can take a label). Built in contract order, against the text so far.
         parts: List[Dict[str, Any]] = []
         so_far = doc_title
-        dates: Dict[str, Any] = {}  # this document's dates, kept in order
+        # This document's dates, kept in order and printed the way round the contract reads them.
+        dates: Dict[str, Any] = {"month_first": (doc.get("extraction") or {}).get("date_order") == "month_first"}
         for field in fields:
             if field["name"] == omitted:
                 continue
@@ -428,12 +431,53 @@ def generate_documents(
             so_far += "\n" + line
         lines = _labelled_lines(doc_title, parts)
         stem = out / f"{prefix}_{seed}_{index:04d}"
-        written.append(
-            _write_image(stem, doc_title, lines, _image_ext(doc))
-            if fmt == "image"
-            else _WRITERS[fmt](stem, doc_title, lines)
-        )
+        if fmt == "image":
+            written.append(_write_image(stem, doc_title, lines, _image_ext(doc)))
+        elif tables:
+            written.append(_write_pdf(stem, doc_title, lines, table=tables[index]))
+        else:
+            written.append(_WRITERS[fmt](stem, doc_title, lines))
     return written
+
+
+#: Item lines drawn in one document's table, fewest and most.
+TABLE_LINES = (1, 4)
+
+
+def _table_rows(doc: Dict[str, Any], documents: int, *, seed: int, rng: random.Random) -> List[List[List[str]]]:
+    """One table per document (heading row first) for its ``extraction_task: table`` fields.
+
+    Without it the header lines were written and the items were not, so every line extracted
+    from a synthetic delivery note had no product and was quarantined (Dataproc, 2026-12-12).
+    Headings are the field names, which is how the reader matches a column to a field."""
+    from lakelogic.core.generator import DataGenerator
+
+    fields = [
+        f
+        for f in (doc.get("model") or {}).get("fields") or []
+        if isinstance(f, dict) and f.get("name") and str(f.get("extraction_task") or "").lower() == "table"
+    ]
+    if not fields or documents < 1:
+        return []
+    skip = ("extraction_task", "extraction_examples")
+    contract = {
+        "version": doc.get("version", "1.0.0"),
+        "info": {"title": "item lines"},
+        "model": {"fields": [{**{k: v for k, v in f.items() if k not in skip}, "required": True} for f in fields]},
+    }
+    counts = [rng.randint(*TABLE_LINES) for _ in range(documents)]
+    items = iter(
+        DataGenerator(yaml.safe_dump(contract), seed=seed).generate(rows=sum(counts), invalid_ratio=0.0).to_dicts()
+    )
+    heading = [str(f["name"]).replace("_", " ").capitalize() for f in fields]
+    return [
+        [heading]
+        + [
+            [_as_text(item.get(f["name"]), str(f.get("type") or "string").lower()) or "" for f in fields]
+            for item in (next(items) for _ in range(count))
+        ]
+        for count in counts
+    ]
 
 
 # ── a document a person can read (2026-11-22) ──────────────────────────────────────────────────
@@ -481,6 +525,8 @@ def _real_dates(text: str, rng: random.Random, state: Optional[Dict[str, Any]] =
         else:
             day = min(last + timedelta(days=rng.randint(365, 7300)), _date(2035, 12, 31))
         state["last"] = day
+        if state.get("month_first") and fmt.startswith("%d") and "%B" not in fmt:
+            fmt = fmt.replace("%d", "%_").replace("%m", "%d").replace("%_", "%m")
         return day.strftime(fmt)
 
     for shape, fmt in _DATE_SHAPES:
@@ -572,7 +618,7 @@ def _labelled_lines(title: str, parts: List[Dict[str, Any]]) -> List[str]:
     return render(choice)
 
 
-def _write_pdf(stem: Path, title: str, lines: List[str]) -> Path:
+def _write_pdf(stem: Path, title: str, lines: List[str], table: Optional[List[List[str]]] = None) -> Path:
     try:
         from reportlab.lib.pagesizes import letter
         from reportlab.pdfgen import canvas
@@ -590,6 +636,13 @@ def _write_pdf(stem: Path, title: str, lines: List[str]) -> Path:
     for line in lines:
         pdf.drawString(72, y, line)
         y -= 20
+    if table:
+        from reportlab.platypus import Table
+
+        grid = Table(table, colWidths=[468 / len(table[0])] * len(table[0]), rowHeights=20)
+        grid.setStyle([("GRID", (0, 0), (-1, -1), 0.5, "black"), ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold")])
+        _, height = grid.wrapOn(pdf, 468, 600)
+        grid.drawOn(pdf, 72, y - height)
     pdf.save()
     return path
 

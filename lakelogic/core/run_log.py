@@ -19,7 +19,10 @@ import datetime
 import json
 import os
 from pathlib import Path
+import random
+import re
 import threading
+from time import sleep
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
@@ -366,6 +369,15 @@ def _resolve_path(raw_path: str, base_path: Optional[Path]) -> Path:
 _SNOWFLAKE_TABLES_READY: set = set()
 _SNOWFLAKE_TABLES_LOCK = threading.Lock()
 
+#: One Spark run log write at a time in this process, and the tries one gets against other jobs.
+_SPARK_RUN_LOG_LOCK = threading.Lock()
+_SPARK_RUN_LOG_ATTEMPTS = 8
+
+
+def _wait_after_conflict(attempt: int) -> None:
+    """Back off longer each time, by a random amount, so two jobs do not collide in step."""
+    sleep(min(8.0, 0.5 * 2**attempt) * (0.5 + random.random()))
+
 
 def _ensure_snowflake_table(cur: Any, table_name: str, cols: Sequence[Tuple[str, str]]) -> None:
     """Create ``table_name`` with ``cols`` and add any it lacks, once per process."""
@@ -472,6 +484,8 @@ def _prepare_table_name(name: str, backend: str) -> str:
 #: * ``row_rule_failures``, ``dataset_rules``, ``schema_drift``, ``source_files``
 #:   — SaaS CSV ingest (``csv_run_log_ingest.py``), rule-failure rollups
 #:   (``operations.py``, ``telemetry/domain/rollups.py``).
+#: * ``rule_failures_by_severity`` — engine: ``core/slo.py`` judges ``slo.quality.by_severity``
+#:   from it. Absent when the run could not count them.
 #: * ``partition_presence``    — SaaS partition-completeness monitor.
 #: * ``counts``                — only count keys with no column (e.g.
 #:   ``pre_transform_added``); the column-backed counts are omitted.
@@ -493,6 +507,7 @@ REPORT_JSON_KEYS: tuple = (
     "source_files",
     "dataset_rules",
     "row_rule_failures",
+    "rule_failures_by_severity",
     "schema_drift",
     "partition_presence",
     "incremental_metadata",
@@ -500,6 +515,7 @@ REPORT_JSON_KEYS: tuple = (
     "pre_transform_filter",
     "all_rows_quarantined",
     "no_source_rows",
+    "documents",
 )
 
 # Count keys that already have a run-log column (see ``_flatten_report``).
@@ -849,6 +865,8 @@ def _write_run_log_table(report: Dict[str, Any], contract, engine_name: Optional
             logger.warning(f"Run log table backend 'spark' unavailable: {exc}")
             return None
 
+        from lakelogic.core.evidence_tables import _is_concurrency_conflict
+
         spark = SparkSession.builder.getOrCreate()
         parts = table_name.split(".")
         if len(parts) == 2:
@@ -944,79 +962,104 @@ def _write_run_log_table(report: Dict[str, Any], contract, engine_name: Optional
             )
             partition_by = [c for c in partition_by if c in record]
 
-        if spark.catalog.tableExists(table_name):
-            try:
-                existing_cols = set(spark.table(table_name).columns)
-                missing_cols = []
-                for col_name, col_type in [
-                    ("pipeline_run_id", "STRING"),
-                    ("start_time", "STRING"),
-                    ("end_time", "STRING"),
-                    ("run_duration_seconds", "DOUBLE"),
-                    ("stage", "STRING"),
-                    ("dataset", "STRING"),
-                    ("domain", "STRING"),
-                    ("system", "STRING"),
-                    ("environment", "STRING"),
-                    ("data_layer", "STRING"),
-                    ("counts_source", "BIGINT"),
-                    ("counts_good", "BIGINT"),
-                    ("counts_total", "BIGINT"),
-                    ("counts_quarantined", "BIGINT"),
-                    ("counts_aggregated", "BIGINT"),
-                    ("counts_dropped", "BIGINT"),
-                    ("counts_deduplicated", "BIGINT"),
-                    ("counts_filtered", "BIGINT"),
-                    ("quarantine_ratio", "DOUBLE"),
-                    ("estimated_cost", "DOUBLE"),
-                    ("cost_currency", "STRING"),
-                    ("cost_confidence", "STRING"),
-                    ("max_source_mtime", "DOUBLE"),
-                    ("max_watermark_value", "STRING"),
-                    ("status", "STRING"),
-                    ("error_message", "STRING"),
-                    ("error_traceback", "STRING"),
-                    ("rejects_reason", "STRING"),
-                    ("lakelogic_version", "STRING"),
-                    ("dlt_state_json", "STRING"),
-                    ("slo_json", "STRING"),
-                ]:
-                    if col_name not in existing_cols:
-                        missing_cols.append(f"{col_name} {col_type}")
-                if missing_cols:
-                    spark.sql(f"ALTER TABLE {table_name} ADD COLUMNS ({', '.join(missing_cols)})")
-            except Exception as exc:
-                logger.warning(f"Failed to align run log table schema for {table_name}: {exc}")
-            if merge_on_run_id:
-                view_name = f"lakelogic_run_log_updates_{uuid4().hex}"
-                df.createOrReplaceTempView(view_name)
+        def _write_once() -> None:
+            if spark.catalog.tableExists(table_name):
                 try:
-                    spark.sql(f"""
-                        MERGE INTO {table_name} AS target
-                        USING {view_name} AS source
-                        ON target.run_id = source.run_id
-                        WHEN MATCHED THEN UPDATE SET *
-                        WHEN NOT MATCHED THEN INSERT *
-                    """)
+                    existing_cols = set(spark.table(table_name).columns)
+                    missing_cols = []
+                    for col_name, col_type in [
+                        ("pipeline_run_id", "STRING"),
+                        ("start_time", "STRING"),
+                        ("end_time", "STRING"),
+                        ("run_duration_seconds", "DOUBLE"),
+                        ("stage", "STRING"),
+                        ("dataset", "STRING"),
+                        ("domain", "STRING"),
+                        ("system", "STRING"),
+                        ("environment", "STRING"),
+                        ("data_layer", "STRING"),
+                        ("counts_source", "BIGINT"),
+                        ("counts_good", "BIGINT"),
+                        ("counts_total", "BIGINT"),
+                        ("counts_quarantined", "BIGINT"),
+                        ("counts_aggregated", "BIGINT"),
+                        ("counts_dropped", "BIGINT"),
+                        ("counts_deduplicated", "BIGINT"),
+                        ("counts_filtered", "BIGINT"),
+                        ("quarantine_ratio", "DOUBLE"),
+                        ("estimated_cost", "DOUBLE"),
+                        ("cost_currency", "STRING"),
+                        ("cost_confidence", "STRING"),
+                        ("max_source_mtime", "DOUBLE"),
+                        ("max_watermark_value", "STRING"),
+                        ("status", "STRING"),
+                        ("error_message", "STRING"),
+                        ("error_traceback", "STRING"),
+                        ("rejects_reason", "STRING"),
+                        ("lakelogic_version", "STRING"),
+                        ("dlt_state_json", "STRING"),
+                        ("slo_json", "STRING"),
+                        ("source_path", "STRING"),
+                        ("report_json", "STRING"),
+                    ]:
+                        if col_name not in existing_cols:
+                            missing_cols.append(f"{col_name} {col_type}")
+                    if missing_cols:
+                        spark.sql(f"ALTER TABLE {table_name} ADD COLUMNS ({', '.join(missing_cols)})")
                 except Exception as exc:
-                    logger.warning(f"Run log merge failed for {table_name}: {exc}")
-                    return None
-                finally:
+                    logger.warning(f"Failed to align run log table schema for {table_name}: {exc}")
+                if merge_on_run_id:
+                    view_name = f"lakelogic_run_log_updates_{uuid4().hex}"
+                    df.createOrReplaceTempView(view_name)
                     try:
-                        spark.catalog.dropTempView(view_name)
-                    except Exception:
-                        pass
+                        spark.sql(f"""
+                            MERGE INTO {table_name} AS target
+                            USING {view_name} AS source
+                            ON target.run_id = source.run_id
+                            WHEN MATCHED THEN UPDATE SET *
+                            WHEN NOT MATCHED THEN INSERT *
+                        """)
+                    finally:
+                        try:
+                            spark.catalog.dropTempView(view_name)
+                        except Exception:
+                            pass
+                else:
+                    # Table already exists — append without re-partitioning
+                    df.write.mode("append").format(table_format).saveAsTable(table_name)
             else:
-                # Table already exists — append without re-partitioning
-                df.write.mode("append").format(table_format).saveAsTable(table_name)
-        else:
-            # First write: apply format + partition spec
-            writer = df.write.mode("overwrite").format(table_format)
-            if partition_by:
-                writer = writer.partitionBy(*partition_by)
-            writer.saveAsTable(table_name)
-            if partition_by:
-                logger.info(f"Created run log table {table_name} partitioned by {partition_by} (format={table_format})")
+                # First write: apply format + partition spec
+                # errorifexists, never overwrite: another system's job may have created the table since
+                # the check above, and replacing it would delete that job's rows. Losing is retried.
+                writer = df.write.mode("errorifexists").format(table_format)
+                if partition_by:
+                    writer = writer.partitionBy(*partition_by)
+                writer.saveAsTable(table_name)
+                if partition_by:
+                    logger.info(
+                        f"Created run log table {table_name} partitioned by {partition_by} (format={table_format})"
+                    )
+
+        # One row per table, and a layer's tables finish together: their writes to this one table
+        # collided and the losers' rows were dropped with a warning (53 of ~137 rows on AWS Glue,
+        # 2026-12-12). Writes in this process take turns; a race with another job is retried.
+        with _SPARK_RUN_LOG_LOCK:
+            for attempt in range(_SPARK_RUN_LOG_ATTEMPTS):
+                try:
+                    _write_once()
+                    break
+                except Exception as exc:
+                    last = attempt == _SPARK_RUN_LOG_ATTEMPTS - 1
+                    if last or not _is_concurrency_conflict(exc):
+                        if not (merge_on_run_id and spark.catalog.tableExists(table_name)):
+                            raise
+                        logger.warning(f"Run log merge failed for {table_name}: {exc}")
+                        return None
+                    _wait_after_conflict(attempt)
+                    try:
+                        spark.catalog.refreshTable(table_name)
+                    except Exception:
+                        pass  # the table may not exist yet: the next attempt decides
         logger.info(f"Wrote run log to Spark table {table_name}")
         return table_name
 
@@ -1110,28 +1153,8 @@ def _write_run_log_table(report: Dict[str, Any], contract, engine_name: Optional
             )
         """)
         try:
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS pipeline_run_id VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS start_time VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS end_time VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS run_duration_seconds DOUBLE")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS stage VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS dataset VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS domain VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS system VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS environment VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS data_layer VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS counts_source BIGINT")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS counts_good BIGINT")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS counts_quarantined BIGINT")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS quarantine_ratio DOUBLE")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS estimated_cost DOUBLE")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS cost_currency VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS cost_confidence VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS max_source_mtime DOUBLE")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS max_watermark_value VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS dlt_state_json VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS slo_json VARCHAR")
-            con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS rejects_reason VARCHAR")
+            for col_name, col_type in _RUN_LOG_TABLE_COLUMNS:
+                con.execute(f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
         except Exception:
             pass
         columns = [
@@ -1238,36 +1261,7 @@ def _write_run_log_table(report: Dict[str, Any], contract, engine_name: Optional
         """)
         try:
             cols = [row[1] for row in con.execute(f"PRAGMA table_info({table_name})").fetchall()]
-            if "pipeline_run_id" not in cols:
-                con.execute(f"ALTER TABLE {table_name} ADD COLUMN pipeline_run_id TEXT")
-            for col_name, col_type in [
-                ("start_time", "TEXT"),
-                ("end_time", "TEXT"),
-                ("run_duration_seconds", "REAL"),
-                ("stage", "TEXT"),
-                ("dataset", "TEXT"),
-                ("domain", "TEXT"),
-                ("system", "TEXT"),
-                ("environment", "TEXT"),
-                ("rejects_reason", "TEXT"),
-                ("data_layer", "TEXT"),
-                ("counts_source", "INTEGER"),
-                ("counts_good", "INTEGER"),
-                ("counts_total", "INTEGER"),
-                ("counts_quarantined", "INTEGER"),
-                ("counts_aggregated", "INTEGER"),
-                ("counts_dropped", "INTEGER"),
-                ("counts_deduplicated", "INTEGER"),
-                ("counts_filtered", "INTEGER"),
-                ("quarantine_ratio", "REAL"),
-                ("estimated_cost", "REAL"),
-                ("cost_currency", "TEXT"),
-                ("cost_confidence", "TEXT"),
-                ("max_source_mtime", "REAL"),
-                ("max_watermark_value", "TEXT"),
-                ("dlt_state_json", "TEXT"),
-                ("slo_json", "TEXT"),
-            ]:
+            for col_name, col_type in _RUN_LOG_TABLE_COLUMNS:
                 if col_name not in cols:
                     con.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}")
         except Exception:
@@ -3036,6 +3030,122 @@ def write_run_log(
 #: Which run-log rows carry a usable watermark. COALESCE: a run logged with no status is not a failure
 #: (``status != 'failed'`` is NULL for it, and such runs were skipped — found 2026-10-07).
 _WM_WHERE = "{key} = ? AND stage != 'no_new_data' AND stage != 'reprocess' AND COALESCE(status, '') != 'failed'"
+
+
+def recent_document_counts(
+    metadata: Dict[str, Any], datasets: Sequence[str], data_layer: Optional[str], limit: int, engine_name=None
+) -> List[Tuple[int, int]]:
+    """``(documents read, documents rejected)`` of the last ``limit`` runs that read any, newest first.
+
+    From ``report_json.documents``, which only a run over documents writes. Empty when there is no
+    run-log TABLE to read (a folder of JSON logs is not searched) or it cannot be read: the caller
+    then judges its own batch alone.
+    """
+    table = (metadata or {}).get("run_log_table")
+    if not table or not datasets or limit < 1:
+        return []
+    backend = (metadata.get("run_log_backend") or ("spark" if engine_name == "spark" else "delta")).lower()
+    marks = ", ".join(["{mark}"] * len(datasets))
+    # LIKE keeps runs of other kinds out of the LIMIT.
+    where = (
+        f"dataset IN ({marks}) AND report_json LIKE '%\"documents\"%' "
+        "AND stage NOT IN ('no_new_data', 'reprocess') AND COALESCE(status, '') != 'failed'"
+    )
+    params: List[Any] = [str(d) for d in datasets]
+    if data_layer:
+        where += " AND data_layer = {mark}"
+        params.append(str(data_layer))
+
+    def query(ref: str, mark: str = "?") -> str:
+        return (
+            f"SELECT report_json FROM {ref} WHERE {where.replace('{mark}', mark)} "
+            f"ORDER BY timestamp DESC LIMIT {int(limit)}"
+        )
+
+    rows: List[Any] = []
+    try:
+        if backend == "spark":
+            from pyspark.sql import SparkSession
+
+            quoted = iter("'" + p.replace("'", "''") + "'" for p in params)
+            sql = re.sub(r"\?", lambda _m: next(quoted), query("@ref@")).replace("@ref@", str(table))
+            rows = [r[0] for r in SparkSession.builder.getOrCreate().sql(sql).collect()]
+        elif backend in ("duckdb", "sqlite"):
+            db = _resolve_path(str(metadata.get("run_log_database") or _mn_db("run_log", backend)), None)
+            if not Path(db).exists():
+                return []
+            ref = _prepare_table_name(table, backend)
+            if backend == "duckdb":
+                import duckdb
+
+                con = duckdb.connect(database=str(db))
+                parts = ref.split(".")
+                if len(parts) >= 2:
+                    ref = f"{_duckdb_schema_ref(con, parts[-2])}.{parts[-1]}"
+            else:
+                import sqlite3
+
+                con = sqlite3.connect(str(db))
+            try:
+                rows = [r[0] for r in con.execute(query(ref), params).fetchall()]
+            finally:
+                con.close()
+        elif backend == "bigquery":
+            from lakelogic.core import bigquery_tables as bqt
+
+            bq = bqt.client(metadata)
+            # One row, so the one-row reader every other lookup uses serves here too.
+            sql = (
+                f"SELECT TO_JSON_STRING(ARRAY_AGG(report_json ORDER BY timestamp DESC LIMIT {int(limit)})) "
+                f"FROM {bqt.quote(table)} WHERE {where.replace('{mark}', '?')}"
+            )
+            row = bqt.fetch_one(bq, sql, params) if bq is not None else None
+            rows = json.loads(row[0] or "[]") if row else []
+        elif backend == "snowflake":
+            conn = _snowflake_log_connection(metadata)
+            if conn is not None:
+                style = str(getattr(conn, "_paramstyle", None) or "pyformat").lower()
+                # A literal % is doubled where %s binds.
+                sql = (
+                    query(str(table))
+                    if style in ("qmark", "numeric")
+                    else query(str(table), "%s").replace("'%\"documents\"%'", "'%%\"documents\"%%'")
+                )
+                cur = conn.cursor()
+                try:
+                    rows = [r[0] for r in cur.execute(sql, params).fetchall()]
+                finally:
+                    cur.close()
+        elif backend == "delta":
+            from deltalake import DeltaTable
+
+            location = _delta_run_log_location(table)
+            options = _build_cloud_opts(location) if _is_cloud_path(location) else None
+            filters = [("dataset", "in", [str(d) for d in datasets])]
+            if data_layer:
+                filters.append(("data_layer", "=", str(data_layer)))
+            log = (
+                DeltaTable(location, storage_options=options)
+                .to_pyarrow_table(columns=["report_json", "timestamp", "stage", "status"], filters=filters)
+                .to_pylist()
+            )
+            log = [
+                r
+                for r in log
+                if '"documents"' in str(r["report_json"])
+                and r["status"] != "failed"
+                and r["stage"] not in ("no_new_data", "reprocess")
+            ]
+            rows = [r["report_json"] for r in sorted(log, key=lambda r: str(r["timestamp"]), reverse=True)[:limit]]
+    except Exception as exc:  # noqa: BLE001 - no history (a first run has no table) is not a failure
+        logger.debug(f"No earlier document counts for {datasets[0]}: {exc}")
+        return []
+    found = []
+    for raw in rows:
+        counted = (json.loads(raw) if isinstance(raw, str) else raw or {}).get("documents") or {}
+        if counted.get("read"):
+            found.append((int(counted["read"]), int(counted.get("rejected") or 0)))
+    return found
 
 
 def get_last_run_watermark(
