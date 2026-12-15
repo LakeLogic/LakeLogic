@@ -6,6 +6,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.14.0] — 2026-12-15
+
+### Added
+
+- **slo**: The source system is checked against its own retention period on a full raw load
+
+### Documentation
+
+- Update changelog for v2.13.0
+
+### Fixed
+
+- **sources**: A database table named with its schema is read
 ## [2.13.0] — 2026-12-15
 
 ### Added
@@ -1536,6 +1549,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
+[2.14.0]: https://github.com/lakelogic/LakeLogic/compare/v2.13.0...v2.14.0
 [2.13.0]: https://github.com/lakelogic/LakeLogic/compare/v2.12.0...v2.13.0
 [2.12.0]: https://github.com/lakelogic/LakeLogic/compare/v2.11.3...v2.12.0
 [2.11.3]: https://github.com/lakelogic/LakeLogic/compare/v2.11.2...v2.11.3
