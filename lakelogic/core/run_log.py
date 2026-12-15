@@ -2336,9 +2336,13 @@ def emit_slo_report(
         headers["X-API-Key"] = api_key
 
     # Group the flat result list by the entity it is about.
-    by_entity: Dict[str, list] = {}
+    # The SOURCE reading of an entity is its own row (tier "source"): merged with the bronze
+    # copy's retention, a source holding old records would read as bronze breaching.
+    by_entity: Dict[Any, list] = {}
     for r in results or []:
-        by_entity.setdefault(getattr(r, "entity", "") or "unknown", []).append(r)
+        name = getattr(r, "entity", "") or "unknown"
+        key = (name, "source") if getattr(r, "layer", None) == "source" else name
+        by_entity.setdefault(key, []).append(r)
 
     # ONE POST PER ENTITY IS THE PIPELINE'S SHAPE; THE LOOP IS WHAT'S NEW.
     # `write_run_log` posts once per invocation, so a dead endpoint costs it one
@@ -2350,11 +2354,22 @@ def emit_slo_report(
     unreachable: Optional[str] = None
     buffered: list = []
     for entity, entity_results in by_entity.items():
+        if isinstance(entity, tuple):
+            entity = entity[0]
         # Shape the sections `_slo_signal_counts` reads: a section counts as
         # CONFIGURED when it carries a threshold or an explicit pass.
         slo_obj: Dict[str, Any] = {}
         for r in entity_results:
             kind = getattr(r, "check_type", "freshness") or "freshness"
+            if getattr(r, "passed", False) is None and getattr(r, "layer", None) == "source":
+                # The source could not be measured, and says why. No `pass`: it is neither.
+                slo_obj[kind] = {
+                    "not_measurable": (getattr(r, "message", "") or "").replace("not measurable: ", ""),
+                    "period": getattr(r, "retention_period", None),
+                    "limit_minutes": getattr(r, "retention_limit_minutes", None),
+                    "source": getattr(r, "retention_source", None),
+                }
+                continue
             if getattr(r, "passed", False) is None:
                 # NOT_SET: no target, so no configured section. Sending `pass: false`
                 # would count as a breach; `pass: true` as a met promise nobody made.
@@ -2388,6 +2403,8 @@ def emit_slo_report(
                     section["source"] = r.retention_source
                 if getattr(r, "retention_evidence", None):
                     section["evidence"] = r.retention_evidence
+                if getattr(r, "layer", None) == "source" and getattr(r, "latest_ts", None):
+                    section["oldest"] = r.latest_ts
             # The run this section's verdict is about, carried to the platform so
             # the correlation survives the trip. `_slo_signal_counts` ignores keys
             # it does not know, so adding these cannot change configured/passing.

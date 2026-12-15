@@ -253,6 +253,10 @@ def _contract_retention(contract_dict: Any) -> Optional[Dict[str, Any]]:
     return {"period": period, "column": str(column) if column else None}
 
 
+class _NoLoadTime(Exception):
+    """The table has no load stamp, so its last load cannot be found."""
+
+
 class SLOCheckResult(BaseModel):
     layer: str
     entity: str
@@ -1683,6 +1687,203 @@ class SLOValidator:
             )
         return out
 
+    def _check_source_retention(self, now: datetime.datetime) -> List[SLOCheckResult]:
+        """Does the SOURCE system hold records longer than its own period?
+
+        The domain's ``retention.source`` says how long the source should keep a record. It is
+        measured on what the source sent in its last FULL load, as landed in bronze: the rows of
+        the newest ``_lakelogic_loaded_at``. One result per bronze contract, ``layer="source"``.
+
+        Not measurable (passed None, SKIPPED, with the reason) when the load is incremental
+        (old untouched records never arrive, so it would read clean), when the clock starts at
+        the end of a relationship (a creation date cannot measure it), when there is no record
+        date (a load stamp says when we copied a row, not how old it is), or when there is no
+        load time to find the last load."""
+        from lakelogic.core.registry import _iso_period_to_minutes
+
+        period = (self.registry.retention or {}).get("source")
+        if not period:
+            return []
+        minutes = _iso_period_to_minutes(period)
+        if not minutes:
+            logger.warning(f"  Retention [source]: could not parse period '{period}' - source not checked.")
+            return []
+
+        storage = self.registry.storage
+        freshness_config = self.registry.slo.freshness
+        layer_slo = freshness_config.get("bronze")
+        out: List[SLOCheckResult] = []
+
+        def unmeasurable(entity: str, reason: str) -> SLOCheckResult:
+            return SLOCheckResult(
+                layer="source",
+                entity=entity,
+                check_type="retention",
+                status=STATUS_SKIPPED,
+                passed=None,
+                severity="warn",
+                message=f"not measurable: {reason}",
+                retention_period=period,
+                retention_limit_minutes=minutes,
+                retention_source="domain",
+            )
+
+        for c in self.registry.get_active_contracts():
+            if c.layer != "bronze":
+                continue
+            entity = c.entity
+            document = getattr(c, "contract_dict", None) or {}
+            source = document.get("source") if isinstance(document, dict) else None
+            load_mode = str((source or {}).get("load_mode") or "full").lower() if isinstance(source, dict) else "full"
+            if load_mode != "full":
+                out.append(unmeasurable(entity, "incremental load"))
+                continue
+            comp = document.get("compliance") if isinstance(document, dict) else None
+            ret = comp.get("retention") if isinstance(comp, dict) else None
+            if isinstance(ret, dict) and str(ret.get("starts") or "").lower() == "relationship_ended":
+                out.append(unmeasurable(entity, "clock starts when the relationship ends"))
+                continue
+            # The date that starts the clock, named with or without a period of its own.
+            named = ret.get("column") if isinstance(ret, dict) else None
+            columns = [
+                col
+                for col in retention_columns(
+                    str(named) if named else None,
+                    list(layer_slo.check_columns) if layer_slo else [],
+                )
+                if not _is_load_stamp(col)
+            ]
+            if not columns:
+                out.append(unmeasurable(entity, "no record date"))
+                continue
+
+            polars_path = resolve_materialization_path(
+                contract=c, registry_storage=storage, layer="bronze", system=self.registry.system, entity=entity
+            )
+            schema_root = storage.bronze_root
+            domain_catalog = getattr(storage, "domain_catalog", None)
+            entity_table = self._entity_table_name(c, "bronze", entity)
+            if schema_root:
+                table = f"{schema_root}.{entity_table}".replace("`", "")
+            elif polars_path:
+                table = to_sql_table_ref(polars_path, "spark")
+            elif domain_catalog:
+                table = f"{domain_catalog}.{entity_table}".replace("`", "")
+            else:
+                continue
+
+            min_ts, used, error = None, None, None
+            for col in columns:
+                try:
+                    min_ts = self._oldest_in_last_load(table, polars_path, col)
+                except _NoLoadTime:
+                    error = "no load time to find the last load"
+                    break
+                except Exception:
+                    continue
+                if min_ts is not None:
+                    used = col
+                    break
+            if error:
+                out.append(unmeasurable(entity, error))
+                continue
+            if min_ts is None:
+                out.append(unmeasurable(entity, "no record date"))
+                continue
+
+            oldest = _coerce_utc(min_ts)
+            age = round((now - oldest).total_seconds() / 60, 1)
+            passed = age <= minutes
+            when = oldest.date().isoformat()
+            out.append(
+                SLOCheckResult(
+                    layer="source",
+                    entity=entity,
+                    check_type="retention",
+                    status=STATUS_OK if passed else STATUS_BREACHED,
+                    passed=passed,
+                    severity="pass" if passed else "fail",
+                    message=(
+                        f"oldest record {when}, within {period}; measured on the rows the source sent"
+                        if passed
+                        else f"holding records older than {period}: oldest {when}; measured on the rows the source sent"
+                    ),
+                    latest_ts=oldest.isoformat(),
+                    retention_period=period,
+                    retention_age_minutes=age,
+                    retention_limit_minutes=minutes,
+                    retention_source="domain",
+                    retention_evidence="record_age",
+                    source_column_used=used,
+                )
+            )
+        return out
+
+    def _oldest_in_last_load(self, table: str, path: Optional[str], column: str):
+        """MIN(column) over the rows of the newest load. Raises _NoLoadTime when the table has
+        no load stamp, so the last load cannot be told apart from older ones."""
+
+        # Either load stamp: lineage writes `_lakelogic_processed_at` by default, some loads
+        # `_lakelogic_loaded_at`. The first present marks the load.
+        def pick(columns) -> str:
+            for name in RETENTION_LOAD_COLUMNS:
+                if name in columns:
+                    return name
+            raise _NoLoadTime()
+
+        cast = f"TRY_CAST({column} AS TIMESTAMP)"
+        if self.spark:
+            stamp = pick(self.spark.table(table).columns)
+            row = self.spark.sql(
+                f"SELECT MIN({cast}) AS m FROM {table} WHERE {stamp} = (SELECT MAX({stamp}) FROM {table})"
+            ).first()
+            return row["m"] if row else None
+        if self._sql_con:
+            cast = (
+                f"SAFE_CAST({column} AS TIMESTAMP)"
+                if self._sql_dialect == "bigquery"
+                else f"TRY_TO_TIMESTAMP(TO_VARCHAR({column}))"
+            )
+            for stamp in RETENTION_LOAD_COLUMNS:
+                try:
+                    res = self._snowflake_fetchone(
+                        f"SELECT MIN({cast}) FROM {table} WHERE {stamp} = (SELECT MAX({stamp}) FROM {table})"
+                    )
+                except Exception as exc:
+                    if stamp in str(exc).lower():
+                        continue
+                    raise
+                return res[0] if res else None
+            raise _NoLoadTime()
+        if self.duckdb_con:
+            for scan in ("delta_scan", "parquet_scan"):
+                try:
+                    cols = [
+                        r[0] for r in self.duckdb_con.execute(f"DESCRIBE SELECT * FROM {scan}('{path}')").fetchall()
+                    ]
+                except Exception:
+                    continue
+                stamp = pick(cols)
+                src = f"{scan}('{path}')"
+                res = self.duckdb_con.execute(
+                    f"SELECT MIN({cast}) FROM {src} WHERE {stamp} = (SELECT MAX({stamp}) FROM {src})"
+                ).fetchone()
+                return res[0] if res else None
+            return None
+        import polars as pl
+
+        opts = self._resolve_storage_opts(path)
+        try:
+            df = _read_delta_local(path, storage_options=opts)
+        except Exception:
+            df = pl.read_parquet(path, storage_options=opts)
+        stamp = pick(df.columns)
+        last = df.filter(pl.col(stamp) == pl.col(stamp).max())
+        try:
+            return last.select(pl.col(column).cast(pl.Datetime, strict=False).min()).item()
+        except Exception:
+            return None
+
     def check_retention(self) -> List[SLOCheckResult]:
         """
         Check that no table contains records older than its layer's retention period.
@@ -1735,6 +1936,7 @@ class SLOValidator:
             retention_by_layer[_layer] = (_iso, _minutes)
 
         results.extend(self._check_match_history(now))
+        results.extend(self._check_source_retention(now))
 
         for reg_contract in self.registry.get_active_contracts():
             layer = reg_contract.layer
