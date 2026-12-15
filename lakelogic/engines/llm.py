@@ -1328,6 +1328,20 @@ def _day_and_month_as_printed(iso: str, order: Optional[str], text: str) -> str:
     return swapped + m.group(4) if swapped in printed and iso[:10] not in printed else iso
 
 
+def _put_dates_in_order(extracted: Dict[str, Any], config: Any, text: str) -> None:
+    """Every date a model read, the document's and each item's, in the contract's ``date_order``.
+    Told the order, a model still read 04/12/2026 as 12 April, at full confidence (2026-12-14)."""
+    order = _date_order(config)
+    dates = {f.name: f.type for f in config.output_schema if str(f.type).lower() in ("date", "timestamp")}
+    listed = extracted.get("line_items")
+    items = [i for i in (listed if isinstance(listed, list) else [listed]) if isinstance(i, dict)]
+    for values in (extracted, *items):
+        for name, kind in dates.items():
+            if isinstance(values.get(name), str):
+                value = _as_document_date(values[name], kind, order)
+                values[name] = _day_and_month_as_printed(value, order, text)
+
+
 #: Internal: the text a document was read to, between ``_extract_document`` and ``extract_file``.
 _READ_TEXT = "_lakelogic_read_text"
 
@@ -1843,7 +1857,7 @@ def _value_on_page(value: Any, text: str) -> bool:
 
 
 def _type_ok(value: Any, ftype: Optional[str]) -> bool:
-    t = (ftype or "string").lower()
+    t = (ftype or "string").lower().split("(")[0].strip()
     text = str(value).strip()
     if t in ("integer", "int", "long", "bigint"):
         return bool(re.fullmatch(r"-?[\d,]+", text))
@@ -2588,6 +2602,9 @@ def extract_rows(
                             value, _date_order(config), str(row.get(config.text_column or "text") or "")
                         )
                 extracted[f.name] = value
+
+    if provider in _PROVIDER_EXTRACT and _date_order(config):
+        _put_dates_in_order(extracted, config, str(row.get(config.text_column or "text") or ""))
 
     # Step 4: Score confidence - each field checked against the document's own text
     source_text = row.get(config.text_column or "text")

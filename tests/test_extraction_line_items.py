@@ -230,3 +230,39 @@ def test_every_item_reaches_the_bronze_output(tmp_path, monkeypatch, engine):
     ]
     assert len([r for r in rows if r["note_no"] == "DN-2"]) == 1
     assert sum(float(r["_lakelogic_llm_cost_usd"]) for r in rows) == pytest.approx(0.02)
+
+
+@pytest.mark.parametrize(
+    "order,answered,kept",
+    [
+        ("day_first", "2026-04-12", "2026-12-04"),  # swapped by the model: put back
+        ("day_first", "2026-12-04", "2026-12-04"),
+        ("day_first", "04/12/2026", "2026-12-04"),
+        ("month_first", "2026-12-04", "2026-04-12"),
+        (None, "2026-04-12", "2026-04-12"),  # no order said: nothing to correct it with
+    ],
+)
+def test_a_document_with_items_keeps_its_dates_the_way_round_the_contract_says(order, answered, kept):
+    """A delivery date swapped at full confidence on an invoice read with its lines (2026-12-14)."""
+    config = ExtractionConfig(
+        provider="bedrock",
+        model="m",
+        text_column="text",
+        **({"date_order": order} if order else {}),
+        line_items={"fields": ["sku", "due"], "number_column": "item_number"},
+        output_schema=[
+            {"name": "invoice_date", "type": "date"},
+            {"name": "sku", "type": "string"},
+            {"name": "due", "type": "date"},
+        ],
+    )
+    answer = {"invoice_date": answered, "line_items": [{"sku": "A1", "due": answered}, {"sku": "B2", "due": None}]}
+    rows = llm.extract_rows({"text": "Date 04/12/2026 A1 B2"}, config, call=_call(answer))
+    assert [(r["invoice_date"], r["due"]) for r in rows] == [(kept, kept), (kept, None)]
+
+
+def test_a_sized_decimal_is_checked_as_a_number():
+    from lakelogic.engines.llm import _type_ok
+
+    assert _type_ok("1,250.00", "decimal(18,2)")
+    assert not _type_ok("see attached", "decimal(18,2)")
