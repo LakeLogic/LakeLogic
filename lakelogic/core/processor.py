@@ -801,6 +801,17 @@ def _refuse_count(name: str, value):
     raise ValueError(f"source.options.{name} must be a whole number of rows or slices, not {value!r}")
 
 
+def _quote_table_name(name: str) -> str:
+    """Quote each part of ``schema.table`` (or ``db.schema.table``) on its own.
+
+    Quoted whole, ``"housing.tenancies"`` names one table whose name holds a dot, and
+    PostgreSQL answers "relation does not exist". A part already quoted is kept as written."""
+    parts = [p.strip() for p in str(name).split(".")] if '"' not in str(name) else [str(name)]
+    if len(parts) == 1 and '"' in parts[0]:
+        return parts[0]
+    return ".".join(f'"{p}"' for p in parts)
+
+
 def _sqlalchemy_uri_to_jdbc(uri: str) -> dict:
     """Translate a SQLAlchemy connection URI into Spark JDBC parameters.
 
@@ -9178,7 +9189,7 @@ class DataProcessor:
         if custom_query:
             query = f"SELECT {columns} FROM ({custom_query}) AS _lakelogic_src"
         else:
-            query = f'SELECT {columns} FROM "{dataset}"'
+            query = f"SELECT {columns} FROM {_quote_table_name(dataset)}"
 
         load_mode = getattr(self.contract.source, "load_mode", "full")
         watermark_field = getattr(self.contract.source, "watermark_field", None)
