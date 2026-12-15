@@ -65,8 +65,7 @@ def _batch(spark, rows):  # noqa: F811
     # As schema alignment hands it over: the SCD2 control columns present, all NULL.
     return spark.createDataFrame(
         rows,
-        "customer_id string, credit_limit double, effective_from timestamp, effective_to timestamp, "
-        "is_current boolean",
+        "customer_id string, credit_limit double, effective_from timestamp, effective_to timestamp, is_current boolean",
     )
 
 
@@ -85,8 +84,11 @@ def test_null_effective_from_falls_back_to_now_and_versions_stay_ordered(spark):
         .where("customer_id = 'C003'")
         .orderBy("version_number")
         .selectExpr(
-            "credit_limit", "is_current", "version_number",
-            "CAST(effective_from AS STRING) AS ef", "CAST(effective_to AS STRING) AS et",
+            "credit_limit",
+            "is_current",
+            "version_number",
+            "CAST(effective_from AS STRING) AS ef",
+            "CAST(effective_to AS STRING) AS et",
         )
         .collect()
     )

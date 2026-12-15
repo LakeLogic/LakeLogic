@@ -125,7 +125,7 @@ def test_from_json_ddl_and_lateral_view_posexplode(engine):
 
 def test_from_json_structure_and_outer_explode_translation():
     t = spark_to_duckdb("SELECT FROM_JSON(j, 'array<struct<a:string,b:int>>') AS x FROM t")
-    assert "json_valid" in t.lower() and "[{\"a\": " in t
+    assert "json_valid" in t.lower() and '[{"a": ' in t
     t = spark_to_duckdb("SELECT e.c FROM t LATERAL VIEW OUTER EXPLODE(t.arr) e AS c")
     assert "LEFT JOIN" in t and 'AS "e" ON TRUE' in t
 

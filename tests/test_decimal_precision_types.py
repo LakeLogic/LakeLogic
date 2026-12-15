@@ -84,7 +84,10 @@ def test_generator_makes_exact_decimals():
 
     from lakelogic.core.generator import DataGenerator
 
-    doc = {"version": "1.0.0", "info": {"table_name": "t"},
-           "model": {"fields": [{"name": "id", "type": "string"}, {"name": "amt", "type": "decimal(10,2)"}]}}
+    doc = {
+        "version": "1.0.0",
+        "info": {"table_name": "t"},
+        "model": {"fields": [{"name": "id", "type": "string"}, {"name": "amt", "type": "decimal(10,2)"}]},
+    }
     df = DataGenerator.generate_related({"t": yaml.safe_dump(doc)}, rows=5, seed=1, output_format="polars")["t"]
     assert str(df.schema["amt"]).startswith("Decimal")

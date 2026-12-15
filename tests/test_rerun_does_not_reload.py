@@ -48,7 +48,9 @@ def test_delta_run_log_catalog_name_reads_back_where_it_was_written(tmp_path: Pa
     assert written and Path(written, "_delta_log").is_dir()
     assert Path(written) == tmp_path / "tables" / "acme_dev" / "lakelogic" / "lakelogic_run_log"
     assert (
-        get_last_run_watermark(contract, "bronze_x", "bronze", engine_name="polars", dataset="bronze_x", data_layer="bronze")
+        get_last_run_watermark(
+            contract, "bronze_x", "bronze", engine_name="polars", dataset="bronze_x", data_layer="bronze"
+        )
         == 1765324800.0
     )
 
@@ -70,7 +72,9 @@ def test_incremental_table_source_with_catalog_target_reads_only_new_rows(tmp_pa
     bronze = root / "cat" / "bronze" / "bronze_x"
     write_deltalake(
         str(bronze),
-        pl.DataFrame({"id": ["1", "2"], "_lakelogic_processed_at": ["2026-12-01T00:00:00", "2026-12-01T00:00:00"]}).to_arrow(),
+        pl.DataFrame(
+            {"id": ["1", "2"], "_lakelogic_processed_at": ["2026-12-01T00:00:00", "2026-12-01T00:00:00"]}
+        ).to_arrow(),
     )
     contract = {
         "version": "1.0.0",
@@ -210,13 +214,20 @@ def test_spark_silver_in_another_schema_reads_only_new_bronze_rows(spark, tmp_pa
         spark.sql(f"CREATE SCHEMA IF NOT EXISTS {schema}")
     spark.sql("DROP TABLE IF EXISTS rr_bronze.bronze_x")
     spark.sql("DROP TABLE IF EXISTS rr_silver.silver_x")
-    spark.createDataFrame([("1", datetime(2026, 12, 1)), ("2", datetime(2026, 12, 1))], "id string, _lakelogic_processed_at timestamp").write.format("delta").saveAsTable("rr_bronze.bronze_x")
+    spark.createDataFrame(
+        [("1", datetime(2026, 12, 1)), ("2", datetime(2026, 12, 1))], "id string, _lakelogic_processed_at timestamp"
+    ).write.format("delta").saveAsTable("rr_bronze.bronze_x")
     contract = {
         "version": "1.0.0",
         "info": {"title": "silver_x", "table_name": "silver_x"},
         "dataset": "silver_x",
         "model": {"fields": [{"name": "id", "type": "string"}]},
-        "source": {"type": "table", "path": "table:rr_bronze.bronze_x", "load_mode": "incremental", "watermark_field": "_lakelogic_processed_at"},
+        "source": {
+            "type": "table",
+            "path": "table:rr_bronze.bronze_x",
+            "load_mode": "incremental",
+            "watermark_field": "_lakelogic_processed_at",
+        },
         "materialization": {"strategy": "append", "format": "delta", "target_path": "table:rr_silver.silver_x"},
         "lineage": {"enabled": True},
         "metadata": {"run_log_dir": (tmp_path / "runs").as_posix()},
@@ -230,6 +241,8 @@ def test_spark_silver_in_another_schema_reads_only_new_bronze_rows(spark, tmp_pa
     p.materialize(r.good, r.bad)
 
     time.sleep(2)
-    spark.createDataFrame([("3", datetime.now())], "id string, _lakelogic_processed_at timestamp").write.format("delta").mode("append").saveAsTable("rr_bronze.bronze_x")
+    spark.createDataFrame([("3", datetime.now())], "id string, _lakelogic_processed_at timestamp").write.format(
+        "delta"
+    ).mode("append").saveAsTable("rr_bronze.bronze_x")
     r2 = DataProcessor(contract=str(path), engine="spark").run_source()
     assert sorted(row["id"] for row in r2.good.collect()) == ["3"]

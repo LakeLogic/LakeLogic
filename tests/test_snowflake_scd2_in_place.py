@@ -81,7 +81,12 @@ def _load(conn, rows, now=NOW):
     conn.con.execute("CREATE OR REPLACE TABLE SRC (CUSTOMER_ID VARCHAR, CREDIT_LIMIT DOUBLE, IS_ACTIVE BOOLEAN)")
     conn.con.executemany("INSERT INTO SRC VALUES (?, ?, ?)", rows)
     return _adapter().write_in_place(
-        conn, "SELECT * FROM SRC", "DIM", "scd2", merge_keys=["customer_id"], columns=COLS,
+        conn,
+        "SELECT * FROM SRC",
+        "DIM",
+        "scd2",
+        merge_keys=["customer_id"],
+        columns=COLS,
         scd2={**CFG, "default_effective_from": now},
     )
 
@@ -125,8 +130,13 @@ def test_control_columns_arriving_as_nulls_are_owned_by_the_writer():
         "NULL::TIMESTAMP AS EFFECTIVE_FROM, NULL::BOOLEAN AS IS_CURRENT"
     )
     _adapter().write_in_place(
-        conn, "SELECT * FROM SRC2", "DIM", "scd2", merge_keys=["customer_id"],
-        columns=COLS + [("EFFECTIVE_FROM", "TIMESTAMP_NTZ"), ("IS_CURRENT", "BOOLEAN")], scd2=CFG,
+        conn,
+        "SELECT * FROM SRC2",
+        "DIM",
+        "scd2",
+        merge_keys=["customer_id"],
+        columns=COLS + [("EFFECTIVE_FROM", "TIMESTAMP_NTZ"), ("IS_CURRENT", "BOOLEAN")],
+        scd2=CFG,
     )
     (row,) = _dim(conn)
     assert row[2] is True and row[3] == 1 and row[4].startswith("1900-01-01")

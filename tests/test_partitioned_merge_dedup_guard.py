@@ -47,13 +47,14 @@ def _load(tmp_path, engine, partitioned, name, rows):
 @pytest.mark.parametrize("engine", ["polars", "duckdb"])
 @pytest.mark.parametrize("partitioned", [True, False])
 def test_repeated_keys_are_dropped_on_first_and_later_writes(tmp_path, engine, partitioned):
-    first = _load(
-        tmp_path, engine, partitioned, "a.csv", "T1,1,2026-12-01\nT1,2,2026-12-01\nT2,3,2026-12-01\n"
-    )
+    first = _load(tmp_path, engine, partitioned, "a.csv", "T1,1,2026-12-01\nT1,2,2026-12-01\nT2,3,2026-12-01\n")
     assert first == [("T1", 2.0), ("T2", 3.0)]
     # T2 repeated, and T3 repeated across two partitions.
     second = _load(
-        tmp_path, engine, partitioned, "b.csv",
+        tmp_path,
+        engine,
+        partitioned,
+        "b.csv",
         "T2,4,2026-12-01\nT2,5,2026-12-01\nT3,6,2026-12-01\nT3,7,2026-12-02\n",
     )
     assert second == [("T1", 2.0), ("T2", 5.0), ("T3", 7.0)]
