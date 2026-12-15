@@ -28,6 +28,20 @@ def _parts(table: str, n: int, shape: str) -> List[str]:
     return parts
 
 
+def group_by_expression(tree: Any) -> None:
+    """Athena and SQL Server do not know a select alias in GROUP BY: name the expression itself."""
+    from sqlglot import exp
+
+    for select in tree.find_all(exp.Select):
+        group = select.args.get("group")
+        if group is None:
+            continue
+        named = {s.alias: s.this for s in select.expressions if isinstance(s, exp.Alias)}
+        for e in list(group.expressions):
+            if isinstance(e, exp.Column) and not e.table and e.name in named:
+                e.replace(named[e.name].copy())
+
+
 class _Translated(SqlExecutor):
     """Queries arrive in DuckDB's words. ``verbatim`` holds the pieces only this platform can say."""
 
@@ -43,20 +57,10 @@ class _Translated(SqlExecutor):
         return name
 
     def translate(self, sql: str) -> str:
-        from sqlglot import exp
-
         from lakelogic.core.pattern_sql import read_rule
 
         tree = read_rule(sql)
-        # Athena does not know a select alias in GROUP BY: name the expression itself.
-        for select in tree.find_all(exp.Select):
-            group = select.args.get("group")
-            if group is None:
-                continue
-            named = {s.alias: s.this for s in select.expressions if isinstance(s, exp.Alias)}
-            for e in list(group.expressions):
-                if isinstance(e, exp.Column) and not e.table and e.name in named:
-                    e.replace(named[e.name].copy())
+        group_by_expression(tree)
         out = tree.sql(dialect=self.dialect)
         for name, raw in self._raw.items():
             out = re.sub(rf"[`\"]?\b{name}\b[`\"]?", lambda _m, raw=raw: raw, out)

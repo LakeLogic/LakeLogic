@@ -189,7 +189,10 @@ def detect_sensitive_columns(
 # ─────────────────────────────────────────────────────────────────────────────
 
 _COMPLEX_RE = re.compile(
-    r"^(struct|array|map|list|variant|object|json|geography|geometry|binary|blob|bytea|varbinary)", re.I
+    r"^(struct|array|map|list|variant|object|json|geography|geometry|binary|blob|bytea|varbinary"
+    # PostgreSQL's own: shapes, documents and search words have no lowest or highest value.
+    r"|xml|point|line$|lseg|box$|path$|polygon|circle|tsvector|tsquery|hstore|vector|hierarchyid)",
+    re.I,
 )
 _STRING_RE = re.compile(r"(char|string|text|varchar|utf8|uuid|enum)", re.I)
 _TEMPORAL_RE = re.compile(r"^(timestamp|datetime|date|time)", re.I)
@@ -203,7 +206,7 @@ def _type_class(type_name: Optional[str]) -> str:
         return "string"
     if _TEMPORAL_RE.search(t):
         return "temporal"
-    if re.search(r"bool", t, re.I):
+    if re.search(r"bool|^bit\b", t, re.I):
         return "boolean"
     return "orderable"
 
@@ -240,6 +243,7 @@ DIALECTS: Dict[str, _Dialect] = {
     # Written in DuckDB's words and translated by their executors (``core/cloud_sql.py``).
     "bigquery": _Dialect("bigquery", _dq, "APPROX_COUNT_DISTINCT({c})", "LENGTH(CAST({c} AS VARCHAR))"),
     "athena": _Dialect("athena", _dq, "APPROX_COUNT_DISTINCT({c})", "LENGTH(CAST({c} AS VARCHAR))"),
+    "sqlserver_sql": _Dialect("sqlserver_sql", _dq, "APPROX_COUNT_DISTINCT({c})", "LENGTH(CAST({c} AS VARCHAR))"),
     "tsql": _Dialect("tsql", _sq, "APPROX_COUNT_DISTINCT({c})", "LEN(CAST({c} AS NVARCHAR(MAX)))"),
 }
 _DIALECT_ALIASES = {
@@ -307,7 +311,9 @@ def build_profile_sql(
             continue
         if "distinct" in want:
             add("nd", d.approx_distinct.format(c=c) if d.approx_distinct else f"COUNT(DISTINCT {c})")
-        if "minmax" in want and name not in sens and (tc != "boolean" or d.bool_minmax):
+        # PostgreSQL before 18 has no lowest or highest uuid, and it would say nothing anyway.
+        has_range = (tc != "boolean" or d.bool_minmax) and not (d.name == "postgres" and typ.lower() == "uuid")
+        if "minmax" in want and name not in sens and has_range:
             add("mn", f"MIN({c})")
             add("mx", f"MAX({c})")
         if "length" in want and tc == "string":

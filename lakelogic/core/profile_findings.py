@@ -68,6 +68,12 @@ ORDERED_PAIRS: Tuple[Tuple[str, str], ...] = (
 
 _TS_SUFFIX = re.compile(r"_(at|time|ts|timestamp|date|datetime|on)$", re.I)
 _TEXT_TYPES = ("CHAR", "STRING", "TEXT", "VARCHAR", "UUID", "JSON")
+#: Types no engine can count the different values of: one such column must not stop the others.
+_NO_DISTINCT = re.compile(
+    r"^(json$|xml|point|line$|lseg|box$|path$|polygon|circle|geography|geometry|hierarchyid|vector)", re.I
+)
+#: Files and other raw bytes: their number of distinct values means something, the bytes themselves do not.
+_BYTES = re.compile(r"^(bytea|binary|varbinary|blob|image)", re.I)
 
 
 #: Identifier-like names: an id needs a key or relationship check, never a list of allowed values.
@@ -130,7 +136,7 @@ def is_system_column(name: str) -> bool:
 
 def is_text_type(type_name: Optional[str]) -> bool:
     t = str(type_name or "").upper()
-    return any(k in t for k in _TEXT_TYPES)
+    return any(k in t for k in _TEXT_TYPES) and not t.endswith("[]")
 
 
 def is_temporal_type(type_name: Optional[str]) -> bool:
@@ -421,13 +427,15 @@ def run_checks(rel: Relation, entity: str, doc: Dict[str, Any], rules: Optional[
             out["errors"].append({"check": label, "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
             return None
 
-    distincts = guard("exact distinct counts", lambda: exact_distincts(rel, names)) or {}
+    countable = [c["name"] for c in cols if not _NO_DISTINCT.match(str(c.get("type") or ""))]
+    distincts = guard("exact distinct counts", lambda: exact_distincts(rel, countable)) or {}
     for c in cols:
         c["system"] = is_system_column(c["name"])
         if c["name"] in distincts:
             c["distinct_exact"] = distincts[c["name"]]
         d = distincts.get(c["name"])
-        if d is not None and 0 < d <= FREQUENCY_MAX_DISTINCT and not c["system"]:
+        listed = not c["system"] and not _BYTES.match(str(c.get("type") or ""))
+        if d is not None and 0 < d <= FREQUENCY_MAX_DISTINCT and listed:
             pairs = guard(f"frequencies of {c['name']}", lambda n=c["name"]: frequencies(rel, n))
             if pairs is not None:
                 shown, hidden = visible_values(pairs, sensitive=bool(c.get("sensitive")))

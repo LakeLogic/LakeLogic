@@ -195,7 +195,16 @@ def sample_sql(
         if dialect == "snowflake":
             # Snowflake has no PERCENT keyword: the number IS the percentage.
             return (f"SELECT * FROM {from_sql} SAMPLE BERNOULLI ({p}) SEED (42)", f"{p:g}% at random{why}")
-        if dialect in ("bigquery", "athena"):
+        if dialect == "sqlserver_sql":
+            # RAND() is one number for the whole query here. NEWID() is one for each row, but only for
+            # sure when a column is read beside it.
+            plain = [
+                n for n, t in schema if re.match(r"(big|small|tiny)?int|decimal|date|timestamp|varchar|char|uuid", t)
+            ]
+            beside = "".join(f", {quote(n)}" for n in plain[:1])
+            pick = f"ABS(CAST(CHECKSUM(NEWID(){beside}) AS BIGINT)) % 100000"
+            return (f"SELECT * FROM {from_sql} WHERE {pick} < {p * 1000:g}", f"{p:g}% at random{why}")
+        if dialect in ("bigquery", "athena", "postgres"):
             # Row by row: their own sampling takes whole blocks, which on a small table is all or nothing.
             return (f"SELECT * FROM {from_sql} WHERE RANDOM() < {p / 100:g}", f"{p:g}% at random{why}")
         return (f"SELECT * FROM {from_sql} TABLESAMPLE ({p} PERCENT) REPEATABLE (42)", f"{p:g}% at random{why}")
@@ -214,7 +223,9 @@ def sample_sql(
     if dialect == "snowflake":
         # Snowflake refuses a seed on a fixed-size sample.
         return (f"SELECT * FROM {from_sql} SAMPLE ({n} ROWS)", f"{n:,} random rows{why}")
-    if dialect in ("bigquery", "athena"):
+    if dialect == "sqlserver_sql":
+        return (f"SELECT * FROM {from_sql} ORDER BY NEWID() LIMIT {n}", f"{n:,} random rows{why}")
+    if dialect in ("bigquery", "athena", "postgres"):
         return (f"SELECT * FROM {from_sql} ORDER BY RANDOM() LIMIT {n}", f"{n:,} random rows{why}")
     return (f"SELECT * FROM {from_sql} TABLESAMPLE ({n} ROWS) REPEATABLE (42)", f"{n:,} random rows{why}")
 
