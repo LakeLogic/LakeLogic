@@ -2771,6 +2771,30 @@ def build_observatory_payload(
     return payload
 
 
+#: A local run that has no endpoint to send to: with this set, each run also writes the payload the
+#: live send would post (`build_observatory_payload`) as `<dir>/ingest_<run_id>.json`, for a caller
+#: that ingests it itself (LakeLogic's own demo refresh). Unset = nothing written.
+LOCAL_RUN_LOG_DIR_ENV = "LAKELOGIC_RUN_LOG_DIR"
+
+
+def _write_local_ingest_file(report: Dict[str, Any], contract: Any) -> Optional[str]:
+    """Write the ingest payload for one run when LAKELOGIC_RUN_LOG_DIR is set. Never raises."""
+    folder = os.environ.get(LOCAL_RUN_LOG_DIR_ENV, "").strip()
+    if not folder:
+        return None
+    try:
+        status = str(report.get("status", "unknown")).lower()
+        status = {"succeeded": "success", "succeed": "success"}.get(status, status)
+        payload = build_observatory_payload(report, contract, status, {})
+        target = Path(folder) / f"ingest_{report.get('run_id', 'unknown')}.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(plain_value(payload), default=str), encoding="utf-8")
+        return str(target)
+    except Exception as exc:  # telemetry must never break a run
+        logger.warning(f"Could not write the local ingest file: {exc}")
+        return None
+
+
 def write_run_log(
     report: Dict[str, Any],
     contract,
@@ -2794,6 +2818,8 @@ def write_run_log(
     """
     if not report or not contract:
         return None
+
+    _write_local_ingest_file(report, contract)
 
     metadata = contract.metadata or {}
     path_value = metadata.get("run_log_path")
@@ -3047,6 +3073,8 @@ def write_run_log(
 #: Which run-log rows carry a usable watermark. COALESCE: a run logged with no status is not a failure
 #: (``status != 'failed'`` is NULL for it, and such runs were skipped — found 2026-10-07).
 _WM_WHERE = "{key} = ? AND stage != 'no_new_data' AND stage != 'reprocess' AND COALESCE(status, '') != 'failed'"
+# A watermark of 0 is an unreported file time (1970-01-01), never a real one: skip those rows.
+_WM_POSITIVE = " AND max_source_mtime > 0"
 
 
 def recent_document_counts(
@@ -3235,7 +3263,7 @@ def get_last_run_watermark(
                     where += " AND data_layer = ?"
                     params.append(data_layer)
             res = con.execute(
-                f"SELECT max(max_source_mtime) FROM {full_table} WHERE {where}",
+                f"SELECT max(max_source_mtime) FROM {full_table} WHERE {where}{_WM_POSITIVE}",
                 params,
             ).fetchone()
             return res[0] if res and res[0] is not None else None
@@ -3273,7 +3301,7 @@ def get_last_run_watermark(
                     where += " AND data_layer = ?"
                     params = (contract_title, data_layer)
             cursor = con.execute(
-                f"SELECT max(max_source_mtime) FROM {table_name} WHERE {where}",
+                f"SELECT max(max_source_mtime) FROM {table_name} WHERE {where}{_WM_POSITIVE}",
                 params,
             )
             res = cursor.fetchone()

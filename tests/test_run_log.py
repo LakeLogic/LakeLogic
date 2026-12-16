@@ -1277,3 +1277,31 @@ def test_attribution_is_capped_and_says_when_it_truncated(monkeypatch, tmp_path:
 
     assert len(payload["metadata"]["row_rule_failures"]) == 50
     assert payload["metadata"]["row_rule_failures_truncated"] is True
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "duckdb"])
+def test_zero_watermark_rows_are_not_a_watermark(tmp_path: Path, monkeypatch, backend):
+    """Older Core stored 0.0 when S3 reported no file time it read; that row sent the next
+    incremental run back to 1970 (Glue, 2026-12-15). A 0 row must not count."""
+    monkeypatch.chdir(tmp_path)
+    contract = _make_contract(
+        tmp_path,
+        {
+            "run_log_table": "analytics.run_logs",
+            "run_log_backend": backend,
+            "run_log_database": f"db/run_logs.{backend}",
+        },
+    )
+    zero = _sample_report(run_id=f"{backend}-zero")
+    zero["max_source_mtime"] = 0.0
+    write_run_log(zero, contract, engine_name="polars", run_log_mode="table")
+    wm = lambda: get_last_run_watermark(contract, "orders_contract", "silver", dataset="orders", data_layer="silver")  # noqa: E731
+    assert wm() is None
+
+    real = _sample_report(run_id=f"{backend}-real")
+    real["max_source_mtime"] = 1765843200.0
+    write_run_log(real, contract, engine_name="polars", run_log_mode="table")
+    assert wm() == 1765843200.0

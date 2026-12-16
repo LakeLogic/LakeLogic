@@ -2364,3 +2364,20 @@ def test_partitioned_scan_is_quiet_when_the_window_is_genuinely_empty():
     )
     assert processor._expand_partitioned_paths("abfss://landing/app/table", cfg) == []
     assert processor._source_discrepancy is None
+
+
+@pytest.mark.parametrize("stored, expected", [(0.0, None), (-1.0, None), (None, None), (1765843200.0, 1765843200.0)])
+def test_zero_source_watermark_reads_as_none(monkeypatch, stored, expected):
+    """A stored 0 is an unreported file time, not 1970: treating it as a watermark made a Glue
+    run list every hourly folder since 1970 (2026-12-15)."""
+    processor = object.__new__(proc_mod.DataProcessor)
+    processor.engine_name = "polars"
+    processor.stage = "bronze"
+    processor._resolved_data_layer = "bronze"
+    processor.contract = types.SimpleNamespace(
+        info=types.SimpleNamespace(title="Events", table_name="events"), dataset="events", materialization=None
+    )
+    import lakelogic.core.run_log as run_log
+
+    monkeypatch.setattr(run_log, "get_last_run_watermark", lambda *a, **k: stored)
+    assert processor._get_last_source_watermark() == expected

@@ -6685,7 +6685,7 @@ class DataProcessor:
             dataset = _info_table or getattr(self.contract, "dataset", None) or (info.title if info else None)
         data_layer = self._resolved_data_layer
 
-        return get_last_run_watermark(
+        watermark = get_last_run_watermark(
             self.contract,
             contract_title,
             stage,
@@ -6693,6 +6693,11 @@ class DataProcessor:
             dataset=dataset,
             data_layer=data_layer,
         )
+        # A stored 0 (1970-01-01) is an unreported file time, not a watermark: older Core
+        # recorded it on S3 and the next run listed every hourly folder since 1970.
+        if watermark is not None and watermark <= 0:
+            return None
+        return watermark
 
     def _resolve_empty_source_behavior(self) -> str:
         """Decide whether an empty source resolves to a benign skip or a hard fail.
@@ -8235,6 +8240,10 @@ class DataProcessor:
         _stage = "reprocess" if _is_reprocess else (self.stage or "default")
         # Don't regress the watermark with older files during reprocessing
         _max_mtime = None if _is_reprocess else self._source_max_mtime
+        # A file time of 0 means the storage library reported none (1970-01-01), not a real time.
+        # Recorded, it sent the next incremental run back to 1970 (S3 on Glue, 2026-12-15).
+        if _max_mtime is not None and _max_mtime <= 0:
+            _max_mtime = None
 
         report = {
             "run_id": self.last_run_id,
