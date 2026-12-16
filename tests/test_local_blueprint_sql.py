@@ -82,7 +82,9 @@ def test_landing_root_setting_points_a_system_at_a_local_folder(tmp_path, monkey
 
     monkeypatch.setenv("LAKELOGIC_LANDING_ROOT", str(tmp_path / "landing"))
     reg = DomainRegistry.from_yaml(_system_yaml(tmp_path), environment="dev")
-    assert reg.storage.landing_root.replace("\\", "/") == str(tmp_path / "landing").replace("\\", "/") + "/housing/repairs"
+    assert (
+        reg.storage.landing_root.replace("\\", "/") == str(tmp_path / "landing").replace("\\", "/") + "/housing/repairs"
+    )
 
 
 def test_without_the_setting_the_declared_landing_is_kept(tmp_path, monkeypatch):
@@ -115,5 +117,7 @@ def test_without_the_run_log_dir_setting_no_ingest_file_is_written(tmp_path, mon
 
     monkeypatch.delenv("LAKELOGIC_RUN_LOG_DIR", raising=False)
     monkeypatch.chdir(tmp_path)
-    write_run_log({"run_id": "r2", "status": "success"}, SimpleNamespace(metadata={}, quality=None), engine_name="polars")
+    write_run_log(
+        {"run_id": "r2", "status": "success"}, SimpleNamespace(metadata={}, quality=None), engine_name="polars"
+    )
     assert not list(tmp_path.rglob("ingest_*.json"))

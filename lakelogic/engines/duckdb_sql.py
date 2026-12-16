@@ -198,8 +198,18 @@ def _lateral_views_to_joins(select: exp.Select) -> None:
 #: sqlglot passes the unit through, and DuckDB refuses ``'MM'`` ("extract specifier "MM" not
 #: recognized"; LakeCouncil gold_fact_rent_monthly and three more monthly facts, 2026-12-16).
 _TRUNC_UNITS = {
-    "YEAR": "year", "YYYY": "year", "YY": "year", "QUARTER": "quarter", "MONTH": "month", "MM": "month",
-    "MON": "month", "WEEK": "week", "DAY": "day", "DD": "day", "HOUR": "hour", "MINUTE": "minute",
+    "YEAR": "year",
+    "YYYY": "year",
+    "YY": "year",
+    "QUARTER": "quarter",
+    "MONTH": "month",
+    "MM": "month",
+    "MON": "month",
+    "WEEK": "week",
+    "DAY": "day",
+    "DD": "day",
+    "HOUR": "hour",
+    "MINUTE": "minute",
     "SECOND": "second",
 }
 
