@@ -885,6 +885,16 @@ def materialize_quarantine(
             f"are defined in _system.yaml storage and environments."
         )
 
+    _local_table = False
+    if raw_target.startswith("table:") and engine_name != "spark":
+        from lakelogic.engines.catalog_resolver import local_table_path
+
+        # A local run (LAKELOGIC_TABLE_ROOT) keeps the quarantine table as a Delta folder under
+        # the root, beside the tables it rejects rows from; with no root this is None.
+        _local = local_table_path(raw_target)
+        if _local:
+            raw_target, _local_table = _local, True
+            output_format = output_format or "delta"
     if raw_target.startswith("table:"):
         table_name = raw_target[len("table:") :]
         return _write_quarantine_table(
@@ -926,7 +936,7 @@ def materialize_quarantine(
 
     # Auto-append dataset name to the path to ensure table isolation
     dataset_name = contract.dataset or (getattr(contract.info, "table_name", None) if contract.info else None)
-    if dataset_name and not raw_target.startswith("table:"):
+    if dataset_name and not raw_target.startswith("table:") and not _local_table:
         _target_str = str(target_file).replace("\\", "/")
         if not _target_str.endswith(dataset_name):
             target_file = target_file / dataset_name

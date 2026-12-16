@@ -2301,12 +2301,19 @@ def emit_slo_report(
     _breached_objectives = sum(1 for r in _all if getattr(r, "passed", False) is False)
 
     observatory_cfg = resolve_observatory_config(getattr(registry, "observatory", None))
+    # A local run with no endpoint (LakeLogic's own demo refresh) writes each row the live send
+    # would post as `<dir>/ingest_<record_type>_<entity>.json`, as `_write_local_ingest_file` does.
+    local_dir = os.environ.get(LOCAL_RUN_LOG_DIR_ENV, "").strip()
+    if (observatory_cfg and observatory_cfg.get("enabled")) or not local_dir:
+        local_dir = ""
+    else:
+        observatory_cfg = {"enabled": True, "endpoint": None, "environments": []}
     if not (observatory_cfg and observatory_cfg.get("enabled")):
         logger.info("SLO report not sent: observatory is not enabled for this registry.")
         return 0
 
     endpoint = observatory_cfg.get("endpoint")
-    if not endpoint:
+    if not endpoint and not local_dir:
         logger.warning("SLO report not sent: observatory is enabled but has no endpoint.")
         return 0
 
@@ -2502,6 +2509,16 @@ def emit_slo_report(
         }
 
         # Endpoint already proven down this run — buffer without re-dialling.
+        if local_dir:
+            try:
+                safe = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{record_type}_{entity}_{layer or ''}")
+                target = Path(local_dir) / f"ingest_{safe}.json"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(json.dumps(plain_value(payload), default=str), encoding="utf-8")
+                accepted += 1
+            except Exception as exc:  # telemetry must never break a run
+                logger.warning(f"Could not write the local SLO file for {entity}: {exc}")
+            continue
         if unreachable is not None:
             spool_payload(observatory_cfg, payload)
             buffered.append(entity)
@@ -2546,7 +2563,7 @@ def emit_slo_report(
             f"{len(buffered)} SLO row(s) buffered for retry on a later run: "
             f"{', '.join(buffered[:5])}{'…' if len(buffered) > 5 else ''}"
         )
-    if accepted:
+    if accepted and endpoint:
         flush_spool(observatory_cfg, endpoint, headers)
     logger.info(f"SLO report: {accepted}/{len(by_entity)} entity rows accepted by the Observatory.")
     return accepted

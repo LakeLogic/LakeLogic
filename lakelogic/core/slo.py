@@ -11,6 +11,7 @@ data mesh. Scans materialized files and run logs to validate:
 
 from __future__ import annotations
 
+import os
 import datetime
 import json
 import re
@@ -28,6 +29,19 @@ from lakelogic.core.paths import (
     to_sql_table_ref,
 )
 from lakelogic.core.registry import DomainRegistry
+
+
+def _local_or(path: Any) -> Any:
+    """A local run (LAKELOGIC_TABLE_ROOT, LakeLogic's own demo refresh) keeps each table as a Delta
+    folder under the root, as the pipeline wrote it; the catalog-style path is read there instead."""
+    from lakelogic.engines.catalog_resolver import local_table_path
+
+    if not path or "://" in str(path) or os.path.isabs(str(path).replace("`", "")):
+        return path
+    dotted = str(path).replace("`", "")
+    dotted = dotted[6:] if dotted.startswith("table:") else dotted
+    dotted = dotted.replace("\\", ".").replace("/", ".")
+    return local_table_path("table:" + dotted) or path
 
 
 def _read_delta_local(path: str, storage_options: Optional[dict] = None):
@@ -506,7 +520,13 @@ class SLOValidator:
         if from_storage:
             return from_storage
         metadata = getattr(self.registry, "metadata", None) or {}
-        return metadata.get("run_log_table")
+        table = metadata.get("run_log_table")
+        if table and os.environ.get("LAKELOGIC_TABLE_ROOT", "").strip():
+            # A local run keeps no run-log table (its runs go to ingest files): row counts are
+            # not measured there, rather than failed for a table that was never written.
+            local = _local_or(table)
+            return local if local != table and os.path.isdir(local) else None
+        return table
 
     def _resolve_storage_opts(self, path: str) -> dict:
         """Resolve storage options for Polars reads.
@@ -596,13 +616,13 @@ class SLOValidator:
             schema_root = layer_roots.get(layer)
 
             # ── Resolve table path via centralized paths module ──
-            polars_path = resolve_materialization_path(
+            polars_path = _local_or(resolve_materialization_path(
                 contract=reg_contract,
                 registry_storage=storage,
                 layer=layer,
                 system=self.registry.system,
                 entity=entity,
-            )
+            ))
 
             # A CATALOG IS ALSO A WAY TO NAME A TABLE.
             # This mesh addresses everything as `catalog`.`schema`.`table` and sets
@@ -1757,9 +1777,9 @@ class SLOValidator:
                 out.append(unmeasurable(entity, "no record date"))
                 continue
 
-            polars_path = resolve_materialization_path(
+            polars_path = _local_or(resolve_materialization_path(
                 contract=c, registry_storage=storage, layer="bronze", system=self.registry.system, entity=entity
-            )
+            ))
             schema_root = storage.bronze_root
             domain_catalog = getattr(storage, "domain_catalog", None)
             entity_table = self._entity_table_name(c, "bronze", entity)
@@ -1988,13 +2008,13 @@ class SLOValidator:
             )
 
             schema_root = layer_roots.get(layer)
-            polars_path = resolve_materialization_path(
+            polars_path = _local_or(resolve_materialization_path(
                 contract=reg_contract,
                 registry_storage=storage,
                 layer=layer,
                 system=self.registry.system,
                 entity=entity,
-            )
+            ))
 
             # THE SAME THREE WAYS TO NAME A TABLE AS check_freshness.
             # This site was fixed for the crash but not for the catalog: a mesh that
