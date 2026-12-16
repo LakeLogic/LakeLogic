@@ -19,6 +19,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from lakelogic.core.yaml_utils import load_yaml
 
+#: A folder that stands in for the declared landing location on a local run: each system reads its
+#: landed files from `<root>/<domain>/<system>`. Unset = the declared landing (every platform run).
+LOCAL_LANDING_ROOT_ENV = "LAKELOGIC_LANDING_ROOT"
+
 
 class SLOFreshnessConfig(BaseModel):
     """Freshness thresholds and the timestamp columns used to measure them.
@@ -785,6 +789,16 @@ class DomainRegistry(BaseModel):
                         setattr(registry.storage, field, new_val)
                     except KeyError as e:
                         logger.warning(f"Could not resolve template var {e} in storage.{field}: {val}")
+
+        # 2a. A local run reads its landed files from a local folder: with LAKELOGIC_LANDING_ROOT set,
+        #     a system lands at <root>/<domain>/<system>, whatever the declared (cloud) landing is.
+        #     Unset (every platform run) = untouched. Pairs with LAKELOGIC_TABLE_ROOT.
+        _local_landing = os.environ.get(LOCAL_LANDING_ROOT_ENV, "").strip()
+        if _local_landing:
+            _sys_landing = _local_landing.rstrip("/\\") + f"/{registry.domain}/{registry.system}"
+            registry.storage.landing_root = _sys_landing
+            if registry.storage.landing_path:
+                registry.storage.landing_path = _sys_landing
 
         # 2b. Resolve template vars in system-level quarantine, metadata, lineage
         #     These may reference resolved storage fields (e.g. {quarantine_path}).

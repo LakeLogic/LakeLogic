@@ -589,8 +589,8 @@ class DuckDBAdapter(EngineAdapter):
         now_str = now.strftime("%Y-%m-%d %H:%M:%S")
 
         sql = re.sub(r"\bNOW\s*\(\s*\)", f"TIMESTAMP '{now_str}'", sql, flags=re.IGNORECASE)
-        sql = re.sub(r"\bCURRENT_TIMESTAMP\b", f"TIMESTAMP '{now_str}'", sql, flags=re.IGNORECASE)
-        sql = re.sub(r"\bCURRENT_DATE\b", f"DATE '{today_str}'", sql, flags=re.IGNORECASE)
+        sql = re.sub(r"\bCURRENT_TIMESTAMP\b(?:\s*\(\s*\))?", f"TIMESTAMP '{now_str}'", sql, flags=re.IGNORECASE)
+        sql = re.sub(r"\bCURRENT_DATE\b(?:\s*\(\s*\))?", f"DATE '{today_str}'", sql, flags=re.IGNORECASE)
 
         # Spark type aliases
         _TYPE_MAP = {

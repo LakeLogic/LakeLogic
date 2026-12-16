@@ -2823,9 +2823,17 @@ class LakehousePipeline:
 
             logger.info(f"── Processing Layer: {layer.upper()} ({len(layer_contracts)} contracts) ──")
 
-            # Skip downstream if upstream had no new data entirely
+            # Skip downstream if upstream had no new data entirely. Only when this run HAS an upstream
+            # layer: a system holding only gold (reading another system's silver, as LakeCouncil
+            # residents/golden_record does) has no silver of its own to wait for, and was skipped
+            # every run ("skipped_no_upstream"), so gold_golden_record was never written.
             upstream = upstream_map.get(layer)
-            if upstream and upstream not in layers_with_new_data and upstream in target_set:
+            if (
+                upstream
+                and upstream not in layers_with_new_data
+                and upstream in target_set
+                and any(c.layer == upstream for c in all_active)
+            ):
                 logger.info(f"Upstream '{upstream}' had no new data — skipping {layer}")
                 for c in layer_contracts:
                     summary.append(c.entity, layer, "skipped_no_upstream")

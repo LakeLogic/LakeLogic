@@ -527,7 +527,7 @@ class PolarsAdapter(EngineAdapter):
 
         **Temporal constants:**
           CURRENT_TIMESTAMP / NOW()  →  TIMESTAMP 'YYYY-MM-DD HH:MM:SS'
-          CURRENT_DATE               →  DATE 'YYYY-MM-DD'
+          CURRENT_DATE / CURRENT_DATE()  →  DATE 'YYYY-MM-DD' (Spark allows the brackets)
           CURRENT_TIME               →  TIME 'HH:MM:SS'
 
         **Spark type aliases in CAST:**
@@ -546,13 +546,13 @@ class PolarsAdapter(EngineAdapter):
 
         sql = _re.sub(r"\bNOW\s*\(\s*\)", f"TIMESTAMP '{now_str}'", sql, flags=_re.IGNORECASE)
         sql = _re.sub(
-            r"\bCURRENT_TIMESTAMP\b",
+            r"\bCURRENT_TIMESTAMP\b(?:\s*\(\s*\))?",
             f"TIMESTAMP '{now_str}'",
             sql,
             flags=_re.IGNORECASE,
         )
-        sql = _re.sub(r"\bCURRENT_DATE\b", f"DATE '{today_str}'", sql, flags=_re.IGNORECASE)
-        sql = _re.sub(r"\bCURRENT_TIME\b", f"TIME '{time_str}'", sql, flags=_re.IGNORECASE)
+        sql = _re.sub(r"\bCURRENT_DATE\b(?:\s*\(\s*\))?", f"DATE '{today_str}'", sql, flags=_re.IGNORECASE)
+        sql = _re.sub(r"\bCURRENT_TIME\b(?:\s*\(\s*\))?", f"TIME '{time_str}'", sql, flags=_re.IGNORECASE)
 
         # ── Spark type aliases → ANSI equivalents in CAST() ──────────────
         # Only replace inside "AS <type>" patterns to avoid clobbering

@@ -17,6 +17,9 @@ sqlglot's ``spark`` -> ``duckdb`` transpile is the base. Fixed here:
   leaves the subquery without the alias ``t``, so ``t.col`` does not resolve. Written as a join to an
   ``UNNEST ... WITH ORDINALITY`` subquery aliased ``t`` (``LEFT JOIN ... ON TRUE`` for OUTER); pos is
   0-based as in Spark.
+- ``TRUNC(d, 'MM')`` and ``DATE_TRUNC('YYYY', d)``: Spark's unit spellings are passed through, and
+  DuckDB knows only ``month``, ``year`` and so on. Written as DuckDB's names, and ``TRUNC``
+  keeps Spark's DATE result.
 
 Silent differences: SQL that runs on DuckDB as written can still mean something else than in Spark.
 ``needs_spark_translation`` names those, so callers translate first instead of only after an error:
@@ -191,7 +194,32 @@ def _lateral_views_to_joins(select: exp.Select) -> None:
     select.set("laterals", keep or None)
 
 
+#: Spark's truncation units, including the Oracle-style ``TRUNC(d, 'MM')`` spellings, as DuckDB names them.
+#: sqlglot passes the unit through, and DuckDB refuses ``'MM'`` ("extract specifier "MM" not
+#: recognized"; LakeCouncil gold_fact_rent_monthly and three more monthly facts, 2026-12-16).
+_TRUNC_UNITS = {
+    "YEAR": "year", "YYYY": "year", "YY": "year", "QUARTER": "quarter", "MONTH": "month", "MM": "month",
+    "MON": "month", "WEEK": "week", "DAY": "day", "DD": "day", "HOUR": "hour", "MINUTE": "minute",
+    "SECOND": "second",
+}
+
+
+def _trunc_unit(node: exp.Expression) -> exp.Expression:
+    unit = node.args.get("unit")
+    name = _TRUNC_UNITS.get(unit.name.upper()) if unit is not None and unit.name else None
+    if not name or unit.name == name:
+        return node
+    new = node.copy()
+    new.set("unit", exp.Literal.string(name) if isinstance(unit, exp.Literal) else exp.var(name))
+    return new
+
+
 def _rewrite(node: exp.Expression) -> exp.Expression:
+    if isinstance(node, (exp.DateTrunc, exp.TimestampTrunc)):
+        node = _trunc_unit(node)
+    if isinstance(node, exp.DateTrunc) and not isinstance(node.parent, exp.Cast):
+        # Spark's TRUNC(d, unit) returns a DATE; DuckDB's date_trunc of a DATE returns a TIMESTAMP.
+        return exp.cast(node, exp.DataType.build("DATE"))
     if isinstance(node, exp.Select) and node.args.get("laterals"):
         _lateral_views_to_joins(node)
         return node
