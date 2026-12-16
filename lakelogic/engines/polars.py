@@ -33,6 +33,41 @@ def _json_array_items(value):
     ]
 
 
+def _unix_timestamp_to_epoch(sql: str) -> str:
+    """``UNIX_TIMESTAMP(x)`` -> ``EXTRACT(EPOCH FROM x)`` for each one-argument call (nested
+    brackets and quoted strings inside ``x`` are respected)."""
+    import re as _re
+
+    out, i = [], 0
+    pattern = _re.compile(r"\bUNIX_TIMESTAMP\s*\(", _re.IGNORECASE)
+    while True:
+        m = pattern.search(sql, i)
+        if not m:
+            out.append(sql[i:])
+            return "".join(out)
+        depth, j, quote, top_comma = 1, m.end(), None, False
+        while j < len(sql) and depth:
+            ch = sql[j]
+            if quote:
+                if ch == quote:
+                    quote = None
+            elif ch in "'\"":
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 1:
+                top_comma = True
+            j += 1
+        arg = sql[m.end():j - 1]
+        if depth or top_comma or not arg.strip():
+            out.append(sql[i:j])  # unbalanced, or a form EPOCH cannot express: leave it
+        else:
+            out.append(sql[i:m.start()] + f"EXTRACT(EPOCH FROM {_unix_timestamp_to_epoch(arg)})")
+        i = j
+
+
 class PolarsAdapter(EngineAdapter):
     """
     Polars execution engine for LakeLogic.
@@ -529,6 +564,7 @@ class PolarsAdapter(EngineAdapter):
           CURRENT_TIMESTAMP / NOW()  →  TIMESTAMP 'YYYY-MM-DD HH:MM:SS'
           CURRENT_DATE / CURRENT_DATE()  →  DATE 'YYYY-MM-DD' (Spark allows the brackets)
           CURRENT_TIME               →  TIME 'HH:MM:SS'
+          UNIX_TIMESTAMP(ts)         →  EXTRACT(EPOCH FROM ts)
 
         **Spark type aliases in CAST:**
           CAST(x AS STRING)  →  CAST(x AS VARCHAR)
@@ -553,6 +589,11 @@ class PolarsAdapter(EngineAdapter):
         )
         sql = _re.sub(r"\bCURRENT_DATE\b(?:\s*\(\s*\))?", f"DATE '{today_str}'", sql, flags=_re.IGNORECASE)
         sql = _re.sub(r"\bCURRENT_TIME\b(?:\s*\(\s*\))?", f"TIME '{time_str}'", sql, flags=_re.IGNORECASE)
+
+        # Spark's one-argument UNIX_TIMESTAMP(ts): seconds since the epoch. Polars SQL has no
+        # such function; EXTRACT(EPOCH FROM ts) is the same number. The no-argument and
+        # two-argument (string + format) forms are left for the DuckDB fallback.
+        sql = _unix_timestamp_to_epoch(sql)
 
         # ── Spark type aliases → ANSI equivalents in CAST() ──────────────
         # Only replace inside "AS <type>" patterns to avoid clobbering

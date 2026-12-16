@@ -79,6 +79,16 @@ def test_scd2_keeps_versions_so_no_key_check_is_added():
     assert results == []
 
 
+def test_bronze_receives_every_update_so_no_key_check_is_added():
+    results = _dataset_results(_contract(primary_key=["order_id"], info={"title": "t", "target_layer": "bronze"}))
+    assert results == []
+
+
+def test_silver_still_gets_the_key_check():
+    results = _dataset_results(_contract(primary_key=["order_id"], info={"title": "t", "target_layer": "silver"}))
+    assert [r["name"] for r in results] == ["order_id_unique"]
+
+
 def test_labels_beside_unique_are_used():
     results = _dataset_results(
         _contract(

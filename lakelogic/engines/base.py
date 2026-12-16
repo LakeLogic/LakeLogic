@@ -251,6 +251,15 @@ def _spark_lenient_parsing(sql: str) -> str:
     return re.sub(r"\bTIMESTAMPTZ\b", "TIMESTAMP", sql, flags=re.IGNORECASE)
 
 
+def _contract_layer(contract: Any) -> str:
+    """The contract's layer: ``metadata.data_layer``, else ``info.data_layer``/``target_layer``."""
+    meta = getattr(contract, "metadata", None) or {}
+    info = getattr(contract, "info", None)
+    layer = (meta.get("data_layer") if isinstance(meta, dict) else None) \
+        or getattr(info, "data_layer", None) or getattr(info, "target_layer", None)
+    return str(layer or "").lower()
+
+
 class TransformationFailed(RuntimeError):
     """A contract transformation errored. The run stops: the output would not be what the contract says.
 
@@ -724,6 +733,9 @@ class EngineAdapter(ABC):
             return None
         mat = getattr(self.contract, "materialization", None)
         if (getattr(mat, "strategy", None) or "").lower() == "scd2":
+            return None
+        if _contract_layer(self.contract) == "bronze":
+            # Raw data repeats a key on purpose (every update arrives); silver keeps one row.
             return None
         wanted = {c.lower() for c in pk}
         if any(_checked_unique_columns(r.sql) == wanted for r in declared):
