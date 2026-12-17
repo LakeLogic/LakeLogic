@@ -155,3 +155,51 @@ class TestSCD2WithUnknownMember:
 
         # Should only have the 1 real row
         assert len(result) == 1
+
+
+def test_unknown_member_leaves_a_plain_date_column_empty():
+    """Dates held as Python date objects (a polars date column after to_pandas) are object dtype,
+    which pandas calls a string column. The unknown row used to get "Unknown" there, and the
+    Arrow write then failed: 'object of type str cannot be converted to int' (LakeWell stores)."""
+    import datetime as dt
+
+    import pyarrow as pa
+
+    from lakelogic.core.materialization import _inject_unknown_member_pandas
+
+    data = pd.DataFrame({
+        "store_code": ["ST01"],
+        "opened_date": [dt.date(2019, 4, 1)],
+        "effective_from": ["2026-01-01"],
+        "effective_to": ["9999-12-31"],
+        "is_current": [True],
+        "_sk": ["a1"],
+    })
+    out = _inject_unknown_member_pandas(
+        data, ["store_code"], {"surrogate_key": "_sk"}, {"enabled": True, "surrogate_key_value": "-1"})
+    unknown = out[out["_sk"] == "-1"].iloc[0]
+    assert unknown["opened_date"] is None
+    pa.Table.from_pandas(out[["store_code", "opened_date"]], preserve_index=False)  # does not raise
+
+
+def test_unknown_member_leaves_a_decimal_column_empty():
+    """decimal(18,2) arrives as Python Decimal objects in an object column. "Unknown" there failed
+    the Arrow write: 'int or Decimal object expected, got str' (LakeRide accounts)."""
+    from decimal import Decimal
+
+    import pyarrow as pa
+
+    from lakelogic.core.materialization import _inject_unknown_member_pandas
+
+    data = pd.DataFrame({
+        "account_id": ["A1"],
+        "annual_revenue": [Decimal("1200.50")],
+        "effective_from": ["2026-01-01"],
+        "effective_to": ["9999-12-31"],
+        "is_current": [True],
+        "_sk": ["a1"],
+    })
+    out = _inject_unknown_member_pandas(
+        data, ["account_id"], {"surrogate_key": "_sk"}, {"enabled": True, "surrogate_key_value": "-1"})
+    assert out[out["_sk"] == "-1"].iloc[0]["annual_revenue"] is None
+    pa.Table.from_pandas(out[["account_id", "annual_revenue"]], preserve_index=False)

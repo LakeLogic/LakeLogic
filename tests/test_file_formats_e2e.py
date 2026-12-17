@@ -73,6 +73,16 @@ def test_json_lines(tmp_path):
     _ok(*_run(p), 2)
 
 
+def test_json_lines_several_files(tmp_path):
+    """A folder of .jsonl files (a broker's storage sink) went to the CSV reader on Polars and
+    failed 'found more fields than defined in Schema' (LakeWell customer feedback, 2026-12-17)."""
+    d = tmp_path / "in"
+    d.mkdir()
+    for name in ("a.jsonl", "b.jsonl"):
+        (d / name).write_text("\n".join(json.dumps(r) for r in ROWS), encoding="utf-8")
+    _ok(*_run(d / "*.jsonl"), 4)
+
+
 def test_json_nested_objects_are_kept(tmp_path):
     rows = [{**r, "address": {"city": "Leeds"}} for r in ROWS]
     p = tmp_path / "o.json"

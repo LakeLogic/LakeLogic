@@ -63,7 +63,10 @@ def is_widening(old: str, new: str) -> bool:
 
 
 def plan_alignment(
-    table_types: Dict[str, str], contract_types: Dict[str, str], managed: Optional[set] = None
+    table_types: Dict[str, str],
+    contract_types: Dict[str, str],
+    managed: Optional[set] = None,
+    accept_wider_table: bool = False,
 ) -> AlignmentPlan:
     """What the table needs, given its column types and the contract's (Spark type names).
 
@@ -82,6 +85,12 @@ def plan_alignment(
         if old == new or key in managed_l:
             # A column the ENGINE manages (SCD2 effective dates, version, current flag, surrogate
             # key) is stored in the engine's own type, whatever the contract declares for it.
+            continue
+        if accept_wider_table and is_widening(new, old):
+            # The table already holds a wider type than the contract asks (double for float,
+            # bigint for int): every value the contract allows still fits, so nothing changes.
+            # The local engines write float and int that way, so without this every second
+            # run onto their own table was refused as a narrowing.
             continue
         (plan.widen if is_widening(old, new) else plan.rewrite).append((have[key][0], old, new))
     # Not "kept": the engine's own columns (`_lakelogic*`) and the ones it MANAGES (SCD2 dates,
@@ -293,7 +302,9 @@ def align_delta_rs_table(path: str, contract: Any, storage_options: Optional[Dic
     from deltalake import DeltaTable, Schema
 
     dt = DeltaTable(path, storage_options=storage_options)
-    plan = plan_alignment(delta_table_types(dt), contract_spark_types(contract), managed_columns(contract))
+    plan = plan_alignment(
+        delta_table_types(dt), contract_spark_types(contract), managed_columns(contract), accept_wider_table=True
+    )
     _refuse_if_strict(path, plan, contract)
 
     if plan.rewrite:

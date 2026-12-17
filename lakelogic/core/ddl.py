@@ -1054,6 +1054,13 @@ def _init_delta_table_from_contract(contract: DataContract) -> None:
 
     target = str(mat.target_path)
     if target.startswith("table:"):
+        # A local run (LAKELOGIC_TABLE_ROOT set) keeps each catalog table as a Delta folder,
+        # the same folder the first data write uses. Without this, an empty first load
+        # left no table, and the next layer failed on a missing path.
+        from lakelogic.engines.catalog_resolver import local_table_path
+
+        target = local_table_path(target) or target
+    if target.startswith("table:"):
         # Catalog-managed table — Delta init not applicable
         logger.info(
             f"Target '{target}' is a catalog table reference — "

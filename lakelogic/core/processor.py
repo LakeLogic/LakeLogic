@@ -4379,7 +4379,7 @@ class DataProcessor:
                                     df = _read_excel_polars(
                                         fp, getattr(getattr(self.contract, "source", None), "options", None)
                                     )
-                                elif fp.endswith(".json"):
+                                elif fp.endswith((".json", ".jsonl", ".ndjson")):
                                     df = _read_json_flat(fp)
                                 else:
                                     # raw landing CSV → read all-string (see note above)
@@ -4418,7 +4418,7 @@ class DataProcessor:
                                                 fp, getattr(getattr(self.contract, "source", None), "options", None)
                                             )
                                         )
-                                    elif fp.endswith(".json"):
+                                    elif fp.endswith((".json", ".jsonl", ".ndjson")):
                                         frames.append(_read_json_flat(fp))
                                     else:
                                         frames.append(

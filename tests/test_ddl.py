@@ -1323,3 +1323,22 @@ class TestCountryPartitionAcrossBackends:
         ddl = generate_ddl(_country_contract(["country_code"]), "duckdb")
         assert "PARTITION" not in ddl
         assert any("duckdb" in w and "not emitted" in w for w in warnings_log)
+
+
+def test_an_empty_first_load_creates_the_local_table(tmp_path, monkeypatch):
+    """A local run keeps a catalog table as a Delta folder under LAKELOGIC_TABLE_ROOT. When the
+    first load has no rows, the empty table must still be made there, or the next layer fails
+    on a missing path."""
+    from deltalake import DeltaTable
+
+    monkeypatch.setenv("LAKELOGIC_TABLE_ROOT", str(tmp_path))
+    _init_delta_table_from_contract(_make_contract(table_name="`acme_dev`.bronze.orders"))
+    table = DeltaTable(str(tmp_path / "acme_dev" / "bronze" / "orders"))
+    assert "order_id" in [f.name for f in table.schema().fields]
+
+
+def test_a_catalog_table_is_left_alone_without_a_local_root(tmp_path, monkeypatch):
+    monkeypatch.delenv("LAKELOGIC_TABLE_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    _init_delta_table_from_contract(_make_contract(table_name="acme_dev.bronze.orders"))
+    assert list(tmp_path.iterdir()) == []

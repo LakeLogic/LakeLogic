@@ -3,7 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from uuid import uuid4
 import os
 import re
@@ -1796,6 +1797,13 @@ def _inject_unknown_member_pandas(
                 if len(present) and all(isinstance(v, bool) for v in present):
                     # A flag held as Python booleans (a soft-delete column) is not text.
                     val = False
+                elif len(present) and all(isinstance(v, (date, datetime)) for v in present):
+                    # Dates held as Python objects (polars date -> pandas object): pandas calls the
+                    # column "string", but "Unknown" in it fails the Arrow write. An unknown date is empty.
+                    val = None
+                elif len(present) and all(isinstance(v, Decimal) for v in present):
+                    # Decimals held as Python objects, the same trap: "Unknown" fails the write.
+                    val = None
                 elif is_string_dtype(dtype):
                     val = "Unknown"
                 elif is_numeric_dtype(dtype):

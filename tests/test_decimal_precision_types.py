@@ -91,3 +91,15 @@ def test_generator_makes_exact_decimals():
     }
     df = DataGenerator.generate_related({"t": yaml.safe_dump(doc)}, rows=5, seed=1, output_format="polars")["t"]
     assert str(df.schema["amt"]).startswith("Decimal")
+
+
+def test_a_local_table_wider_than_the_contract_needs_nothing():
+    """The local engines store float as double and int as bigint. The next run onto that table
+    used to be refused as a narrowing."""
+    from lakelogic.core.schema_alignment import plan_alignment
+
+    plan = plan_alignment({"rating": "double", "trips": "bigint"}, {"rating": "float", "trips": "int"},
+                          accept_wider_table=True)
+    assert plan.rewrite == [] and plan.widen == []
+    strict = plan_alignment({"rating": "double"}, {"rating": "float"})
+    assert strict.rewrite == [("rating", "double", "float")]

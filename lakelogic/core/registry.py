@@ -799,6 +799,14 @@ class DomainRegistry(BaseModel):
             registry.storage.landing_root = _sys_landing
             if registry.storage.landing_path:
                 registry.storage.landing_path = _sys_landing
+            # Logs and stream checkpoints ({log_root}) go local too. Left on the cloud path, a
+            # checkpoint lands in one shared folder and every later run reads nothing.
+            _local_logs = (
+                os.environ.get("LAKELOGIC_CHECKPOINT_ROOT", "").strip()
+                or os.environ.get("LAKELOGIC_TABLE_ROOT", "").strip()
+                or _local_landing
+            )
+            registry.storage.log_root = _local_logs.rstrip("/\\") + f"/_logs/{registry.domain}/{registry.system}"
 
         # 2b. Resolve template vars in system-level quarantine, metadata, lineage
         #     These may reference resolved storage fields (e.g. {quarantine_path}).

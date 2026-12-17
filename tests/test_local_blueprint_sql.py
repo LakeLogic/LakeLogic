@@ -87,6 +87,19 @@ def test_landing_root_setting_points_a_system_at_a_local_folder(tmp_path, monkey
     )
 
 
+def test_a_local_run_keeps_logs_and_checkpoints_local(tmp_path, monkeypatch):
+    """A stream checkpoint under the cloud {log_root} landed in one folder every run shared, so
+    each later run read nothing."""
+    from lakelogic.core.registry import DomainRegistry
+
+    monkeypatch.setenv("LAKELOGIC_LANDING_ROOT", str(tmp_path / "landing"))
+    monkeypatch.setenv("LAKELOGIC_CHECKPOINT_ROOT", str(tmp_path / "checkpoints"))
+    reg = DomainRegistry.from_yaml(_system_yaml(tmp_path), environment="dev")
+    assert reg.storage.log_root.replace("\\", "/") == (
+        str(tmp_path / "checkpoints").replace("\\", "/") + "/_logs/housing/repairs"
+    )
+
+
 def test_without_the_setting_the_declared_landing_is_kept(tmp_path, monkeypatch):
     from lakelogic.core.registry import DomainRegistry
 
