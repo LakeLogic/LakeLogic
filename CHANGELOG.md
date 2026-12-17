@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.14.4] — 2026-12-17
+
+### Documentation
+
+- Update changelog for v2.14.3
+
+### Fixed
+
+- **generator**: Temperature and percent columns get plausible ranges
 ## [2.14.3] — 2026-12-16
 
 ### Documentation
@@ -1577,6 +1586,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
+[2.14.4]: https://github.com/lakelogic/LakeLogic/compare/v2.14.3...v2.14.4
 [2.14.3]: https://github.com/lakelogic/LakeLogic/compare/v2.14.2...v2.14.3
 [2.14.2]: https://github.com/lakelogic/LakeLogic/compare/v2.14.1...v2.14.2
 [2.14.1]: https://github.com/lakelogic/LakeLogic/compare/v2.14.0...v2.14.1
