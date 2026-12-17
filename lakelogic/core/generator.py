@@ -803,6 +803,15 @@ _SEMANTIC_HINTS: Dict[str, str] = {
     "reading": "pyfloat(min_value=0, max_value=1000, right_digits=2)",
     "signal_strength": "pyfloat(min_value=-120, max_value=0, right_digits=1)",
     "battery_level": "pyfloat(min_value=0, max_value=100, right_digits=1)",
+    # A temperature or a percentage with no rule fell through to the generic number range
+    # (0 to 1000), so a home read 995 C and a share read 640 %. Plausible ranges instead.
+    "temperature": "pyfloat(min_value=-10, max_value=40, right_digits=1)",
+    "temperature_c": "pyfloat(min_value=-10, max_value=40, right_digits=1)",
+    "temp_c": "pyfloat(min_value=-10, max_value=40, right_digits=1)",
+    "temperature_f": "pyfloat(min_value=14, max_value=104, right_digits=1)",
+    "pct": "pyfloat(min_value=0, max_value=100, right_digits=1)",
+    "percent": "pyfloat(min_value=0, max_value=100, right_digits=1)",
+    "percentage": "pyfloat(min_value=0, max_value=100, right_digits=1)",
     # ── Identifiers (common patterns) ─────────────────────────────────────
     "reference": "bothify(text='REF-########')",
     "reference_number": "bothify(text='REF-########')",
