@@ -616,13 +616,15 @@ class SLOValidator:
             schema_root = layer_roots.get(layer)
 
             # ── Resolve table path via centralized paths module ──
-            polars_path = _local_or(resolve_materialization_path(
-                contract=reg_contract,
-                registry_storage=storage,
-                layer=layer,
-                system=self.registry.system,
-                entity=entity,
-            ))
+            polars_path = _local_or(
+                resolve_materialization_path(
+                    contract=reg_contract,
+                    registry_storage=storage,
+                    layer=layer,
+                    system=self.registry.system,
+                    entity=entity,
+                )
+            )
 
             # A CATALOG IS ALSO A WAY TO NAME A TABLE.
             # This mesh addresses everything as `catalog`.`schema`.`table` and sets
@@ -1777,9 +1779,11 @@ class SLOValidator:
                 out.append(unmeasurable(entity, "no record date"))
                 continue
 
-            polars_path = _local_or(resolve_materialization_path(
-                contract=c, registry_storage=storage, layer="bronze", system=self.registry.system, entity=entity
-            ))
+            polars_path = _local_or(
+                resolve_materialization_path(
+                    contract=c, registry_storage=storage, layer="bronze", system=self.registry.system, entity=entity
+                )
+            )
             schema_root = storage.bronze_root
             domain_catalog = getattr(storage, "domain_catalog", None)
             entity_table = self._entity_table_name(c, "bronze", entity)
@@ -2008,13 +2012,15 @@ class SLOValidator:
             )
 
             schema_root = layer_roots.get(layer)
-            polars_path = _local_or(resolve_materialization_path(
-                contract=reg_contract,
-                registry_storage=storage,
-                layer=layer,
-                system=self.registry.system,
-                entity=entity,
-            ))
+            polars_path = _local_or(
+                resolve_materialization_path(
+                    contract=reg_contract,
+                    registry_storage=storage,
+                    layer=layer,
+                    system=self.registry.system,
+                    entity=entity,
+                )
+            )
 
             # THE SAME THREE WAYS TO NAME A TABLE AS check_freshness.
             # This site was fixed for the crash but not for the catalog: a mesh that

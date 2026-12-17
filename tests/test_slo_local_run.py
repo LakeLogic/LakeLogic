@@ -24,10 +24,24 @@ def test_local_run_writes_each_entity_as_an_ingest_file(monkeypatch, tmp_path):
     monkeypatch.setenv("LAKELOGIC_RUN_LOG_DIR", str(tmp_path))
     registry = SimpleNamespace(observatory=None, domain="housing", system="repairs")
     results = [
-        SimpleNamespace(entity="gold_jobs", layer="gold", check_type="freshness", passed=True,
-                        delay_minutes=2.0, slo_max_minutes=60, message=""),
-        SimpleNamespace(entity="silver_jobs", layer="silver", check_type="freshness", passed=False,
-                        delay_minutes=90.0, slo_max_minutes=60, message=""),
+        SimpleNamespace(
+            entity="gold_jobs",
+            layer="gold",
+            check_type="freshness",
+            passed=True,
+            delay_minutes=2.0,
+            slo_max_minutes=60,
+            message="",
+        ),
+        SimpleNamespace(
+            entity="silver_jobs",
+            layer="silver",
+            check_type="freshness",
+            passed=False,
+            delay_minutes=90.0,
+            slo_max_minutes=60,
+            message="",
+        ),
     ]
     assert run_log.emit_slo_report(registry, results, environment="dev") == 2
     rows = {json.loads(f.read_text())["dataset"]: json.loads(f.read_text()) for f in tmp_path.glob("ingest_*.json")}

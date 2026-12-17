@@ -98,8 +98,9 @@ def test_a_local_table_wider_than_the_contract_needs_nothing():
     used to be refused as a narrowing."""
     from lakelogic.core.schema_alignment import plan_alignment
 
-    plan = plan_alignment({"rating": "double", "trips": "bigint"}, {"rating": "float", "trips": "int"},
-                          accept_wider_table=True)
+    plan = plan_alignment(
+        {"rating": "double", "trips": "bigint"}, {"rating": "float", "trips": "int"}, accept_wider_table=True
+    )
     assert plan.rewrite == [] and plan.widen == []
     strict = plan_alignment({"rating": "double"}, {"rating": "float"})
     assert strict.rewrite == [("rating", "double", "float")]

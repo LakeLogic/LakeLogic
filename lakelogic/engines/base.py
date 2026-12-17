@@ -255,8 +255,11 @@ def _contract_layer(contract: Any) -> str:
     """The contract's layer: ``metadata.data_layer``, else ``info.data_layer``/``target_layer``."""
     meta = getattr(contract, "metadata", None) or {}
     info = getattr(contract, "info", None)
-    layer = (meta.get("data_layer") if isinstance(meta, dict) else None) \
-        or getattr(info, "data_layer", None) or getattr(info, "target_layer", None)
+    layer = (
+        (meta.get("data_layer") if isinstance(meta, dict) else None)
+        or getattr(info, "data_layer", None)
+        or getattr(info, "target_layer", None)
+    )
     return str(layer or "").lower()
 
 

@@ -1,4 +1,5 @@
 """A temperature or a percentage with no rule gets a plausible range, not 0 to 1000."""
+
 from lakelogic.core.generator import _match_semantic_hint
 
 

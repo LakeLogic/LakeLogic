@@ -167,16 +167,19 @@ def test_unknown_member_leaves_a_plain_date_column_empty():
 
     from lakelogic.core.materialization import _inject_unknown_member_pandas
 
-    data = pd.DataFrame({
-        "store_code": ["ST01"],
-        "opened_date": [dt.date(2019, 4, 1)],
-        "effective_from": ["2026-01-01"],
-        "effective_to": ["9999-12-31"],
-        "is_current": [True],
-        "_sk": ["a1"],
-    })
+    data = pd.DataFrame(
+        {
+            "store_code": ["ST01"],
+            "opened_date": [dt.date(2019, 4, 1)],
+            "effective_from": ["2026-01-01"],
+            "effective_to": ["9999-12-31"],
+            "is_current": [True],
+            "_sk": ["a1"],
+        }
+    )
     out = _inject_unknown_member_pandas(
-        data, ["store_code"], {"surrogate_key": "_sk"}, {"enabled": True, "surrogate_key_value": "-1"})
+        data, ["store_code"], {"surrogate_key": "_sk"}, {"enabled": True, "surrogate_key_value": "-1"}
+    )
     unknown = out[out["_sk"] == "-1"].iloc[0]
     assert unknown["opened_date"] is None
     pa.Table.from_pandas(out[["store_code", "opened_date"]], preserve_index=False)  # does not raise
@@ -191,15 +194,18 @@ def test_unknown_member_leaves_a_decimal_column_empty():
 
     from lakelogic.core.materialization import _inject_unknown_member_pandas
 
-    data = pd.DataFrame({
-        "account_id": ["A1"],
-        "annual_revenue": [Decimal("1200.50")],
-        "effective_from": ["2026-01-01"],
-        "effective_to": ["9999-12-31"],
-        "is_current": [True],
-        "_sk": ["a1"],
-    })
+    data = pd.DataFrame(
+        {
+            "account_id": ["A1"],
+            "annual_revenue": [Decimal("1200.50")],
+            "effective_from": ["2026-01-01"],
+            "effective_to": ["9999-12-31"],
+            "is_current": [True],
+            "_sk": ["a1"],
+        }
+    )
     out = _inject_unknown_member_pandas(
-        data, ["account_id"], {"surrogate_key": "_sk"}, {"enabled": True, "surrogate_key_value": "-1"})
+        data, ["account_id"], {"surrogate_key": "_sk"}, {"enabled": True, "surrogate_key_value": "-1"}
+    )
     assert out[out["_sk"] == "-1"].iloc[0]["annual_revenue"] is None
     pa.Table.from_pandas(out[["account_id", "annual_revenue"]], preserve_index=False)

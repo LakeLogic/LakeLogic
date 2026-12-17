@@ -141,14 +141,22 @@ def test_unix_timestamp_runs_on_polars():
     pauses) runs on polars: UNIX_TIMESTAMP(ts) becomes EXTRACT(EPOCH FROM ts)."""
     from lakelogic.engines.polars import PolarsAdapter
 
-    df = pl.DataFrame({"reported_at": [dt.datetime(2026, 1, 1, 0)], "completed_at": [dt.datetime(2026, 1, 1, 3)],
-                       "paused_hours": [2.0]})
+    df = pl.DataFrame(
+        {
+            "reported_at": [dt.datetime(2026, 1, 1, 0)],
+            "completed_at": [dt.datetime(2026, 1, 1, 3)],
+            "paused_hours": [2.0],
+        }
+    )
     sql = PolarsAdapter._normalize_sql(
-        "SELECT UNIX_TIMESTAMP(completed_at)-UNIX_TIMESTAMP(reported_at) >= COALESCE(paused_hours,0)*3600 AS ok FROM t")
+        "SELECT UNIX_TIMESTAMP(completed_at)-UNIX_TIMESTAMP(reported_at) >= COALESCE(paused_hours,0)*3600 AS ok FROM t"
+    )
     assert pl.SQLContext(t=df).execute(sql, eager=True)["ok"].to_list() == [True]
 
 
-@pytest.mark.parametrize("left_alone", ["UNIX_TIMESTAMP()", "UNIX_TIMESTAMP(s, 'yyyy-MM-dd')", "unix_timestamp(f(a, b)"])
+@pytest.mark.parametrize(
+    "left_alone", ["UNIX_TIMESTAMP()", "UNIX_TIMESTAMP(s, 'yyyy-MM-dd')", "unix_timestamp(f(a, b)"]
+)
 def test_unix_timestamp_forms_epoch_cannot_express_are_left_alone(left_alone):
     from lakelogic.engines.polars import _unix_timestamp_to_epoch
 

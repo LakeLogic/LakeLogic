@@ -60,11 +60,11 @@ def _unix_timestamp_to_epoch(sql: str) -> str:
             elif ch == "," and depth == 1:
                 top_comma = True
             j += 1
-        arg = sql[m.end():j - 1]
+        arg = sql[m.end() : j - 1]
         if depth or top_comma or not arg.strip():
             out.append(sql[i:j])  # unbalanced, or a form EPOCH cannot express: leave it
         else:
-            out.append(sql[i:m.start()] + f"EXTRACT(EPOCH FROM {_unix_timestamp_to_epoch(arg)})")
+            out.append(sql[i : m.start()] + f"EXTRACT(EPOCH FROM {_unix_timestamp_to_epoch(arg)})")
         i = j
 
 
