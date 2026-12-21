@@ -69,12 +69,16 @@ def test_scd2_time_grows_with_the_rows_not_their_square():
     assert time.perf_counter() - start < 30  # about 0.5 s; row by row it took minutes
 
 
-@pytest.mark.parametrize("strategy,fmt", [("scd2", "delta"), ("scd2", "parquet"), ("merge", "delta"), ("merge", "parquet")])
+@pytest.mark.parametrize(
+    "strategy,fmt", [("scd2", "delta"), ("scd2", "parquet"), ("merge", "delta"), ("merge", "parquet")]
+)
 @pytest.mark.parametrize("made_by", ["hash", "uuid"])
 def test_a_stored_surrogate_key_never_changes(tmp_path, strategy, fmt, made_by):
     target = tmp_path / ("t" if fmt == "delta" else "t.parquet")
     cfg = {"surrogate_key": "sk", "surrogate_key_strategy": made_by}
-    extra = {"scd2": {**cfg, "change_date_field": "ts", "track_columns": ["v"]}} if strategy == "scd2" else {"scd1": cfg}
+    extra = (
+        {"scd2": {**cfg, "change_date_field": "ts", "track_columns": ["v"]}} if strategy == "scd2" else {"scd1": cfg}
+    )
     read = pl.read_delta if fmt == "delta" else pl.read_parquet
     keys = []
     for day in ("2026-01-01", "2026-02-01", "2026-03-01"):

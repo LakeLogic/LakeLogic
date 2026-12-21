@@ -240,7 +240,9 @@ def test_quarantine_table_duckdb_and_sqlite_writers(monkeypatch, tmp_path):
         def close(self):
             executed.append("closed")
 
-    monkeypatch.setitem(sys.modules, "duckdb", types.SimpleNamespace(connect=lambda database, **_: FakeDuckConnection()))
+    monkeypatch.setitem(
+        sys.modules, "duckdb", types.SimpleNamespace(connect=lambda database, **_: FakeDuckConnection())
+    )
     contract = _contract(_base_path=tmp_path, metadata={})
     duck_result = q._write_quarantine_table_duckdb(pdf, contract, "analytics.quarantine_orders", {})
     assert duck_result["rows_written"] == 1

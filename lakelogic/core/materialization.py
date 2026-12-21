@@ -2832,7 +2832,8 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
         for c in new_df.columns:
             # A whole number with blanks stays whole: as a float it loses digits past 2**53.
             if c in incoming.columns and (
-                pd.api.types.is_extension_array_dtype(incoming[c].dtype) and pd.api.types.is_integer_dtype(incoming[c].dtype)
+                pd.api.types.is_extension_array_dtype(incoming[c].dtype)
+                and pd.api.types.is_integer_dtype(incoming[c].dtype)
             ):
                 new_df[c] = new_df[c].astype(incoming[c].dtype)
 
@@ -5279,7 +5280,11 @@ def _write_iceberg_via_catalog(df, table_identifier: str, contract, mat, strateg
         # no history at all. The result is committed as one overwrite (a new snapshot).
         import pandas as _pd
 
-        existing = _arrow_to_pandas_exact(tbl.scan().to_arrow()) if tbl is not None else _pd.DataFrame(columns=arrow.schema.names)
+        existing = (
+            _arrow_to_pandas_exact(tbl.scan().to_arrow())
+            if tbl is not None
+            else _pd.DataFrame(columns=arrow.schema.names)
+        )
         incoming = _arrow_to_pandas_exact(arrow)
         if strategy == "scd2":
             scd2_cfg = dict(getattr(mat, "scd2", None) or {})
@@ -6152,7 +6157,10 @@ def _materialize_primary(
                             # The key is a hash of the primary key, so the incoming rows carry the
                             # same key the table holds; the unknown member is added once, below.
                             arrow_data = _scd1_seeded_arrow(
-                                _arrow_to_pandas_exact(arrow_data), primary_key, {**_scd1, "unknown_member": {}}, contract
+                                _arrow_to_pandas_exact(arrow_data),
+                                primary_key,
+                                {**_scd1, "unknown_member": {}},
+                                contract,
                             )
                         # A stored key is kept: facts point at it, and a ``uuid`` is new every run.
                         _sk = _scd1.get("surrogate_key")
