@@ -113,6 +113,28 @@ export POLARS_ENGINE_AFFINITY=streaming
 
 Contracts that take a "first" or "last" value without an order column can give different results on the streaming engine.
 
+### DuckDB 2
+
+LakeLogic runs on DuckDB 1 and DuckDB 2. Rules mean the same on both: in a rule, `~` always asks for the whole value to match, although DuckDB 2 on its own reads `~` as "contains". Database files LakeLogic writes stay readable by DuckDB 1.
+
+### On Linux: set the memory option
+
+On some newer Linux kernels, Polars and DuckDB can return wrong values (zeros) because of how their memory allocator gives memory back. Set these before starting Python, in your shell, job or container:
+
+```bash
+export _RJEM_MALLOC_CONF=muzzy_decay_ms:0
+export DUCKDB_JE_MALLOC_CONF=muzzy_decay_ms:0
+```
+
+In a Dockerfile:
+
+```dockerfile
+ENV _RJEM_MALLOC_CONF=muzzy_decay_ms:0
+ENV DUCKDB_JE_MALLOC_CONF=muzzy_decay_ms:0
+```
+
+Windows and macOS do not need it.
+
 After installing, warm your environment for Delta Lake support:
 
 ```bash

@@ -52,9 +52,9 @@ dependencies = [
     "Jinja2>=3.1.0",
     "sqlglot>=20.0.0",
     "polars>=0.20.0,<3",
-    # Core runs on DuckDB 1 and 2 (engines/duckdb_version.py holds what differs). <2 until the
-    # owner moves to DuckDB 2: raise the four limits in this file together.
-    "duckdb>=0.9.0,<2",
+    # Core runs on DuckDB 1 and 2 (engines/duckdb_version.py holds what differs). The four
+    # limits in this file move together.
+    "duckdb>=0.9.0,<3",
     # DuckDB imports pytz for timezone values and pandas 3 no longer installs it, so a fresh
     # install failed on the first timestamp with a time zone (2026-11-22). Databricks Runtime
     # ships pytz, so a loose floor adds nothing there.
@@ -104,7 +104,7 @@ cli = [
 # Engine extras — install what you need: pip install lakelogic[engines]
 engines = [
     "polars>=0.20.0,<3",
-    "duckdb>=0.9.0,<2",
+    "duckdb>=0.9.0,<3",
     "pyarrow>=23.0.1",
     "deltalake>=1.0.0",
     "sqlglot>=20.0.0",
@@ -140,7 +140,7 @@ delta = [
     "google-cloud-storage>=2.10.0",  # GCP GCS access
 ]
 polars = ["polars>=0.20.0,<3", "deltalake>=1.0.0", "lxml>=4.9.0", "openpyxl>=3.1.0", "xlrd>=2.0.1"]
-duckdb = ["duckdb>=0.9.0,<2", "pandas>=2.0.0", "pyarrow>=23.0.1", "deltalake>=1.0.0", "lxml>=4.9.0", "openpyxl>=3.1.0", "xlrd>=2.0.1"]
+duckdb = ["duckdb>=0.9.0,<3", "pandas>=2.0.0", "pyarrow>=23.0.1", "deltalake>=1.0.0", "lxml>=4.9.0", "openpyxl>=3.1.0", "xlrd>=2.0.1"]
 spark = ["pyspark>=3.3.0"]
 # Record matching (a contract's `match` block). MIT licensed.
 matching = ["rapidfuzz>=3.10,<4", "numpy>=1.24"]
@@ -241,7 +241,7 @@ dev = [
 all = [
     "typer>=0.9.0",
     "polars>=0.20.0,<3",
-    "duckdb>=0.9.0,<2",
+    "duckdb>=0.9.0,<3",
     "pyarrow>=23.0.1",
     "deltalake>=1.0.0",
     "sqlglot>=20.0.0",
@@ -426,6 +426,10 @@ constraint-dependencies = [
     "pillow>=13.0.0",  # 13.0: JPEG/TIFF/FPX heap overflows (12.1.1: CVE-2026-25990 PSD OOB write)
     "orjson>=3.11.6",  # CVE-2025-67221 recursion DoS on deeply nested JSON
     "pytest>=9.0.3",  # CVE-2025-71176 predictable tmpdir symlink attack
+    # LOCAL GATE ONLY (2026-12-21): Windows Smart App Control on the release machine blocks the DuckDB
+    # 2.0.1 sqlite extension; 2.0.0 loads. Not in the package metadata: users still get the newest 2.x.
+    # Remove once 2.0.1 (or newer) loads locally.
+    "duckdb!=2.0.1",
     # SSRF (#93, fixed 0.24.0) and stored XSS (#94, fixed 0.24.1).
     "unstructured>=0.24.1",
 ]

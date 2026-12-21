@@ -121,14 +121,34 @@ def unescape_spark_literals(sql: str) -> str:
     return "".join(parts)
 
 
-_SILENT = re.compile(r"\b(REGEXP_REPLACE|FROM_JSON)\s*\(|\bLATERAL\s+VIEW\b|\bRLIKE\b", re.IGNORECASE)
+_SILENT = re.compile(
+    r"\b(REGEXP_REPLACE|FROM_JSON|DATEDIFF|MONTHS_BETWEEN)\s*\(|\bLATERAL\s+VIEW\b|\bRLIKE\b", re.IGNORECASE
+)
+
+#: A list read by position, ``x[0]`` or ``split(p, ' ')[1]``: Spark counts from 0, DuckDB and Polars SQL
+#: from 1, so ``[0]`` was NULL and ``[1]`` the wrong item, with no error (blueprint Gold, 2026-12-21).
+_LIST_POSITION = re.compile(r"[\w)\]]\s*\[\s*-?\d+\s*\]")
+
+
+def _outside_literals(sql: str) -> str:
+    out, at = [], 0
+    for start, end, _ in _iter_literals(sql):
+        out.append(sql[at:start])
+        at = end
+    return "".join(out) + sql[at:]
+
+
+def reads_a_list_by_position(sql: str) -> bool:
+    """True when ``sql`` reads a list by position, which Spark counts from 0 and Polars SQL from 1."""
+    return "[" in sql and bool(_LIST_POSITION.search(_outside_literals(sql)))
 
 
 def needs_spark_translation(sql: str) -> bool:
     """True when ``sql`` holds Spark that DuckDB runs differently (or refuses), so the translation
     should be tried first: REGEXP_REPLACE (global in Spark), FROM_JSON with a DDL schema, LATERAL VIEW,
-    RLIKE, or a backslash in a string literal (Spark unescapes it)."""
-    if _SILENT.search(sql):
+    RLIKE, DATEDIFF, MONTHS_BETWEEN, a list read by position, or a backslash in a string literal
+    (Spark unescapes it)."""
+    if _SILENT.search(sql) or reads_a_list_by_position(sql):
         return True
     return any("\\" in body for _, _, body in _iter_literals(sql))
 
@@ -245,7 +265,51 @@ def _joined_list(node: exp.ConcatWs) -> exp.Expression:
     return joined
 
 
+def _as_written(value: exp.Expression) -> exp.Expression:
+    """The argument sqlglot wrapped in ``CAST(... AS DATE)`` when it read Spark's DATEDIFF."""
+    if isinstance(value, exp.TsOrDsToDate) and value.this is not None and not value.args.get("format"):
+        return value.this
+    if isinstance(value, exp.Cast) and value.to.is_type("date"):
+        return value.this
+    return value
+
+
+def _timestamp(value: exp.Expression) -> str:
+    return f"CAST({value.sql('duckdb')} AS TIMESTAMP)"
+
+
+def _datediff_in_units(node: exp.DateDiff) -> exp.Expression:
+    """Spark's ``DATEDIFF(unit, start, end)``: whole units between two times, as TIMESTAMPDIFF.
+    sqlglot cast both to DATE, so minutes and hours came out 0 (blueprint Gold, 2026-12-21);
+    DuckDB's DATE_SUB counts whole units the same way (10:59:59 to 11:00:00 is 0 hours)."""
+    unit = node.args["unit"].name.lower()
+    end, start = _timestamp(_as_written(node.this)), _timestamp(_as_written(node.expression))
+    return exp.Paren(this=sqlglot.parse_one(f"DATE_SUB('{unit}', {start}, {end})", read="duckdb"))
+
+
+def _months_between(node: exp.MonthsBetween) -> exp.Expression:
+    """Spark's ``MONTHS_BETWEEN(a, b[, roundOff])``: whole months, plus the rest as a share of a
+    31-day month counted to the second, unless both fall on the same day of the month or both on
+    a month end; rounded to 8 places unless roundOff is false. In brackets: sqlglot's form had
+    none, so ``MONTHS_BETWEEN(a, b) / 12`` divided only the fraction (blueprint Gold, 2026-12-21)."""
+    a, b = _timestamp(node.this), _timestamp(node.expression)
+    seconds = "(EPOCH({t}) - EPOCH(DATE_TRUNC('day', {t})))"
+    value = (
+        f"((YEAR({a}) - YEAR({b})) * 12 + MONTH({a}) - MONTH({b}) + CASE "
+        f"WHEN DAY({a}) = DAY({b}) OR (DAY({a}) = DAY(LAST_DAY({a})) AND DAY({b}) = DAY(LAST_DAY({b}))) THEN 0 "
+        f"ELSE ((DAY({a}) - DAY({b})) * 86400 + {seconds.format(t=a)} - {seconds.format(t=b)}) / 2678400.0 END)"
+    )
+    roundoff = node.args.get("roundoff")
+    if not (isinstance(roundoff, exp.Boolean) and roundoff.this is False) and str(roundoff or "").upper() != "FALSE":
+        value = f"ROUND({value}, 8)"
+    return exp.Paren(this=sqlglot.parse_one(value, read="duckdb"))
+
+
 def _rewrite(node: exp.Expression) -> exp.Expression:
+    if isinstance(node, exp.DateDiff) and node.args.get("unit") is not None:
+        return _datediff_in_units(node)
+    if isinstance(node, exp.MonthsBetween):
+        return _months_between(node)
     if isinstance(node, exp.ConcatWs) and len(node.expressions) == 2 and not IS_DUCKDB_2:
         return _joined_list(node)
     if isinstance(node, (exp.DateTrunc, exp.TimestampTrunc)):

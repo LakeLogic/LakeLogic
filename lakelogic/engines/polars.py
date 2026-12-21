@@ -9,7 +9,7 @@ from loguru import logger
 
 from lakelogic.core.markers import CARRIED_MARKERS
 from lakelogic.core.pattern_sql import for_duckdb
-from lakelogic.engines.duckdb_sql import duckdb_candidates, unescape_spark_literals
+from lakelogic.engines.duckdb_sql import duckdb_candidates, reads_a_list_by_position, unescape_spark_literals
 from lakelogic.engines.polars_sql import SQLContext
 from lakelogic.engines.polars_version import KEEP_EMPTY
 from lakelogic.engines.base import EngineAdapter, TransformationFailed, struct_drift_errors, null_means_no_rows
@@ -391,6 +391,10 @@ class PolarsAdapter(EngineAdapter):
             # Spark unescapes string literals ('\\d' is the regex \d); polars SQL takes them as
             # written, so a rule or transform spelled for Spark never matched. `sql` itself stays
             # Spark-escaped: the DuckDB fallback translates it from Spark.
+            if reads_a_list_by_position(sql):
+                # Polars SQL counts list positions from 1 and Spark from 0: the answer would be
+                # the next item, with no error. The DuckDB path below translates the position.
+                raise ValueError("a list read by position runs through the Spark translation")
             res = ctx.execute(unescape_spark_literals(sql))
             return res.collect().lazy()
         except Exception as exc:
