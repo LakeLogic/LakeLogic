@@ -10,6 +10,14 @@ from lakelogic.core.models import DataContract
 from lakelogic.core.run_log import _write_run_log_table
 
 
+@pytest.fixture(autouse=True)
+def _own_dlt_folder(tmp_path, monkeypatch):
+    """dlt keeps pipeline state under ~/.dlt by default. A half-written pipeline left there by an
+    earlier run failed these tests with a missing `normalized` folder (2026-12-21), so each test
+    gets its own."""
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
+
+
 def _contract(db):
     return DataContract(
         version="1.0.0",

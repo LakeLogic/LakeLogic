@@ -54,7 +54,7 @@ def _rows(tmp_path):
     try:
         con.execute("INSTALL ducklake; LOAD ducklake;")
         con.execute(f"ATTACH 'ducklake:{tmp_path / 'catalog.ducklake'}' AS lake (DATA_PATH '{tmp_path / 'data'}/')")
-        return con.execute("SELECT * FROM lake.dims.dim_driver").pl()
+        return con.sql("SELECT * FROM lake.dims.dim_driver").pl()
     finally:
         con.close()
 

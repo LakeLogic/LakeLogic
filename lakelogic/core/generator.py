@@ -8393,7 +8393,9 @@ class DataGenerator:
                                 .alias(col_name)
                             )
                         else:
-                            cast_exprs.append(pl.col(col_name).cast(dtype, strict=False).alias(col_name))
+                            from lakelogic.engines.polars import PolarsAdapter
+
+                            cast_exprs.append(PolarsAdapter._cast_as(pl.col(col_name), current, dtype).alias(col_name))
             if cast_exprs:
                 df = df.with_columns(cast_exprs)
 

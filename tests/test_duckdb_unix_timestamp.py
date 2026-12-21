@@ -47,7 +47,7 @@ def test_default_layout_string_and_date_arguments():
 
 def test_no_argument_is_now():
     sql = spark_to_duckdb("SELECT UNIX_TIMESTAMP() AS n")
-    assert _con().sql(sql).fetchone()[0] > 1_700_000_000
+    assert _con().sql(sql).fetchall()[0][0] > 1_700_000_000
 
 
 def test_lag_of_a_timestamp_like_parcel_scan():
@@ -98,4 +98,4 @@ def test_date_trunc_of_a_string_is_cast_to_timestamp_on_duckdb():
     sql = spark_to_duckdb("SELECT DATE_TRUNC('HOUR', ts) AS h FROM t")
     assert "CAST(ts AS TIMESTAMP)" in sql
     duckdb.sql("CREATE OR REPLACE TABLE t AS SELECT '2026-12-10 13:45:00' AS ts")
-    assert str(duckdb.sql(sql).fetchone()[0]) == "2026-12-10 13:00:00"
+    assert str(duckdb.sql(sql).fetchall()[0][0]) == "2026-12-10 13:00:00"

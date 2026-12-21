@@ -94,9 +94,9 @@ def _open_where(frameworks: Iterable[str], system: Optional[str]) -> str:
 def _connect(backend: str, database: str):
     Path(database).parent.mkdir(parents=True, exist_ok=True)
     if backend == "duckdb":
-        import duckdb
+        from lakelogic.engines.duckdb_version import open_file
 
-        return duckdb.connect(database=str(database))
+        return open_file(database)
     import sqlite3
 
     return sqlite3.connect(str(database))

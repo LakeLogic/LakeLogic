@@ -88,10 +88,10 @@ def _load_link_frames(contract: Any, good_df: Any, engine_name: str) -> Dict[str
                     sql = qry.replace("{link}", link.name) if qry else f"SELECT * FROM {link.name} WHERE {flt}"
                     frame = spark.sql(sql)
                 else:
-                    import polars as pl
+                    from lakelogic.engines.polars_sql import SQLContext
 
                     sql = qry.replace("{link}", link.name) if qry else f"SELECT * FROM {link.name} WHERE {flt}"
-                    frame = pl.SQLContext(frames={link.name: frame}).execute(sql, eager=True)
+                    frame = SQLContext(frames={link.name: frame}).execute(sql, eager=True)
 
             cols = list(getattr(link, "columns", None) or [])
             if cols:

@@ -40,6 +40,8 @@ from typing import List, Optional
 import sqlglot
 from sqlglot import exp
 
+from lakelogic.engines.duckdb_version import IS_DUCKDB_2
+
 _DEFAULT_FMT = "%Y-%m-%d %H:%M:%S"
 
 # Spark's string-literal escapes (unescapeSQLString). Any other escaped character is kept without its
@@ -224,7 +226,28 @@ def _trunc_unit(node: exp.Expression) -> exp.Expression:
     return new
 
 
+#: Marks a ``CONCAT_WS(sep, <list>)`` written by ``_joined_list``.
+_JOINED_LIST = "/* list joined */"
+
+
+def _joined_list(node: exp.ConcatWs) -> exp.Expression:
+    """``CONCAT_WS(sep, x)`` as Spark joins it when ``x`` is a list: ``a,b``. DuckDB 1 writes ``[a, b]``
+    (LakeConform gold_fact_order_summary.skus, 2026-12-20); DuckDB 2 does as Spark. The type of ``x`` is
+    not known here, so it is asked for at run time; joining one plain value gives that value."""
+    sep, x = (e.sql("duckdb") for e in node.expressions)
+    as_list = f"from_json(to_json({x}), '[\"VARCHAR\"]')"
+    joined = sqlglot.parse_one(
+        f"COALESCE(CASE WHEN json_type(to_json({x})) = 'ARRAY' THEN array_to_string({as_list}, {sep}) "
+        f"ELSE CAST({x} AS VARCHAR) END, '')",
+        read="duckdb",
+    )
+    joined.add_comments([_JOINED_LIST[2:-2]])
+    return joined
+
+
 def _rewrite(node: exp.Expression) -> exp.Expression:
+    if isinstance(node, exp.ConcatWs) and len(node.expressions) == 2 and not IS_DUCKDB_2:
+        return _joined_list(node)
     if isinstance(node, (exp.DateTrunc, exp.TimestampTrunc)):
         node = _trunc_unit(node)
     if isinstance(node, exp.DateTrunc) and not isinstance(node.parent, exp.Cast):
@@ -272,7 +295,12 @@ def duckdb_candidates(sql: str) -> List[str]:
     """The SQL to try on DuckDB, in order. Spark that DuckDB runs differently (``needs_spark_translation``)
     goes translated first; anything else runs as written first, so SQL that already ran keeps running
     exactly as written, and the translation is the retry."""
-    translated = spark_to_duckdb(sql)
+    from lakelogic.core.pattern_sql import for_duckdb
+
+    as_written, translated = for_duckdb(sql), spark_to_duckdb(sql)
     if not translated or translated == sql:
-        return [sql]
-    return [translated, sql] if needs_spark_translation(sql) else [sql, translated]
+        return [as_written]
+    joins_list = _JOINED_LIST in translated and _JOINED_LIST not in sql
+    if joins_list or needs_spark_translation(sql):
+        return [translated, as_written]
+    return [as_written, translated]

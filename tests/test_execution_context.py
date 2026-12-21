@@ -51,9 +51,9 @@ def test_capture_polars_and_duckdb_contexts(monkeypatch):
     class FakeConn:
         def execute(self, query):
             if "threads" in query:
-                return types.SimpleNamespace(fetchone=lambda: [4])
+                return types.SimpleNamespace(fetchall=lambda: [(4,)])
             if "memory_limit" in query:
-                return types.SimpleNamespace(fetchone=lambda: ["1GB"])
+                return types.SimpleNamespace(fetchall=lambda: [("1GB",)])
             return types.SimpleNamespace(fetchall=lambda: [("httpfs",), ("parquet",)])
 
         def close(self):

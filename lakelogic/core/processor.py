@@ -125,6 +125,8 @@ def _quarantine_failing_groups(
     # One GROUP BY query per rule where the rule is a plain aggregate (the common case): one SQL
     # call per group cost 0.76 s for 1,000 symbols (2026-11-19). Rules it cannot rewrite safely
     # keep the per-group loop below.
+    from lakelogic.engines.polars_sql import SQLContext
+
     looped = []
     for rule in rules:
         grouped = _grouped_rule_values(rule.sql.replace("{dataset}", dataset or "source"), good_df, scope, dataset)
@@ -141,7 +143,7 @@ def _quarantine_failing_groups(
                 bad_keys.setdefault(tuple(keys), []).append(rule.name)
     rules = looped
     for keys, group in good_df.group_by(scope, maintain_order=True) if rules else []:
-        ctx = pl.SQLContext(source=group, eager=True)
+        ctx = SQLContext(source=group, eager=True)
         if dataset and dataset != "source":
             ctx.register(dataset, group)
         for rule in rules:
@@ -191,9 +193,10 @@ def _grouped_rule_values(sql: str, frame: Any, scope: List[str], dataset: Option
     or None when the rule is not a single-aggregate SELECT over one table (no GROUP BY,
     HAVING, join, subquery, window or DISTINCT) and must be checked group by group."""
     try:
-        import polars as pl
         import sqlglot
         from sqlglot import exp
+
+        from lakelogic.engines.polars_sql import SQLContext
 
         tree = sqlglot.parse_one(sql, read="duckdb")
         if not isinstance(tree, exp.Select) or len(tree.expressions) != 1:
@@ -214,7 +217,7 @@ def _grouped_rule_values(sql: str, frame: Any, scope: List[str], dataset: Option
         grouped.set("group", exp.Group(expressions=[exp.column(c, quoted=True) for c in scope]))
 
         def _run(df):
-            ctx = pl.SQLContext(source=df, eager=True)
+            ctx = SQLContext(source=df, eager=True)
             if dataset and dataset != "source":
                 ctx.register(dataset, df)
             return ctx
@@ -731,8 +734,8 @@ class ValidationResult:
                 if isinstance(res, int):
                     return res
                 # DuckDB relation — .count() returns a cursor
-                if hasattr(res, "fetchone"):
-                    return res.fetchone()[0]
+                if hasattr(res, "fetchall"):
+                    return res.fetchall()[0][0]
             except Exception:
                 pass
         # Pandas / list / anything with len()
@@ -2155,6 +2158,81 @@ class DataProcessor:
                 pass
         return [{k: (file_path if v == local else v) for k, v in r.items()} for r in rows]
 
+    def _read_document_files(self, spark: Any, file_paths: list, cfg: Any) -> list:
+        """Every row of a folder of documents, for a contract whose reader opens FILES.
+
+        LakeLogic's own reader goes first, on Spark's workers where there are enough documents.
+        The model of ``extraction.escalate`` then reads, from here, the ones it read badly: several
+        at once (``extraction.concurrency``) and within ``extraction.max_cost_per_run``. Rows keep
+        the order of the files."""
+        from lakelogic.core.document_batch import ModelBudget, in_order, read_on_cluster
+        from lakelogic.engines.llm import (
+            extract_file,
+            finish_reading,
+            first_reading,
+            log_spending,
+            needs_model,
+            read_nothing,
+            reader_failures,
+            unreadable_document,
+        )
+
+        provider = str(getattr(cfg, "provider", "") or "").lower()
+        logger.info(f"File extraction: provider={provider}, files={len(file_paths)}")
+
+        def opened(fp: Any, read: Any) -> list:
+            return self._extract_file_via_spark(
+                spark, fp, cfg, read, None if spark is not None else self._get_cloud_storage_options(fp)
+            )
+
+        budget = ModelBudget(getattr(cfg, "max_cost_per_run", None))
+        done: dict = {}  # file -> its rows, or the error that stopped it
+        for_model: list = []
+        own = provider == "document"
+        on_cluster = read_on_cluster(spark, file_paths, lambda local: first_reading(local, cfg)) if own else {}
+        for fp in file_paths:
+            try:
+                if not own:
+                    done[fp] = opened(fp, extract_file)
+                    continue
+                reading = on_cluster.pop(str(fp), None) or opened(fp, lambda local, c: [first_reading(local, c)])[0]
+                if needs_model(reading, cfg):
+                    for_model.append((fp, reading))
+                else:
+                    done[fp] = finish_reading(str(fp), reading, cfg)
+            except Exception as exc:  # noqa: BLE001 - one unreadable file must not hide the rest
+                done[fp] = exc
+
+        def ask(item: tuple) -> Any:
+            fp, reading = item
+            try:
+                return opened(fp, lambda local, c: finish_reading(local, reading, c, budget=budget))
+            except Exception as exc:  # noqa: BLE001
+                return exc
+
+        done.update(zip([fp for fp, _ in for_model], in_order(for_model, ask, getattr(cfg, "concurrency", 1))))
+        if for_model:
+            log_spending(budget, cfg, f"{len(for_model)} of {len(file_paths)} document(s) needed a model")
+
+        rows: list = []
+        errors: list = []
+        for fp in file_paths:
+            got = done[fp]
+            if isinstance(got, Exception):
+                logger.warning(f"extract_file failed for {fp}: {got}")
+                errors.append(f"{fp}: {got}")
+                if isinstance(got, ImportError):
+                    self._reader_failures.append(str(got))
+                self._unreadable_files.append(str(fp))
+                rows.extend(filter(None, [unreadable_document(fp, cfg, got)]))
+                continue
+            rows.extend(got)
+            self._reader_failures.extend(reader_failures(got))
+            if read_nothing(got, cfg):
+                self._unreadable_files.append(str(fp))
+        self._raise_if_all_files_failed(provider, file_paths, errors)
+        return rows
+
     def _model_document_frame(self, file_paths: list, fmt: str) -> Any:
         """One row per document — ``{file_column: path, text_column: text}`` — for a MODEL reader.
 
@@ -2202,9 +2280,15 @@ class DataProcessor:
             from pyspark.sql import SparkSession
 
             spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+        from lakelogic.core.document_batch import read_on_cluster
+
+        on_cluster = read_on_cluster(spark, file_paths, lambda local: _one(local, None))
         rows: list = []
         errors: list = []
         for fp in file_paths:
+            if str(fp) in on_cluster:
+                rows.extend({**r, file_col: fp} for r in on_cluster.pop(str(fp)))
+                continue
             try:
                 rows.extend(
                     self._extract_file_via_spark(
@@ -4145,38 +4229,9 @@ class DataProcessor:
                                             "Could not mirror model.fields into "
                                             f"extraction.output_schema: {_mirror_exc}"
                                         )
-                            try:
-                                from ..engines.llm import extract_file as _extract_file, read_nothing as _read_nothing
-                                from ..engines.llm import reader_failures as _reader_failures
-                                from ..engines.llm import unreadable_document as _unreadable
-                            except Exception as _imp_err:
-                                logger.error(
-                                    f"extraction.provider={_ext_prov} requires lakelogic.engines.llm — {_imp_err}"
-                                )
-                                df = pl.DataFrame()
-                            else:
-                                logger.info(f"File extraction: provider={_ext_prov}, files={len(file_paths)}")
-                                _all_rows: list[dict] = []
-                                _file_errors: list[str] = []
-                                for _fp in file_paths:
-                                    try:
-                                        _got = self._extract_file_via_spark(
-                                            None, _fp, _ext_cfg, _extract_file, self._get_cloud_storage_options(_fp)
-                                        )
-                                        _all_rows.extend(_got)
-                                        self._reader_failures.extend(_reader_failures(_got))
-                                        if _read_nothing(_got, _ext_cfg):
-                                            self._unreadable_files.append(str(_fp))
-                                    except Exception as _fe:
-                                        logger.warning(f"extract_file failed for {_fp}: {_fe}")
-                                        _file_errors.append(f"{_fp}: {_fe}")
-                                        if isinstance(_fe, ImportError):
-                                            self._reader_failures.append(str(_fe))
-                                        self._unreadable_files.append(str(_fp))
-                                        _all_rows.extend(filter(None, [_unreadable(_fp, _ext_cfg, _fe)]))
-                                self._raise_if_all_files_failed(_ext_prov, file_paths, _file_errors)
-                                df = pl.DataFrame(_all_rows, infer_schema_length=None) if _all_rows else pl.DataFrame()
-                                self._file_extraction_applied = True
+                            _all_rows = self._read_document_files(None, file_paths, _ext_cfg)
+                            df = pl.DataFrame(_all_rows, infer_schema_length=None) if _all_rows else pl.DataFrame()
+                            self._file_extraction_applied = True
                         elif _scannable:
                             # Lazy: scan each file and concat lazily.
                             # Use diagonal_relaxed so type-inference differences
@@ -5116,49 +5171,22 @@ class DataProcessor:
                         _ext_cfg = getattr(self.contract, "extraction", None)
                         _ext_prov = str(getattr(_ext_cfg, "provider", "") or "").lower()
                         if _ext_cfg and _ext_prov in FILE_PROVIDERS and file_paths:
-                            try:
-                                from ..engines.llm import extract_file as _extract_file, read_nothing as _read_nothing
-                                from ..engines.llm import reader_failures as _reader_failures
-                                from ..engines.llm import unreadable_document as _unreadable
-                            except Exception as _imp_err:
-                                logger.error(
-                                    f"extraction.provider={_ext_prov} requires lakelogic.engines.llm — {_imp_err}"
-                                )
-                                df = spark.createDataFrame([], schema="value string").limit(0)
+                            _all_rows = self._read_document_files(spark, file_paths, _ext_cfg)
+                            self._file_extraction_applied = True
+                            if _all_rows:
+                                # Build an EXPLICIT schema. Bare
+                                # spark.createDataFrame(rows) infers types from
+                                # the data, which fails with CANNOT_DETERMINE_TYPE
+                                # on Spark Connect / serverless when any column is
+                                # all-null — e.g. `file_path` (populated later) or
+                                # an optional metadata field whose regex matched no
+                                # PDF. That silently 0-rows the whole contract.
+                                # All-null columns default to StringType.
+                                _schema, _keys = self._spark_schema_for_extracted_rows(_all_rows)
+                                _tuples = [tuple(r.get(k) for k in _keys) for r in _all_rows]
+                                df = spark.createDataFrame(_tuples, _schema)
                             else:
-                                logger.info(f"File extraction (Spark): provider={_ext_prov}, files={len(file_paths)}")
-                                _all_rows: list[dict] = []
-                                _file_errors: list[str] = []
-                                for _fp in file_paths:
-                                    try:
-                                        _got = self._extract_file_via_spark(spark, _fp, _ext_cfg, _extract_file)
-                                        _all_rows.extend(_got)
-                                        self._reader_failures.extend(_reader_failures(_got))
-                                        if _read_nothing(_got, _ext_cfg):
-                                            self._unreadable_files.append(str(_fp))
-                                    except Exception as _fe:
-                                        logger.warning(f"extract_file failed for {_fp}: {_fe}")
-                                        _file_errors.append(f"{_fp}: {_fe}")
-                                        if isinstance(_fe, ImportError):
-                                            self._reader_failures.append(str(_fe))
-                                        self._unreadable_files.append(str(_fp))
-                                        _all_rows.extend(filter(None, [_unreadable(_fp, _ext_cfg, _fe)]))
-                                self._raise_if_all_files_failed(_ext_prov, file_paths, _file_errors)
-                                self._file_extraction_applied = True
-                                if _all_rows:
-                                    # Build an EXPLICIT schema. Bare
-                                    # spark.createDataFrame(rows) infers types from
-                                    # the data, which fails with CANNOT_DETERMINE_TYPE
-                                    # on Spark Connect / serverless when any column is
-                                    # all-null — e.g. `file_path` (populated later) or
-                                    # an optional metadata field whose regex matched no
-                                    # PDF. That silently 0-rows the whole contract.
-                                    # All-null columns default to StringType.
-                                    _schema, _keys = self._spark_schema_for_extracted_rows(_all_rows)
-                                    _tuples = [tuple(r.get(k) for k in _keys) for r in _all_rows]
-                                    df = spark.createDataFrame(_tuples, _schema)
-                                else:
-                                    df = spark.createDataFrame([], schema="value string").limit(0)
+                                df = spark.createDataFrame([], schema="value string").limit(0)
                             # Skip the regular tabular reader path below
                             return self._run_documents(df, path)
 
@@ -6989,6 +7017,8 @@ class DataProcessor:
         TARGET batches may both be wanted, two identical rejects are one.
         Returns ``(frame, batch_key)``; ``(frame, None)`` when it cannot key the rows."""
         try:
+            import hashlib
+
             import polars as pl
 
             from lakelogic.core.db_writer import BATCH_KEY_COLUMN, ROW_KEYS
@@ -7005,9 +7035,15 @@ class DataProcessor:
             ]
             if not cols:
                 return frame, None
-            keys = frame.select(cols).hash_rows(seed=0, seed_1=1, seed_2=2, seed_3=3)
-            return frame.with_columns((pl.lit("row-") + keys.cast(pl.String)).alias(BATCH_KEY_COLUMN)), ROW_KEYS
-        except Exception:  # noqa: BLE001 - no key just means a plain append
+            # Not Polars' hash_rows: its values change between Polars versions, and these are stored.
+            names = repr(cols)
+            keys = [
+                "row-" + hashlib.sha256((names + repr(row)).encode("utf-8", "surrogatepass")).hexdigest()[:24]
+                for row in frame.select(cols).iter_rows()
+            ]
+            return frame.with_columns(pl.Series(BATCH_KEY_COLUMN, keys, dtype=pl.Utf8)), ROW_KEYS
+        except Exception as exc:  # noqa: BLE001 - no key just means a plain append
+            logger.warning(f"Could not key the rejected rows; a re-run may save them again: {exc}")
             return frame, None
 
     def _batch_fingerprint(self) -> Optional[str]:

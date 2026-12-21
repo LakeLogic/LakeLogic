@@ -8,7 +8,10 @@ import polars as pl
 from loguru import logger
 
 from lakelogic.core.markers import CARRIED_MARKERS
+from lakelogic.core.pattern_sql import for_duckdb
 from lakelogic.engines.duckdb_sql import duckdb_candidates, unescape_spark_literals
+from lakelogic.engines.polars_sql import SQLContext
+from lakelogic.engines.polars_version import KEEP_EMPTY
 from lakelogic.engines.base import EngineAdapter, TransformationFailed, struct_drift_errors, null_means_no_rows
 from lakelogic.core.models import runtime_category
 from lakelogic.core.plain_values import plain_text
@@ -77,7 +80,7 @@ class PolarsAdapter(EngineAdapter):
     _link_cache: Dict[str, pl.LazyFrame] = {}
     engine_name: str = "polars"
 
-    def _get_context(self, source_lf: pl.LazyFrame) -> pl.SQLContext:
+    def _get_context(self, source_lf: pl.LazyFrame) -> SQLContext:
         """
         Creates a SQLContext with the source and all linked dependencies registered.
 
@@ -87,7 +90,7 @@ class PolarsAdapter(EngineAdapter):
         Returns:
             SQLContext with registered tables.
         """
-        ctx = pl.SQLContext()
+        ctx = SQLContext()
         ctx.register(self.contract.dataset or "source", source_lf)
         self._register_links(ctx)
 
@@ -123,7 +126,7 @@ class PolarsAdapter(EngineAdapter):
                     found.add(col)
         return found
 
-    def _register_links(self, ctx: pl.SQLContext) -> None:
+    def _register_links(self, ctx: SQLContext) -> None:
         """
         Register linked reference datasets into a SQLContext.
 
@@ -376,7 +379,7 @@ class PolarsAdapter(EngineAdapter):
             except Exception as _e:
                 logger.debug(f"Could not pre-load cloud path '{_uri}': {_e}")
 
-        ctx = pl.SQLContext()
+        ctx = SQLContext()
         ctx.register("source", lf)
         if self.contract.dataset:
             ctx.register(self.contract.dataset, lf)
@@ -513,8 +516,8 @@ class PolarsAdapter(EngineAdapter):
         """A string column cast to a Datetime/Date. A plain String->Datetime cast accepts only the 'T'
         separator: the "2026-10-01 09:00:00" form that Spark, SQL databases, Excel and most CSV
         exports write became NULL (found reading MongoDB, 2026-10-07). The common forms are parsed
-        explicitly; the plain cast stays as the final fallback so nothing that parsed before
-        regresses. With an offset ("...+02:00", "...Z") first: parsed as an instant and converted to
+        explicitly (Polars 2 cannot cast text to a datetime).
+        With an offset ("...+02:00", "...Z") first: parsed as an instant and converted to
         the target's zone, so a timestamp_tz keeps the moment it names (2026-11-19). Naive forms
         after, read as UTC wall time."""
         _t = col.str.strip_chars()
@@ -529,18 +532,37 @@ class PolarsAdapter(EngineAdapter):
                 )
             ]
             + [
+                # An offset of hours only ("+02"), as PostgreSQL writes it.
+                _t.str.to_datetime("%Y-%m-%dT%H:%M:%S%.f%#z", strict=False, time_zone="UTC").cast(_target, strict=False)
+            ]
+            + [
                 _t.str.to_datetime(fmt, strict=False).cast(_target, strict=False)
                 for fmt in (
                     "%Y-%m-%d %H:%M:%S%.f",
                     "%Y-%m-%dT%H:%M:%S%.f",
                     "%Y-%m-%dT%H:%M:%S%.fZ",
                     "%Y-%m-%d",
+                    "%Y-%m-%dT%H:%M",
+                    "%Y-%m-%dT%H:%M:%S%.f UTC",
                 )
             ]
-            + [col.cast(_target, strict=False)]
+            # A comma before the fraction, as ISO 8601 also allows.
+            + [
+                _t.str.replace(",", ".", literal=True)
+                .str.to_datetime("%Y-%m-%dT%H:%M:%S%.f", strict=False)
+                .cast(_target, strict=False)
+            ]
         )
         out = pl.coalesce(_cands)
         return out.dt.date() if dtype == pl.Date else out
+
+    @classmethod
+    def _cast_as(cls, col: pl.Expr, source, target) -> pl.Expr:
+        """``col`` (of type ``source``) as ``target``, empty where it does not fit. Text becomes a date
+        or timestamp by parsing: Polars 2 removed that cast."""
+        if source == pl.String and (isinstance(target, pl.Datetime) or target in (pl.Datetime, pl.Date)):
+            return cls._spark_string_to_datetime(col, pl.Datetime("us") if target is pl.Datetime else target)
+        return col.cast(target, strict=False)
 
     def _regex_sql(self, field: str, pattern: str) -> str:
         """Polars SQL regex predicate.
@@ -692,7 +714,9 @@ class PolarsAdapter(EngineAdapter):
             col_name = m.group(1)
             logger.debug(f"Native Polars derive: timestamp_micros({col_name}) → cast(Datetime(us, UTC))")
             return lf.with_columns(
-                pl.col(col_name).cast(pl.Datetime(time_unit="us", time_zone="UTC"), strict=False).alias(field_name)
+                self._cast_as(
+                    pl.col(col_name), lf.collect_schema().get(col_name), pl.Datetime(time_unit="us", time_zone="UTC")
+                ).alias(field_name)
             )
 
         # ── Pattern 3: CONCAT(col, 'literal', CAST(col AS VARCHAR)) ──────────
@@ -1022,7 +1046,8 @@ class PolarsAdapter(EngineAdapter):
         if self.contract.transformations:
             step_start = time.perf_counter()
             pre_input_count = raw_count
-            lf = self._apply_pre_transformations(lf)
+            # Computed once here: every later step, count and rule reads the result, not the plan.
+            lf = self._apply_pre_transformations(lf).collect().lazy()
             pre_output_count = self._get_row_count(lf)
             self._add_trace(
                 "Pre-Transformations",
@@ -1033,9 +1058,9 @@ class PolarsAdapter(EngineAdapter):
 
         # 0.5 Apply schema enforcement (casts, missing cols, unknowns)
         step_start = time.perf_counter()
-        schema_input_count = self._get_row_count(lf)
+        schema_input_count = self._get_row_count(lf) if self.contract.transformations else raw_count
         lf, schema_errors = self._apply_schema(lf)
-        schema_output_count = self._get_row_count(lf)
+        schema_output_count = schema_input_count  # casts and columns only: no row is added or removed
         self._add_trace(
             "Schema Enforcement",
             input_rows=schema_input_count,
@@ -1055,10 +1080,10 @@ class PolarsAdapter(EngineAdapter):
         lf_with_errors, internal_cols, _aux_to_drop = self._evaluate_row_rules(
             lf, pre_rules, schema_errors, list(getattr(self, "_type_err_cols", [])), "_rule_"
         )
-        has_errors = pl.col(self.ERROR_COLUMN).list.len() > 0
-        bad_lf = lf_with_errors.filter(has_errors).drop(_aux_to_drop)
-        good_lf = lf_with_errors.filter(~has_errors).drop(
-            internal_cols + _aux_to_drop + [self.ERROR_COLUMN, self.CATEGORY_COLUMN]
+        good_lf, bad_lf = self._split_on_errors(
+            lf_with_errors,
+            good_drops=internal_cols + _aux_to_drop + [self.ERROR_COLUMN, self.CATEGORY_COLUMN],
+            bad_drops=_aux_to_drop,
         )
 
         # Post transforms: GOOD rows only (a quarantined row keeps the shape it failed in).
@@ -1066,7 +1091,7 @@ class PolarsAdapter(EngineAdapter):
         if self.contract.transformations:
             step_start = time.perf_counter()
             post_input_count = self._get_row_count(good_lf)
-            good_lf = self._apply_post_transformations(good_lf, ctx)
+            good_lf = self._apply_post_transformations(good_lf, ctx).collect().lazy()
             self._add_trace(
                 "Post-Transformations",
                 input_rows=post_input_count,
@@ -1076,13 +1101,12 @@ class PolarsAdapter(EngineAdapter):
 
         if post_rules:
             post_with_errors, post_internal, _ = self._evaluate_row_rules(good_lf, post_rules, [], [], "_post_rule_")
-            has_post_errors = pl.col(self.ERROR_COLUMN).list.len() > 0
-            bad_lf = pl.concat(
-                [bad_lf, post_with_errors.filter(has_post_errors).drop(post_internal)], how="diagonal_relaxed"
+            good_lf, post_bad_lf = self._split_on_errors(
+                post_with_errors,
+                good_drops=post_internal + [self.ERROR_COLUMN, self.CATEGORY_COLUMN],
+                bad_drops=post_internal,
             )
-            good_lf = post_with_errors.filter(~has_post_errors).drop(
-                post_internal + [self.ERROR_COLUMN, self.CATEGORY_COLUMN]
-            )
+            bad_lf = pl.concat([bad_lf, post_bad_lf], how="diagonal_relaxed")
 
         bad_lf = bad_lf.with_columns(
             [pl.lit("active").alias("quarantine_state"), pl.lit(False).alias("quarantine_reprocessed")]
@@ -1100,6 +1124,20 @@ class PolarsAdapter(EngineAdapter):
             bad_lf = bad_lf.drop([self.ERROR_COLUMN, self.CATEGORY_COLUMN])
 
         return good_lf.collect(), bad_lf.drop(internal_cols, strict=False).collect()
+
+    def _split_on_errors(
+        self, lf_with_errors: pl.LazyFrame, good_drops: List[str], bad_drops: List[str]
+    ) -> Tuple[pl.LazyFrame, pl.LazyFrame]:
+        """``(good rows, rejected rows)`` from ONE evaluation of the rules.
+
+        As two lazy filters, every row count, every dataset rule and each side of the result read
+        the source and ran every cast and rule again (2026-12-20).
+        """
+        judged = lf_with_errors.collect()
+        has_errors = judged.get_column(self.ERROR_COLUMN).list.len() > 0
+        good = judged.drop(good_drops).filter(~has_errors)
+        bad = judged.drop(bad_drops).filter(has_errors)
+        return good.lazy(), bad.lazy()
 
     def _pivot_first_last(self, lf, plan):
         """A pivot whose aggregations are all first/last, built without SQL; else ``None``.
@@ -1140,10 +1178,10 @@ class PolarsAdapter(EngineAdapter):
             except Exception as exc:
                 logger.warning(f"Rule '{rule.name}': reference '{spec['reference']}' is not loaded: {exc}")
                 continue
-            schema = lf.collect_schema()
+            schema, ref_schema = lf.collect_schema(), ref.collect_schema()
             if spec["kind"] == "referential_integrity":
                 keys = (
-                    ref.select(pl.col(spec["key"]).cast(schema[spec["field"]], strict=False))
+                    ref.select(self._cast_as(pl.col(spec["key"]), ref_schema.get(spec["key"]), schema[spec["field"]]))
                     .drop_nulls()
                     .unique()
                     .collect()
@@ -1161,14 +1199,19 @@ class PolarsAdapter(EngineAdapter):
                 ts_type = schema[spec["event_ts"]]
                 window = (
                     ref.select(
-                        pl.col(spec["reference_key"]).cast(schema[spec["event_key"]], strict=False).alias("__ll_k"),
-                        pl.col(spec["start_field"]).cast(ts_type, strict=False).alias("__ll_s"),
-                        pl.col(spec["end_field"]).cast(ts_type, strict=False).alias("__ll_e"),
+                        *(
+                            self._cast_as(pl.col(spec[k]), ref_schema.get(spec[k]), to).alias(name)
+                            for k, to, name in (
+                                ("reference_key", schema[spec["event_key"]], "__ll_k"),
+                                ("start_field", ts_type, "__ll_s"),
+                                ("end_field", ts_type, "__ll_e"),
+                            )
+                        )
                     )
                     .group_by("__ll_k")
                     .agg(pl.col("__ll_s").max(), pl.col("__ll_e").max())
                 )
-                end = pl.coalesce(pl.col("__ll_e"), pl.lit(str(spec["end_default"])).cast(ts_type, strict=False))
+                end = pl.coalesce(pl.col("__ll_e"), self._cast_as(pl.lit(str(spec["end_default"])), pl.String, ts_type))
                 ts = pl.col(spec["event_ts"])
                 lf = (
                     lf.join(window, left_on=spec["event_key"], right_on="__ll_k", how="left", maintain_order="left")
@@ -1302,7 +1345,7 @@ class PolarsAdapter(EngineAdapter):
         internal_cols = [f"{prefix}{i}" for i in range(len(row_rules))] + list(type_err_cols)
         return lf_with_errors, internal_cols, locals().get("_schema_aux_cols", []) or []
 
-    def _run_dataset_rules(self, lf: pl.LazyFrame, ctx: pl.SQLContext):
+    def _run_dataset_rules(self, lf: pl.LazyFrame, ctx: SQLContext):
         """
         Execute dataset-level quality rules.
 
@@ -1440,6 +1483,7 @@ class PolarsAdapter(EngineAdapter):
             if trans.derive and trans_phase == "pre":
                 logger.debug(f"Pre-Transform [Derive]: {trans.derive.field}")
                 field_name = trans.derive.field
+                _pre_derive_lf = current_lf
                 _resolved = False
 
                 # ── 1st attempt: Native Polars expressions (zero SQL, zero DuckDB) ──
@@ -1459,7 +1503,7 @@ class PolarsAdapter(EngineAdapter):
                         logger.debug(f"Pre-Transform [Derive] failed to pre-materialize: {e_mat}")
 
                     try:
-                        _ctx = pl.SQLContext()
+                        _ctx = SQLContext()
                         _ctx.register("source", current_lf)
                         if self.contract.dataset:
                             _ctx.register(self.contract.dataset, current_lf)
@@ -1478,6 +1522,7 @@ class PolarsAdapter(EngineAdapter):
                         existing = set(current_lf.collect_schema().names())
                         _resolved = True
                     except Exception as e:
+                        current_lf = _pre_derive_lf  # Polars 2 finds a bad query only when its schema is read
                         logger.warning(
                             f"Pre-Transform [Derive] '{field_name}' Polars SQL failed ({e}); trying DuckDB fallback."
                         )
@@ -1632,7 +1677,7 @@ class PolarsAdapter(EngineAdapter):
                         src = src.map_elements(_json_array_items, return_dtype=pl.List(pl.Utf8))
                     if output != trans.explode.field or not isinstance(src, type(pl.col("x"))):
                         current_lf = current_lf.with_columns(src.alias(output))
-                    current_lf = current_lf.explode(output)
+                    current_lf = current_lf.explode(output, **KEEP_EMPTY)
                     existing = set(current_lf.collect_schema().names())
             elif trans.map_values:
                 field = trans.map_values.field
@@ -1656,7 +1701,7 @@ class PolarsAdapter(EngineAdapter):
                 if filter_cfg:
                     logger.debug(f"Pre-Transform [Filter]: {filter_cfg.sql}")
                     try:
-                        ctx = pl.SQLContext()
+                        ctx = SQLContext()
                         ctx.register("source", current_lf)
                         _where = unescape_spark_literals(filter_cfg.sql)
                         current_lf = ctx.execute(f"SELECT * FROM source WHERE {_where}")
@@ -1671,7 +1716,7 @@ class PolarsAdapter(EngineAdapter):
                     _sort_by, _order = self._dedup_order(dedupe_cfg, _sortable)
                     if _sort_by:
                         try:
-                            current_lf = current_lf.sort(_sort_by, descending=(_order == "desc"))
+                            current_lf = current_lf.sort(_sort_by, descending=(_order == "desc"), maintain_order=True)
                         except Exception as _sort_err:
                             # Nested/unorderable columns (list, struct) can't be sorted;
                             # keep the dedup rather than failing the run.
@@ -1716,7 +1761,7 @@ class PolarsAdapter(EngineAdapter):
                     )
         return current_lf
 
-    def _apply_post_transformations(self, lf: pl.LazyFrame, ctx: pl.SQLContext) -> pl.LazyFrame:
+    def _apply_post_transformations(self, lf: pl.LazyFrame, ctx: SQLContext) -> pl.LazyFrame:
         """
         Apply derive, lookup, and any remaining transforms.
 
@@ -1817,7 +1862,7 @@ class PolarsAdapter(EngineAdapter):
                 # ── 2nd attempt: Polars SQL via fresh SQLContext ─────────────────────
                 if not _resolved:
                     try:
-                        _fresh = pl.SQLContext()
+                        _fresh = SQLContext()
                         # Register as LazyFrame — SQLContext holds a strong ref, no GC issue
                         _fresh.register("_step", current_lf)
                         _fresh.register("source", current_lf)
@@ -1855,7 +1900,7 @@ class PolarsAdapter(EngineAdapter):
                         con = duckdb.connect(database=":memory:")
                         con.register("_step", _snap_df)
                         con.register("source", _snap_df)
-                        _snap_result = con.execute(_dq).pl()
+                        _snap_result = con.sql(for_duckdb(_dq)).pl()
                         current_lf = _snap_result.lazy()
                         existing_cols = set(current_lf.collect_schema().names())
                         _resolved = True
@@ -1882,7 +1927,9 @@ class PolarsAdapter(EngineAdapter):
                         if _dt is not None and _cm.group(1) in existing_cols:
                             try:
                                 current_lf = current_lf.with_columns(
-                                    pl.col(_cm.group(1)).cast(_dt, strict=False).alias(field_name)
+                                    self._cast_as(
+                                        pl.col(_cm.group(1)), current_lf.collect_schema().get(_cm.group(1)), _dt
+                                    ).alias(field_name)
                                 )
                                 existing_cols = set(current_lf.collect_schema().names())
                                 _resolved = True
@@ -1896,7 +1943,9 @@ class PolarsAdapter(EngineAdapter):
                         )
                         if _em and _em.group(2) in existing_cols:
                             try:
-                                _de = pl.col(_em.group(2)).cast(pl.Date, strict=False)
+                                _de = self._cast_as(
+                                    pl.col(_em.group(2)), current_lf.collect_schema().get(_em.group(2)), pl.Date
+                                )
                                 _pe = {
                                     "YEAR": _de.dt.year(),
                                     "MONTH": _de.dt.month(),

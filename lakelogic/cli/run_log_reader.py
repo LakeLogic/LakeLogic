@@ -11,6 +11,7 @@ from typing import Dict, Optional, Tuple
 
 from lakelogic.core.metadata_names import resolve_local_file as _mn_file
 from lakelogic.core.models import DataContract
+from lakelogic.engines.duckdb_version import first_row
 
 
 class RunLogReader:
@@ -132,10 +133,12 @@ class RunLogReader:
         con = duckdb.connect(database=str(db_path))
         try:
             try:
-                result = con.execute(
-                    f"SELECT MAX(timestamp) FROM {table_name} WHERE contract = ?",
-                    [key],
-                ).fetchone()
+                result = first_row(
+                    con.execute(
+                        f"SELECT MAX(timestamp) FROM {table_name} WHERE contract = ?",
+                        [key],
+                    )
+                )
             except Exception:
                 return None, "run_log_table_missing"
         finally:

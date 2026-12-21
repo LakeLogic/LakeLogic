@@ -103,6 +103,16 @@ Pick the engine that matches your workload:
 | Analytical queries, fast local SQL | **DuckDB** — SQL-first, great for ad-hoc work |
 | Don't know yet | **Polars** — you can always switch later |
 
+### Polars 2
+
+LakeLogic runs on Polars 1 and Polars 2. On Polars 2 it uses the in-memory engine, because the streaming engine Polars 2 starts with does not keep row order. The setting applies to the whole Python process. To choose the streaming engine, set this before starting Python:
+
+```bash
+export POLARS_ENGINE_AFFINITY=streaming
+```
+
+Contracts that take a "first" or "last" value without an order column can give different results on the streaming engine.
+
 After installing, warm your environment for Delta Lake support:
 
 ```bash

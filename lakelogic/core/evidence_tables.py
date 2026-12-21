@@ -29,6 +29,7 @@ from loguru import logger
 from lakelogic.core.metadata_names import metadata_table_name, resolve_local_file, sibling_table_name
 from lakelogic.core.plain_values import plain_record
 from lakelogic.core.types import arrow_type, ddl_type, spark_type_object
+from lakelogic.engines.duckdb_version import first_row
 
 #: Column name → contract type (resolved per backend by :mod:`lakelogic.core.types`).
 EVIDENCE_COLUMNS: Dict[str, Dict[str, str]] = {
@@ -263,11 +264,10 @@ def delete_evidence_rows(
             options = _build_cloud_opts(target) if _is_cloud_path(target) else None
             DeltaTable(target, storage_options=options).delete(where)
         elif backend == "duckdb":
-            import duckdb
-
             from lakelogic.core.run_log import _duckdb_schema_ref
+            from lakelogic.engines.duckdb_version import open_file
 
-            con = duckdb.connect(database=str(database))
+            con = open_file(database)
             try:
                 schema, _, table = target.rpartition(".")
                 name = f"{_duckdb_schema_ref(con, schema.split('.')[-1])}.{table}" if schema else target
@@ -341,15 +341,17 @@ def read_evidence_rows(
             return [dict(zip(cols, r)) for r in con.execute(sql.format(target), params).fetchall()]
         finally:
             con.close()
-    import duckdb
+    from lakelogic.engines.duckdb_version import open_file
 
-    con = duckdb.connect(database=str(database))
+    con = open_file(database)
     try:
         schema, _, table = target.rpartition(".")
-        if not con.execute(
-            "SELECT 1 FROM information_schema.tables WHERE table_name = ? AND table_schema = ?",
-            [table, schema.split(".")[-1].strip('"') or "main"],
-        ).fetchone():
+        if not first_row(
+            con.execute(
+                "SELECT 1 FROM information_schema.tables WHERE table_name = ? AND table_schema = ?",
+                [table, schema.split(".")[-1].strip('"') or "main"],
+            )
+        ):
             return []
         if schema:
             from lakelogic.core.run_log import _duckdb_schema_ref
@@ -361,11 +363,11 @@ def read_evidence_rows(
 
 
 def _write_duckdb(target: str, database: str, records, cols) -> str:
-    import duckdb
+    from lakelogic.engines.duckdb_version import open_file
 
     db_path = Path(database)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect(database=str(db_path))
+    con = open_file(db_path)
     try:
         if "." in target:
             from lakelogic.core.run_log import _duckdb_schema_ref

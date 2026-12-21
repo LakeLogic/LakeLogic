@@ -206,8 +206,8 @@ def test_a_run_log_without_the_columns_still_produces_a_verdict():
                 raise Exception("Binder Error: column pipeline_run_id does not exist")
 
             class R:
-                def fetchone(self_inner):
-                    return (150, now)
+                def fetchall(self_inner):
+                    return [(150, now)]
 
             return R()
 
@@ -249,8 +249,8 @@ def test_a_row_count_verdict_is_labelled_row_count_not_freshness():
     class Con:
         def execute(self, query):
             class R:
-                def fetchone(self_inner):
-                    return (150, now, "pipe-1", "run-1")
+                def fetchall(self_inner):
+                    return [(150, now, "pipe-1", "run-1")]
 
             return R()
 

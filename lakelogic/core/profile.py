@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from lakelogic.core.pii_names import pii_columns_by_name
+from lakelogic.engines.duckdb_version import up_to
 
 PROFILE_VERSION = "1.0"
 
@@ -367,10 +368,10 @@ class DuckDBExecutor(SqlExecutor):
     def query(self, sql: str):
         cur = self.conn.execute(sql)
         names = [d[0] for d in cur.description]
-        return names, cur.fetchmany(2)  # one aggregate row; a 2nd row is an error, never a scan
+        return names, up_to(cur, 2)  # one aggregate row; a 2nd row is an error, never a scan
 
     def rows(self, sql: str, limit: int):
-        return self.conn.execute(sql).fetchmany(int(limit))
+        return up_to(self.conn.execute(sql), int(limit))
 
     def columns(self, table: str):
         cur = self.conn.execute(f"DESCRIBE {table}")
@@ -1108,7 +1109,7 @@ def profile_files(
             )
             con.register("_profile_src", tbl)
         schema = [(r[0], str(r[1])) for r in con.execute("DESCRIBE _profile_src").fetchall()]
-        sample_df = con.execute("SELECT * FROM _profile_src LIMIT 20").pl()
+        sample_df = con.sql("SELECT * FROM _profile_src LIMIT 20").pl()
         sens = detect_sensitive_columns(
             [n for n, _ in schema], contract=contract, sensitive_columns=sensitive_columns, sample_df=sample_df
         )

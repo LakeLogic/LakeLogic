@@ -15,7 +15,7 @@ from lakelogic.engines.duckdb_sql import spark_to_duckdb
 
 
 def _one(sql: str):
-    return duckdb.sql("WITH t AS (SELECT DATE '2026-12-16' AS d) " + sql).fetchone()[0]
+    return duckdb.sql("WITH t AS (SELECT DATE '2026-12-16' AS d) " + sql).fetchall()[0][0]
 
 
 @pytest.mark.parametrize(

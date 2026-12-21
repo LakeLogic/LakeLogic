@@ -202,7 +202,7 @@ def _write_quarantine_table_duckdb(df: Any, contract, table_name: str, metadata:
         Metadata about the write.
     """
     try:
-        import duckdb
+        from lakelogic.engines.duckdb_version import open_file
     except Exception as exc:
         raise ValueError("DuckDB backend requires duckdb installed.") from exc
 
@@ -226,7 +226,7 @@ def _write_quarantine_table_duckdb(df: Any, contract, table_name: str, metadata:
         schema_name = None
         full_table = table_name
 
-    con = duckdb.connect(database=str(db_path))
+    con = open_file(db_path)
     try:
         if schema_name:
             from lakelogic.core.run_log import _duckdb_schema_ref

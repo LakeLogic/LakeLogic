@@ -12,6 +12,8 @@ import shutil
 
 from loguru import logger
 
+from lakelogic.engines.duckdb_version import first_row
+
 # Canonical SCD2 "beginning-of-time" sentinel: a record's FIRST version opens here
 # unless the contract overrides ``effective_from_default``. Date-only (no time) so it
 # is represented identically on every engine — Spark stores SCD2 dates as timestamps
@@ -534,6 +536,54 @@ def _coerce_declared_temporal(table, contract, existing_schema=None):
     return table
 
 
+def _cast_rounding(column: Any, target: Any) -> Any:
+    """``column`` cast to ``target``; a decimal with more places than the target holds is rounded
+    (half up, as Spark and SQL databases store it). Arrow's own cast refuses it ("would cause data
+    loss"), so a tax of 2.15950 could not be written to a ``decimal(18,2)`` column at all."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if pa.types.is_decimal(column.type) and pa.types.is_decimal(target) and target.scale < column.type.scale:
+        if pa.types.is_decimal128(column.type):
+            # Room for the digit a round-up can add: 9.995 -> 10.00.
+            column = column.cast(pa.decimal128(38, column.type.scale))
+        column = pc.round(column, ndigits=target.scale, round_mode="half_towards_infinity")
+    return column.cast(target)
+
+
+def _decimals_as_stored(table: Any, stored: Any, contract: Any) -> Any:
+    """Decimal columns of ``table`` in the decimal type they have in the ``stored`` table.
+
+    Says so when digits are dropped from a column the contract does not declare: the table's type
+    came from its first write, and declaring the column is how to keep the digits. Values that do
+    not fit the stored type are left for the writer to report.
+    """
+    import pyarrow as pa
+
+    if stored is None:
+        return table
+    types = {f.name: f.type for f in stored}
+    declared = {getattr(f, "name", None) for f in getattr(getattr(contract, "model", None), "fields", None) or []}
+    for i, field in enumerate(table.schema):
+        want = types.get(field.name)
+        if want is None or want == field.type or not pa.types.is_decimal(want):
+            continue
+        is_float = pa.types.is_floating(field.type)
+        if not (is_float or pa.types.is_decimal(field.type)):
+            continue
+        try:
+            table = table.set_column(i, pa.field(field.name, want), _cast_rounding(table.column(i), want))
+        except Exception as exc:  # noqa: BLE001 - the writer reports the mismatch
+            logger.debug(f"Column '{field.name}' does not fit {want}: {exc}")
+            continue
+        if field.name not in declared and (is_float or want.scale < field.type.scale):
+            logger.warning(
+                f"Column '{field.name}' was computed with more decimal places than the {want.scale} this table "
+                "keeps: stored rounded. Declare it in the contract's model to choose its type."
+            )
+    return table
+
+
 def _scd2_interval_columns(contract) -> List[str]:
     """``effective_from`` / ``effective_to`` column names of an SCD2 contract, else []."""
     mat = getattr(contract, "materialization", None)
@@ -768,6 +818,15 @@ def _arrow_to_pandas_exact(table: Any) -> Any:
     if not nullable_ints:
         return table.to_pandas()  # nothing to protect: keep the ordinary numpy dtypes
     return table.to_pandas(types_mapper=lambda t: ints.get(t))
+
+
+def _delta_to_pandas(dt: Any, **kwargs: Any) -> Any:
+    """A Delta table as pandas with whole numbers kept whole. deltalake's own ``to_pandas`` makes a
+    column holding one blank a float, so rewriting the table changed large numbers in rows nobody
+    touched (1152921504606846977 became ...976)."""
+    if not hasattr(dt, "to_pyarrow_table"):
+        return dt.to_pandas(**kwargs)
+    return _arrow_to_pandas_exact(dt.to_pyarrow_table(**kwargs))
 
 
 def _to_pandas(df: Any) -> Any:
@@ -1373,7 +1432,7 @@ def _read_frame(path: Path, output_format: str):
             try:
                 import polars as pl
 
-                return pl.read_parquet(path).to_pandas()
+                return _to_pandas(pl.read_parquet(path))
             except Exception:
                 raise ValueError("Parquet reads require pyarrow/fastparquet, duckdb, or polars as a fallback.") from exc
     if output_format == "delta":
@@ -1382,7 +1441,7 @@ def _read_frame(path: Path, output_format: str):
 
             from lakelogic.core.delta_compat import read_delta as _read_delta
 
-            return _read_delta(str(path)).to_pandas()
+            return _to_pandas(_read_delta(str(path)))
         except (ImportError, Exception):
             from deltalake import DeltaTable
 
@@ -1520,6 +1579,59 @@ def _seed_soft_delete_columns_spark(  # pragma: no cover
     return df
 
 
+def _incoming_at_stored_places(existing, incoming):
+    """``incoming`` (pandas) with its decimals rounded to the places the stored table keeps.
+
+    The table cannot hold the extra digits, and comparing them is worse than losing them: a stored
+    2.160 is never equal to a computed 2.15950, so SCD2 opened a new version of every row on every
+    run. A computed float joins a stored decimal column as a decimal, or Arrow refuses the mix.
+
+    The other way round too: Polars 2 computes ``qty * 1.5`` as a decimal and ``day + 1`` as a date,
+    where the tables written before it hold a double and a timestamp.
+    """
+    import datetime as _dt
+    from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
+
+    changed = {}
+    for col in incoming.columns:
+        if col not in existing.columns:
+            continue
+        kind = getattr(existing[col].dtype, "kind", "O")
+        if kind in "fM" and len(existing) and incoming[col].dtype == object:
+            if kind == "f":
+                changed[col] = [float(v) if isinstance(v, Decimal) else v for v in incoming[col]]
+            else:
+                changed[col] = [
+                    _dt.datetime(v.year, v.month, v.day) if type(v) is _dt.date else v for v in incoming[col]
+                ]
+            continue
+        if existing[col].dtype != object:
+            continue
+        held = [v for v in existing[col] if isinstance(v, Decimal) and v.is_finite()]
+        if not held:
+            continue
+        places = max(-v.as_tuple().exponent for v in held)
+        unit = Decimal(1).scaleb(-places)
+
+        def _fit(v, places=places, unit=unit):
+            if isinstance(v, float):
+                # A missing value, or infinity from a division by zero: a decimal holds neither.
+                if v != v or v in (float("inf"), float("-inf")):
+                    return None
+                v = Decimal(repr(float(v)))
+            elif not isinstance(v, Decimal) or not v.is_finite() or -v.as_tuple().exponent <= places:
+                return v
+            return v.quantize(unit)
+
+        with localcontext(Context(prec=76, rounding=ROUND_HALF_UP)):
+            changed[col] = [_fit(v) for v in incoming[col]]
+    if not changed:
+        return incoming
+    import pandas as pd
+
+    return incoming.assign(**{c: pd.Series(v, index=incoming.index, dtype=object) for c, v in changed.items()})
+
+
 def _merge_frames(
     existing,
     incoming,
@@ -1558,7 +1670,7 @@ def _merge_frames(
     from datetime import datetime, timezone
 
     existing = existing.copy()
-    incoming = incoming.copy()
+    incoming = _incoming_at_stored_places(existing, incoming.copy())
 
     # ── Dedup guard: deduplicate incoming by PK before MERGE ──
     if merge_dedup_guard:
@@ -1593,6 +1705,7 @@ def _merge_frames(
         if col not in all_cols:
             all_cols.append(col)
 
+    arrived = [c for c in incoming.columns if c not in primary_key and c not in metadata_cols]
     for col in all_cols:
         if col not in existing.columns:
             dtype = incoming[col].dtype if col in incoming.columns else "object"
@@ -1610,6 +1723,17 @@ def _merge_frames(
 
     # 2. Apply Updates/Inserts
     existing.update(incoming)
+    # ``update`` skips blanks, so a value cleared in the source stayed in the table for ever. A Delta
+    # merge clears it, and so does this. A column that did not arrive at all is left as it is.
+    for col in arrived:
+        cleared = existing.index.isin(incoming.index[incoming[col].isna()])
+        if cleared.any():
+            held = existing[col]
+            if getattr(held.dtype, "kind", "") in "iu" and not pd.api.types.is_extension_array_dtype(held.dtype):
+                held = held.astype(held.dtype.name.replace("int", "Int").replace("uI", "UI"))
+            elif held.dtype == bool:
+                held = held.astype(object)
+            existing[col] = held.mask(cleared)
     new_rows = incoming.loc[~incoming.index.isin(existing.index)]
 
     # 3. Apply Soft Deletes
@@ -1662,25 +1786,9 @@ def _merge_frames(
     if scd1_cfg and scd1_cfg.get("surrogate_key"):
         sk_column = scd1_cfg["surrogate_key"]
         sk_strategy = scd1_cfg.get("surrogate_key_strategy", "hash")
-        import hashlib
-
-        def _compute_sk(row):
-            pk_val = "|".join(str(row.get(c, "")) for c in primary_key)
-            if sk_strategy == "uuid":
-                import uuid
-
-                return uuid.uuid4().hex[:16]
-            return hashlib.sha256(pk_val.encode("utf-8")).hexdigest()[:16]
-
-        # THE UNKNOWN MEMBER KEEPS ITS KEY. Recomputing every row's key re-hashed the
-        # existing `-1` row into sha256(<its placeholder pk>), so the injector — idempotent
-        # by SK value — no longer found it and added another. Every run then grew the
-        # dimension by one row, and from the second run the surrogate key was not unique.
-        unknown_sk = str((scd1_cfg.get("unknown_member") or {}).get("surrogate_key_value", "-1"))
-        is_unknown = merged[sk_column].astype(str) == unknown_sk if sk_column in merged.columns else None
-        merged[sk_column] = merged.apply(_compute_sk, axis=1)
-        if is_unknown is not None and bool(is_unknown.any()):
-            merged.loc[is_unknown, sk_column] = unknown_sk
+        # Stored keys are kept, the unknown member's `-1` among them: hashing that row gave it a new
+        # key, the injector no longer found it and added another on every run.
+        merged[sk_column] = _keys_kept(merged, sk_column, primary_key, sk_strategy, len(existing))
 
     # NOTE: SCD1 Unknown member injection is NOT done here because _merge_frames
     # can be called per-partition. The caller injects it once on the combined result.
@@ -2260,7 +2368,7 @@ def _scd2_is_null(value) -> bool:
         return False
 
 
-def _scd2_locate_interval(merged, key_index, change_dt, effective_from: str, effective_to: str):
+def _scd2_locate_interval(from_values, to_values, key_index, change_dt, as_datetime):
     """
     Find the existing version whose half-open interval contains ``change_dt``.
 
@@ -2276,14 +2384,14 @@ def _scd2_locate_interval(merged, key_index, change_dt, effective_from: str, eff
     best = None
     best_from_dt = None
     for idx in key_index:
-        from_dt = _scd2_as_datetime(merged.at[idx, effective_from])
+        from_dt = as_datetime(from_values[idx])
         if from_dt is None or change_dt < from_dt:
             continue
-        raw_to = merged.at[idx, effective_to]
+        raw_to = to_values[idx]
         if _scd2_is_null(raw_to):
             to_dt = None  # open-ended → +infinity
         else:
-            to_dt = _scd2_as_datetime(raw_to)
+            to_dt = as_datetime(raw_to)
             if to_dt is None:
                 # Unreadable end boundary — refuse to reason about this row.
                 continue
@@ -2311,6 +2419,57 @@ def _scd2_check_interval(from_value, to_value, context: str) -> None:
             f"SCD2 {context}: refusing to write an inverted interval "
             f"effective_from={from_value!r} > effective_to={to_value!r}"
         )
+
+
+def _scd2_differ(old, new) -> bool:
+    """Whether a tracked value changed. -3.41 and -3.4100000000000006 are one number, computed twice."""
+    if str(old) == str(new):
+        return False
+    if isinstance(old, float) and isinstance(new, float):
+        import math
+
+        return not math.isclose(old, new, rel_tol=1e-12)
+    return True
+
+
+def _surrogate_keys(frame, columns: List[str], strategy: str) -> List[str]:
+    """One surrogate key per row: sha256 of the columns joined by ``|``, or a random one for ``uuid``.
+
+    Facts store these, so the text that is hashed must never change: it is ``str()`` of the value
+    as pandas holds it.
+    """
+    if strategy == "uuid":
+        import uuid
+
+        return [uuid.uuid4().hex[:16] for _ in range(len(frame))]
+    import hashlib
+
+    parts = [list(map(str, frame[c].tolist())) if c in frame.columns else [""] * len(frame) for c in columns]
+    return [hashlib.sha256("|".join(row).encode("utf-8")).hexdigest()[:16] for row in zip(*parts)]
+
+
+def _keys_kept(merged, sk_column: str, columns: List[str], strategy: str, stored_rows: int) -> List[str]:
+    """Surrogate keys for ``merged``: the first ``stored_rows`` keep the key the table holds, only new
+    rows get one. Facts point at stored keys. Making them all again changed every SCD2 key on the
+    second load (effective_from is text on the first, a timestamp after), and a ``uuid`` every time."""
+    made = _surrogate_keys(merged, columns, strategy)
+    if sk_column not in merged.columns:
+        return made
+    held = merged[sk_column].tolist()
+    return [
+        old if i < stored_rows and not _scd2_is_null(old) and str(old) != "" else new
+        for i, (old, new) in enumerate(zip(held, made))
+    ]
+
+
+def _scd2_rows_by_key(frame, primary_key: List[str]) -> Dict[tuple, List[int]]:
+    """Row positions of each primary key, in order. A key with a missing part matches nothing."""
+    usable = frame[primary_key].notna().all(axis=1).tolist() if len(frame) else []
+    rows: Dict[tuple, List[int]] = {}
+    for i, key in enumerate(zip(*(frame[c].tolist() for c in primary_key))):
+        if usable[i]:
+            rows.setdefault(key, []).append(i)
+    return rows
 
 
 def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str, Any]):
@@ -2379,6 +2538,8 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
     if not now_value:
         now_value = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
+    incoming = _incoming_at_stored_places(existing, incoming)
+
     # ── Dedup guard: deduplicate incoming by PK before SCD2 processing ──
     if scd2_cfg.get("merge_dedup_guard"):
         _pre_count = len(incoming)
@@ -2426,19 +2587,7 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
         sk_column = scd2_cfg.get("surrogate_key", "_sk")
         sk_strategy = scd2_cfg.get("surrogate_key_strategy", "hash")
         if sk_column:
-            import hashlib
-
-            def _compute_sk(row):
-                pk_val = "|".join(str(row.get(c, "")) for c in primary_key)
-                ef_val = str(row.get(effective_from, ""))
-                raw = f"{pk_val}|{ef_val}"
-                if sk_strategy == "uuid":
-                    import uuid
-
-                    return uuid.uuid4().hex[:16]
-                return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-            incoming[sk_column] = incoming.apply(_compute_sk, axis=1)
+            incoming[sk_column] = _surrogate_keys(incoming, [*primary_key, effective_from], sk_strategy)
 
         # ── Version number injection ─────────────────────────────────
         version_column = scd2_cfg.get("version_column", "_version")
@@ -2501,45 +2650,49 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
         # `effective_from` then landed in compare_cols, where the stored row's sentinel
         # can never equal the incoming change date — so every column-by-column compare
         # reported "changed" and an identical re-run cut a fresh version of every row.
-        all_data_cols = list((set(existing.columns) | set(incoming.columns)) - set(primary_key) - scd2_control)
-        compare_cols = [c for c in all_data_cols if c in existing.columns and c in incoming.columns]
-
-    incoming_keys = incoming[primary_key].drop_duplicates()
+        # In the table's own column order, so the recorded change reason reads the same every run.
+        not_data = set(primary_key) | scd2_control
+        compare_cols = [c for c in existing.columns if c in incoming.columns and c not in not_data]
 
     # Rows from incoming that will actually open a new version
     import pandas as pd
 
     new_versions = []
 
-    for _, key_row in incoming_keys.iterrows():
-        # Build boolean mask for this key in the merged (existing) frame
-        key_filter = None
-        for col in primary_key:
-            cond = merged[col] == key_row[col]
-            key_filter = cond if key_filter is None else key_filter & cond
+    # Every row is looked up by its key. Scanning the whole table once per key took time with the
+    # SQUARE of the rows: 8,000 changed rows took 18 seconds.
+    stored_rows = _scd2_rows_by_key(merged, primary_key)
+    incoming_rows = _scd2_rows_by_key(incoming, primary_key)
+    stored = {c: merged[c].tolist() for c in {*compare_cols, effective_from, effective_to, current_flag}}
+    incoming_columns = list(incoming.columns)
+    arrived = {c: incoming[c].tolist() for c in incoming_columns}
+    from_values, to_values, flags = stored[effective_from], stored[effective_to], stored[current_flag]
+    dates: Dict[Any, Any] = {}
 
-        # Matching row(s) in incoming for this key
-        incoming_key_filter = None
-        for col in primary_key:
-            cond = incoming[col] == key_row[col]
-            incoming_key_filter = cond if incoming_key_filter is None else incoming_key_filter & cond
+    def as_datetime(value):
+        """``_scd2_as_datetime``, read once per distinct value: most rows share a handful."""
+        try:
+            key = (type(value), value)
+            if key not in dates:
+                dates[key] = _scd2_as_datetime(value)
+            return dates[key]
+        except TypeError:  # an unhashable value
+            return _scd2_as_datetime(value)
 
-        inc_rows = incoming[incoming_key_filter]
-        if inc_rows.empty:
-            continue
+    for key, positions in incoming_rows.items():
+        at = positions[0]  # single canonical incoming row per key
+        key_index = stored_rows.get(key, [])
 
-        inc_row = inc_rows.iloc[0]  # single canonical incoming row per key
-
-        # Find the currently active record for this key in the merged dataframe
-        current_mask = key_filter & merged[current_flag]
+        # The currently active record(s) for this key
+        current = [i for i in key_index if not _scd2_is_null(flags[i]) and bool(flags[i])]
 
         # Resolve the change-event date from the designated SOURCE column.
         # change_date_field is set by the user (e.g. "updated_at"); falls back
         # to effective_from_field for backwards compat when both share a name.
         # This is resolved BEFORE change detection because *when* the change
         # happened decides *which* stored version it must be compared against.
-        if change_date_field in inc_row.index and inc_row[change_date_field] is not None:
-            change_date = inc_row[change_date_field]
+        if change_date_field in arrived and arrived[change_date_field][at] is not None:
+            change_date = arrived[change_date_field][at]
         else:
             change_date = effective_from_default
 
@@ -2559,21 +2712,20 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
         late_split_idx = None  # existing version to split, if any
         late_split_to = None  # that version's ORIGINAL effective_to
         late_arrival = False  # change lands inside/before existing history
-        compare_row = None  # the version in effect AT the change date
+        compare_at = None  # the version in effect AT the change date
 
-        change_dt = _scd2_as_datetime(change_date)
-        key_index = merged.index[key_filter]
-        if change_dt is not None and current_mask.any() and len(key_index) > 0:
-            current_from_dt = _scd2_as_datetime(merged.loc[current_mask, effective_from].iloc[0])
+        change_dt = as_datetime(change_date)
+        if change_dt is not None and current:
+            current_from_dt = as_datetime(from_values[current[0]])
             # Only a change date STRICTLY before the live version's start is
             # late; anything at or after it is the ordinary chronological path
             # and is handled exactly as before.
             if current_from_dt is not None and change_dt < current_from_dt:
                 late_arrival = True
-                located = _scd2_locate_interval(merged, key_index, change_dt, effective_from, effective_to)
+                located = _scd2_locate_interval(from_values, to_values, key_index, change_dt, as_datetime)
                 if located is not None:
                     late_split_idx, late_split_to, _ = located
-                    compare_row = merged.loc[late_split_idx]
+                    compare_at = late_split_idx
 
         # Decide whether a change actually happened, comparing against the
         # version that was in effect at the change date (for a chronological
@@ -2581,20 +2733,19 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
         changed = True  # Assume change if no track_columns or no existing current record
         changed_fields = []  # Track which fields changed
         if late_arrival:
-            if compare_row is None:
+            if compare_at is None:
                 # Earlier than every known version — nothing to compare against.
                 changed = True
                 changed_fields = ["late_arrival"]
             elif compare_cols:
-                changed_fields = [c for c in compare_cols if str(compare_row.get(c)) != str(inc_row.get(c))]
+                changed_fields = [c for c in compare_cols if _scd2_differ(stored[c][compare_at], arrived[c][at])]
                 changed = len(changed_fields) > 0
             else:
                 changed = True
                 changed_fields = ["all"]
-        elif current_mask.any():
-            existing_current_row = merged[current_mask].iloc[0]
+        elif current:
             if compare_cols:
-                changed_fields = [c for c in compare_cols if str(existing_current_row.get(c)) != str(inc_row.get(c))]
+                changed_fields = [c for c in compare_cols if _scd2_differ(stored[c][current[0]], arrived[c][at])]
                 changed = len(changed_fields) > 0
             else:
                 changed = True
@@ -2605,7 +2756,7 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
             changed_fields = ["initial_load"]
 
         if changed:
-            new_version_row = inc_row.copy()
+            new_version_row = {c: arrived[c][at] for c in incoming_columns}
 
             if late_arrival:
                 # The incoming row belongs in history, not on the end of it:
@@ -2616,10 +2767,8 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
                     # ends where the late version begins, and the late version
                     # runs to that version's ORIGINAL end.
                     new_version_row[effective_to] = late_split_to
-                    _scd2_check_interval(
-                        merged.at[late_split_idx, effective_from], change_date, "split of existing version"
-                    )
-                    merged.at[late_split_idx, effective_to] = change_date
+                    _scd2_check_interval(from_values[late_split_idx], change_date, "split of existing version")
+                    to_values[late_split_idx] = change_date
                 else:
                     # No interval contains the change date: it is either before
                     # every known version, or inside a gap in history.  Either
@@ -2629,14 +2778,14 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
                     next_start_dt = None
                     prev_exists = False  # is there any version at/before it?
                     for idx in key_index:
-                        idx_dt = _scd2_as_datetime(merged.at[idx, effective_from])
+                        idx_dt = as_datetime(from_values[idx])
                         if idx_dt is None:
                             continue
                         if idx_dt <= change_dt:
                             prev_exists = True
                             continue
                         if next_start_dt is None or idx_dt < next_start_dt:
-                            next_start = merged.at[idx, effective_from]
+                            next_start = from_values[idx]
                             next_start_dt = idx_dt
                     if next_start_dt is not None:
                         new_version_row[effective_to] = next_start
@@ -2654,11 +2803,12 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
                     new_version_row[effective_from], new_version_row[effective_to], "late-arriving version"
                 )
             else:
-                if current_mask.any():
+                if current:
                     # Close the existing current record: set its effective_to to the
                     # new version's start date (the real change-event date from source)
-                    merged.loc[current_mask, effective_to] = change_date
-                    merged.loc[current_mask, current_flag] = False
+                    for i in current:
+                        to_values[i] = change_date
+                        flags[i] = False
                     # Real change event — use the source change-event date
                     new_version_row[effective_from] = change_date
                 else:
@@ -2671,11 +2821,20 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
             if change_reason_col:
                 new_version_row[change_reason_col] = ",".join(changed_fields)
 
-            new_versions.append(new_version_row.to_dict())
+            new_versions.append(new_version_row)
         # else: no tracked columns changed → skip (no new version, no close)
+
+    merged[effective_to] = pd.Series(to_values, index=merged.index, dtype=object)
+    merged[current_flag] = pd.Series(flags, index=merged.index, dtype=object)
 
     if new_versions:
         new_df = pd.DataFrame(new_versions)
+        for c in new_df.columns:
+            # A whole number with blanks stays whole: as a float it loses digits past 2**53.
+            if c in incoming.columns and (
+                pd.api.types.is_extension_array_dtype(incoming[c].dtype) and pd.api.types.is_integer_dtype(incoming[c].dtype)
+            ):
+                new_df[c] = new_df[c].astype(incoming[c].dtype)
 
         merged = pd.concat([merged, new_df], ignore_index=True)
 
@@ -2683,28 +2842,8 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
     sk_column = scd2_cfg.get("surrogate_key", "_sk")
     sk_strategy = scd2_cfg.get("surrogate_key_strategy", "hash")
 
-    unknown_cfg = scd2_cfg.get("unknown_member") or {}
-    unknown_sk_val = str(unknown_cfg.get("surrogate_key_value", "-1")) if unknown_cfg.get("enabled", True) else None
-
     if sk_column:
-        import hashlib
-
-        def _compute_sk(row):
-            # Protect the unknown member SK from being overwritten by a hash
-            if unknown_sk_val and str(row.get(sk_column, "")) == unknown_sk_val:
-                return unknown_sk_val
-
-            pk_val = "|".join(str(row.get(c, "")) for c in primary_key)
-            ef_val = str(row.get(effective_from, ""))
-            raw = f"{pk_val}|{ef_val}"
-            if sk_strategy == "uuid":
-                import uuid
-
-                return uuid.uuid4().hex[:16]
-            # Default: hash (deterministic)
-            return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-        merged[sk_column] = merged.apply(_compute_sk, axis=1)
+        merged[sk_column] = _keys_kept(merged, sk_column, [*primary_key, effective_from], sk_strategy, len(existing))
 
     # ── Version number injection ─────────────────────────────────
     version_column = scd2_cfg.get("version_column", "_version")
@@ -4551,12 +4690,12 @@ def _partition_aware_merge(
                     dt = DeltaTable(target_str, storage_options=_part_opts)
                     part_filter = [(col, "=", str(val)) for col, val in part_values.items()]
                     try:
-                        existing = dt.to_pandas(filters=part_filter)
+                        existing = _delta_to_pandas(dt, filters=part_filter)
                     except Exception:  # noqa: BLE001
                         # A date partition column will not compare to its string form
                         # ("no kernel matching input types (date32[day], string)"), which left
                         # `existing` empty; filter on the typed value instead.
-                        existing = dt.to_pandas(filters=[(col, "=", val) for col, val in part_values.items()])
+                        existing = _delta_to_pandas(dt, filters=[(col, "=", val) for col, val in part_values.items()])
                     logger.debug(
                         f"Partition-aware {strategy}: read {len(existing)} existing rows for partition {part_values}"
                     )
@@ -4681,6 +4820,7 @@ def _partition_aware_merge(
             except Exception:  # noqa: BLE001 - unknown existing types: assume text, change nothing
                 _existing_schema = pa.schema([pa.field(c, pa.string()) for c in arrow_table.column_names])
         arrow_table = _coerce_declared_temporal(arrow_table, contract, _existing_schema)
+        arrow_table = _decimals_as_stored(arrow_table, _existing_schema, contract)
         total_rows = len(combined)
 
         if not table_exists:
@@ -5038,7 +5178,7 @@ def _to_iceberg_types(tbl: Any, data: Any) -> Any:
     for field in target:
         if field.name in data.schema.names:
             col = data.column(field.name)
-            columns.append(col.cast(field.type) if col.type != field.type else col)
+            columns.append(_cast_rounding(col, field.type) if col.type != field.type else col)
         else:
             columns.append(pa.nulls(data.num_rows, field.type))
         fields.append(pa.field(field.name, field.type, nullable=True))
@@ -5139,8 +5279,8 @@ def _write_iceberg_via_catalog(df, table_identifier: str, contract, mat, strateg
         # no history at all. The result is committed as one overwrite (a new snapshot).
         import pandas as _pd
 
-        existing = tbl.scan().to_pandas() if tbl is not None else _pd.DataFrame(columns=arrow.schema.names)
-        incoming = arrow.to_pandas()
+        existing = _arrow_to_pandas_exact(tbl.scan().to_arrow()) if tbl is not None else _pd.DataFrame(columns=arrow.schema.names)
+        incoming = _arrow_to_pandas_exact(arrow)
         if strategy == "scd2":
             scd2_cfg = dict(getattr(mat, "scd2", None) or {})
             scd2_cfg["merge_dedup_guard"] = bool(getattr(mat, "merge_dedup_guard", False))
@@ -5326,10 +5466,13 @@ def _write_ducklake_via_catalog(df, table_identifier: str, contract, mat, strate
         con.register("_ll_incoming", arrow)
 
         exists = (
-            con.execute(
-                "SELECT count(*) FROM duckdb_tables() WHERE database_name = ? AND schema_name = ? AND table_name = ?",
-                [catalog, schema, table],
-            ).fetchone()[0]
+            first_row(
+                con.execute(
+                    "SELECT count(*) FROM duckdb_tables() "
+                    "WHERE database_name = ? AND schema_name = ? AND table_name = ?",
+                    [catalog, schema, table],
+                )
+            )[0]
             > 0
         )
         primary_key = list(getattr(contract, "primary_key", None) or [])
@@ -5339,11 +5482,11 @@ def _write_ducklake_via_catalog(df, table_identifier: str, contract, mat, strate
             # so CDC deletes, soft deletes and SCD2 history mean one thing everywhere. Before
             # 2026-10-24 both were delete-by-key + insert: scd2 kept no history rows at all.
             existing = (
-                con.execute(f"SELECT * FROM {fq}").to_arrow_table().to_pandas()
+                _arrow_to_pandas_exact(con.execute(f"SELECT * FROM {fq}").to_arrow_table())
                 if exists
                 else arrow.to_pandas().iloc[:0]
             )
-            incoming = arrow.to_pandas()
+            incoming = _arrow_to_pandas_exact(arrow)
             if strategy == "scd2":
                 scd2_cfg = dict(getattr(mat, "scd2", None) or {})
                 scd2_cfg["merge_dedup_guard"] = bool(getattr(mat, "merge_dedup_guard", False))
@@ -5795,6 +5938,7 @@ def _materialize_primary(
 
                 delta_schema = _get_pyarrow_schema(_existing_dt)
                 delta_type_map = {f.name: f.type for f in delta_schema}
+                arrow_data = _decimals_as_stored(arrow_data, delta_schema, contract)
                 cast_count = 0
 
                 for i, f in enumerate(arrow_data.schema):
@@ -5877,7 +6021,9 @@ def _materialize_primary(
                                 if have.type == want.type:
                                     continue
                                 try:
-                                    arrow_data = arrow_data.set_column(i, want, arrow_data.column(i).cast(want.type))
+                                    arrow_data = arrow_data.set_column(
+                                        i, want, _cast_rounding(arrow_data.column(i), want.type)
+                                    )
                                 except Exception as col_err:  # noqa: BLE001
                                     logger.warning(
                                         f"Could not cast column '{want.name}' from {have.type} "
@@ -5898,7 +6044,7 @@ def _materialize_primary(
                     # Pass the dedup guard flag into the local cfg
                     scd2_cfg_local["merge_dedup_guard"] = bool(getattr(mat, "merge_dedup_guard", False))
                     dt = DeltaTable(target_str, storage_options=_dt_opts)
-                    existing = dt.to_pandas()
+                    existing = _delta_to_pandas(dt)
                     logger.info(f"SCD2 merge: existing={len(existing)} rows, incoming={len(_to_pandas(pdf))} rows")
                     merged = _scd2_frames(existing, _to_pandas(pdf), primary_key, scd2_cfg_local)
                     # Inject unknown member once (non-partitioned delta SCD2)
@@ -5942,7 +6088,7 @@ def _materialize_primary(
                     # Disabled by default. Enable via merge_dedup_guard: true.
                     _dedup_enabled = bool(getattr(mat, "merge_dedup_guard", False))
                     if _dedup_enabled:
-                        _incoming_pdf = arrow_data.to_pandas()
+                        _incoming_pdf = _arrow_to_pandas_exact(arrow_data)
                         _pre_dedup = len(_incoming_pdf)
                         _incoming_pdf = _incoming_pdf.drop_duplicates(subset=primary_key, keep="last")
                         _post_dedup = len(_incoming_pdf)
@@ -5964,8 +6110,8 @@ def _materialize_primary(
                         # an update: the row stayed, unmarked, and nothing said so. The partitioned
                         # and file targets already went through _merge_frames; this one did not.
                         merged = _merge_frames(
-                            dt.to_pandas(),
-                            arrow_data.to_pandas(),
+                            _delta_to_pandas(dt),
+                            _arrow_to_pandas_exact(arrow_data),
                             primary_key,
                             soft_delete_col=getattr(mat, "soft_delete_column", None),
                             soft_delete_val=getattr(mat, "soft_delete_value", True),
@@ -6006,8 +6152,11 @@ def _materialize_primary(
                             # The key is a hash of the primary key, so the incoming rows carry the
                             # same key the table holds; the unknown member is added once, below.
                             arrow_data = _scd1_seeded_arrow(
-                                arrow_data.to_pandas(), primary_key, {**_scd1, "unknown_member": {}}, contract
+                                _arrow_to_pandas_exact(arrow_data), primary_key, {**_scd1, "unknown_member": {}}, contract
                             )
+                        # A stored key is kept: facts point at it, and a ``uuid`` is new every run.
+                        _sk = _scd1.get("surrogate_key")
+                        _keep = {"except_cols": [_sk]} if _sk and _sk in [f.name for f in dt.schema().fields] else {}
                         (
                             dt.merge(
                                 source=arrow_data,
@@ -6015,7 +6164,7 @@ def _materialize_primary(
                                 source_alias="source",
                                 target_alias="target",
                             )
-                            .when_matched_update_all()
+                            .when_matched_update_all(**_keep)
                             .when_not_matched_insert_all()
                             .execute()
                         )
@@ -6049,7 +6198,7 @@ def _materialize_primary(
                     # The dedup guard applies to the first merge too: the later-run branch
                     # dropped repeated keys, the seeding write kept them.
                     if bool(getattr(mat, "merge_dedup_guard", False)):
-                        _first = arrow_data.to_pandas()
+                        _first = _arrow_to_pandas_exact(arrow_data)
                         _deduped = _first.drop_duplicates(subset=primary_key, keep="last")
                         if len(_deduped) != len(_first):
                             logger.warning(

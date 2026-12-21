@@ -44,8 +44,11 @@ from lakelogic.engines.cloud_credentials import (
 from lakelogic.engines.base import ENGINE_DIALECT_MAP
 from lakelogic.engines.generic_sql import GenericSQLAdapter
 from lakelogic.core.delta_compat import read_delta
+from lakelogic.engines.polars_version import prefer_in_memory_engine
 
 __version__ = "2.14.5"
+
+prefer_in_memory_engine()
 
 
 class HelpTopic:

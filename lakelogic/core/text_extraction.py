@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import csv
 import io
+import os
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Union
@@ -178,7 +180,7 @@ def _pdf(path: Path) -> ExtractedText:
     texts: List[str] = []
     tables: List[List[List[str]]] = []
     blank_pages: List[int] = []
-    with pdfplumber.open(str(path)) as doc:
+    with PDF_LOCK, pdfplumber.open(str(path)) as doc:
         pages = len(doc.pages)
         for i, page in enumerate(doc.pages, 1):
             t = (page.extract_text() or "").strip()
@@ -221,12 +223,28 @@ def _rapidocr():
             # ``first`` names what is missing: RapidOCR itself, or a package it needs (OpenCV).
             raise ExtractionUnavailable(f"Reading text in images needs RapidOCR ({first}): {INSTALL_HINT}") from first
     global _OCR_ENGINE
-    if _OCR_ENGINE is None:
-        _OCR_ENGINE = RapidOCR()
+    with _OCR_LOCK:
+        if _OCR_ENGINE is None:
+            _OCR_ENGINE = _ocr_engine(RapidOCR)
     return _OCR_ENGINE
 
 
 _OCR_ENGINE = None
+_OCR_LOCK = threading.Lock()
+#: PDFium, which renders a scanned page, must not be called from two threads at once.
+PDF_LOCK = threading.RLock()
+
+
+def _ocr_engine(rapid_ocr):
+    """RapidOCR on every core, or on ``LAKELOGIC_OCR_THREADS`` of them where several readers share a
+    machine (a Spark worker)."""
+    threads = int(os.environ.get("LAKELOGIC_OCR_THREADS") or 0)
+    if threads < 1:
+        return rapid_ocr()
+    if rapid_ocr.__module__.startswith("rapidocr_onnxruntime"):
+        return rapid_ocr(intra_op_num_threads=threads, inter_op_num_threads=1)
+    engine = "EngineConfig.onnxruntime"
+    return rapid_ocr(params={f"{engine}.intra_op_num_threads": threads, f"{engine}.inter_op_num_threads": 1})
 
 
 def _ocr_image(engine, image) -> str:

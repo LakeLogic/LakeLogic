@@ -96,6 +96,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
 
+from lakelogic.core.document_batch import LIMIT_REACHED, ModelBudget, in_order
 from lakelogic.core.models import DataContract, ExtractionConfig
 
 # ── Provider Clients ──────────────────────────────────────────────────────────
@@ -475,7 +476,7 @@ def _pages_as_pictures(file_path: str) -> List[bytes]:
     import io
     from pathlib import Path
 
-    from lakelogic.core.text_extraction import IMAGE_SUFFIXES
+    from lakelogic.core.text_extraction import IMAGE_SUFFIXES, PDF_LOCK
 
     suffix = Path(str(file_path)).suffix.lower()
     if suffix in IMAGE_SUFFIXES:
@@ -486,7 +487,7 @@ def _pages_as_pictures(file_path: str) -> List[bytes]:
     elif suffix == ".pdf":
         import pdfplumber
 
-        with pdfplumber.open(str(file_path)) as doc:
+        with PDF_LOCK, pdfplumber.open(str(file_path)) as doc:
             if all((p.extract_text() or "").strip() for p in doc.pages):
                 return []
             if len(doc.pages) > _MAX_PICTURES:
@@ -2502,9 +2503,12 @@ def extract_rows(
     config: ExtractionConfig,
     client: Any = None,
     call: Any = None,
+    budget: Optional[ModelBudget] = None,
 ) -> List[Dict[str, Any]]:
     """:func:`extract_row` for any contract: one row per document, or one per item when the
-    contract has ``extraction.line_items`` (see :func:`_line_items`). Never an empty list."""
+    contract has ``extraction.line_items`` (see :func:`_line_items`). Never an empty list.
+
+    ``budget``: what a model that ``extraction.escalate`` names may still spend."""
     items = _line_items(config)
     if items:
         if config.provider not in _PROVIDER_EXTRACT:
@@ -2556,7 +2560,8 @@ def extract_rows(
         # `prompt` here meant a row from a binary-file source (which has no
         # text column) yielded '' and every file "extracted" nothing while the
         # run still went green. Resolve the real per-row path instead.
-        file_rows = extract_file(_resolve_row_file_path(row, config), config)
+        path = _resolve_row_file_path(row, config)
+        file_rows = extract_file(path, config, budget=budget) if budget else extract_file(path, config)
         extracted = file_rows[0] if file_rows else {}
     elif provider in _PROVIDER_EXTRACT:
 
@@ -2736,7 +2741,8 @@ def reader_failures(rows: List[Dict[str, Any]]) -> List[str]:
         errors = [e.partition(": ")[2] for e in errors if e.startswith("Extraction error")]
         for attempt in json.loads(row.get("_lakelogic_extraction_attempts") or "[]"):
             errors.append(str(attempt.get("error") or ""))
-        found += [e for e in errors if e and not e.startswith(NO_TEXT_READ)]
+        # A run that stopped at its own spending limit did what its contract asks.
+        found += [e for e in errors if e and not e.startswith((NO_TEXT_READ, LIMIT_REACHED))]
     return found
 
 
@@ -2776,7 +2782,13 @@ def _score_document(row: Dict[str, Any], config: ExtractionConfig, left_empty: f
 
 
 def _escalate_document(
-    file_path: str, row: Dict[str, Any], text: str, config: ExtractionConfig, spec: Dict[str, Any], call: Any = None
+    file_path: str,
+    row: Dict[str, Any],
+    text: str,
+    config: ExtractionConfig,
+    spec: Dict[str, Any],
+    call: Any = None,
+    budget: Optional[ModelBudget] = None,
 ) -> Dict[str, Any]:
     """The model's reading of a document read below the bar, or LakeLogic's own when the model
     did no better. ``_lakelogic_extraction_attempts`` records both readings either way."""
@@ -2802,17 +2814,26 @@ def _escalate_document(
     )
     first = {"reader": "document", "confidence": row.get(column)}
     reader = f"{model.provider}/{model.model}"
+    if budget is not None and not budget.start():
+        row["_lakelogic_extraction_attempts"] = json.dumps([first, {"reader": reader, "error": budget.refusal}])
+        row["_lakelogic_errors"] = budget.refusal
+        return row
+    cost: Optional[float] = 0.0  # a call that failed is not billed
     try:
         source: Dict[str, Any] = {"file_path": str(file_path), "document_text": text}
         if not text.strip() and not _sends_pictures(model):
             raise ValueError(f"{NO_TEXT_READ} from it, and this model is not sent pictures")
         got = extract_rows(source, model, None, call)[0]
+        cost = got.get("_lakelogic_llm_cost_usd")
         if str(got.get("_lakelogic_errors") or "").startswith("Extraction error"):
             raise ValueError(str(got["_lakelogic_errors"]).partition(": ")[2])
     except Exception as exc:  # noqa: BLE001 - the first reading stands, and the row says what failed
         logger.warning(f"{file_path}: {reader} could not read it ({exc}); keeping LakeLogic's own reading")
         row["_lakelogic_extraction_attempts"] = json.dumps([first, {"reader": reader, "error": str(exc)[:300]}])
         return row
+    finally:
+        if budget is not None:
+            budget.done(cost)
     for f in model.output_schema:
         # Text, as the patterns give: one column of one batch cannot hold both 31269.0 and "31,269".
         value = got.get(f.name)
@@ -2872,6 +2893,7 @@ def extract_file(
     file_path: str,
     config: ExtractionConfig,
     call: Any = None,
+    budget: Optional[ModelBudget] = None,
 ) -> List[Dict[str, Any]]:
     """
     Extract structured data from a file using the configured provider.
@@ -2892,6 +2914,8 @@ def extract_file(
         Path to the file to extract from.
     config : ExtractionConfig
         Extraction configuration from the contract.
+    budget : ModelBudget, optional
+        What the run may still spend on ``extraction.escalate``'s model.
 
     Returns
     -------
@@ -2911,17 +2935,49 @@ def extract_file(
         rows = extract_file("receipt.png", config)
         df = pl.DataFrame(rows)
     """
+    return finish_reading(file_path, first_reading(file_path, config), config, call, budget)
+
+
+def first_reading(file_path: str, config: ExtractionConfig) -> Dict[str, Any]:
+    """LakeLogic's own reading of a file: no model, no key, no cost, and JSON values only for a
+    ``document``, so a Spark worker can do it (``core.document_batch``). :func:`finish_reading` makes
+    the rows of it."""
+    from lakelogic.core.synthetic_documents import is_synthetic_document
+
     spec = _escalation(config)
     rows = _extract_file_rows(file_path, config)
     texts = [row.pop(_READ_TEXT, "") for row in rows]
     if scores_documents(config):
-        column = config.confidence.column if config.confidence else "_lakelogic_extraction_confidence"
-        for i, row in enumerate(rows):
+        for row in rows:
             # With a model to ask, a field left empty still counts: the model may see what OCR missed.
             _score_document(row, config, frozenset() if spec else _left_empty(row, config))
+    return {"rows": rows, "texts": texts, "synthetic": bool(rows) and is_synthetic_document(file_path)}
+
+
+def needs_model(reading: Dict[str, Any], config: ExtractionConfig) -> bool:
+    """Whether a model is to read this document too: :func:`finish_reading` then opens the file."""
+    spec = _escalation(config)
+    column = config.confidence.column if config.confidence else "_lakelogic_extraction_confidence"
+    return bool(spec) and any(column in row and row[column] < spec["below"] for row in reading["rows"])
+
+
+def finish_reading(
+    file_path: str,
+    reading: Dict[str, Any],
+    config: ExtractionConfig,
+    call: Any = None,
+    budget: Optional[ModelBudget] = None,
+) -> List[Dict[str, Any]]:
+    """The file's rows from its :func:`first_reading`: read again by the contract's model where that
+    was below the bar, and named and marked as their file is."""
+    spec = _escalation(config)
+    rows, texts = reading["rows"], reading["texts"]
+    if scores_documents(config):
+        column = config.confidence.column if config.confidence else "_lakelogic_extraction_confidence"
+        for i, row in enumerate(rows):
             if spec and column in row:
                 if row[column] < spec["below"]:
-                    rows[i] = _escalate_document(file_path, row, texts[i], config, spec, call)
+                    rows[i] = _escalate_document(file_path, row, texts[i], config, spec, call, budget)
                 else:
                     row["_lakelogic_extraction_attempts"] = json.dumps(
                         [{"reader": "document", "confidence": row[column]}]
@@ -2941,9 +2997,7 @@ def extract_file(
         for name in path_fields:
             row[name] = str(file_path)
     # A document the synthetic seed wrote marks its rows, as a seeded table row is marked.
-    from lakelogic.core.synthetic_documents import is_synthetic_document
-
-    if rows and is_synthetic_document(file_path):
+    if reading["synthetic"]:
         for row in rows:
             row["_synthetic"] = True
     return rows
@@ -3003,55 +3057,68 @@ def extract_batch(
     if config.provider in _PROVIDER_INIT:
         client = _PROVIDER_INIT[config.provider](config)
 
-    results: List[Dict[str, Any]] = []
-    total_cost = 0.0
     per_item = _line_items(config) is not None  # a wrong block fails the run, not each row
-    unmeasured = 0  # calls whose price is unknown: not counted as $0
+    budget = ModelBudget(config.max_cost_per_run)
+    calls_model = config.provider in _PROVIDER_EXTRACT
+    if config.max_rows_per_run and len(rows) > config.max_rows_per_run:
+        logger.warning(
+            f"Row limit reached ({config.max_rows_per_run}). Stopping at row {config.max_rows_per_run}/{len(rows)}."
+        )
+        rows = rows[: config.max_rows_per_run]
 
-    for i, row in enumerate(rows):
-        # Cost ceiling check
-        if config.max_cost_per_run and total_cost >= config.max_cost_per_run:
-            logger.warning(
-                f"Cost ceiling reached (${total_cost:.2f} >= "
-                f"${config.max_cost_per_run}). Stopping at row {i}/{len(rows)}."
-            )
-            break
+    def not_read(row: Dict[str, Any], why: str) -> List[Dict[str, Any]]:
+        row_copy = dict(row)
+        row_copy.pop(DOCUMENT_PICTURES, None)
+        conf_col = config.confidence.column if config.confidence else "_lakelogic_extraction_confidence"
+        row_copy["_lakelogic_errors"] = why
+        row_copy[conf_col] = 0.0
+        return [row_copy]
 
-        # Row limit check
-        if config.max_rows_per_run and i >= config.max_rows_per_run:
-            logger.warning(f"Row limit reached ({config.max_rows_per_run}). Stopping at row {i}/{len(rows)}.")
-            break
-
+    def read(numbered: Any) -> List[Dict[str, Any]]:
+        i, row = numbered
+        # A row the limit leaves unread stays, and says so: dropped, it was lost without a word.
+        if calls_model and not budget.start():
+            return not_read(row, budget.refusal)
+        cost: Optional[float] = 0.0
         try:
-            got = extract_rows(row, config, client) if per_item else [extract_row(row, config, client)]
-            cost = got[0].get("_lakelogic_llm_cost_usd", 0.0)  # the document's, on its first row
-            if cost is None:
-                unmeasured += 1
+            if per_item or _setting(config, "escalate"):
+                got = extract_rows(row, config, client, budget=None if calls_model else budget)
             else:
-                total_cost += cost
-            results.extend(got)
-
+                got = [extract_row(row, config, client)]
+            cost = got[0].get("_lakelogic_llm_cost_usd", 0.0)  # the document's, on its first row
+            return got
         except Exception as exc:
             logger.error(f"Extraction failed for row {i}: {exc}")
-            row_copy = dict(row)
-            row_copy.pop(DOCUMENT_PICTURES, None)
-            conf_col = config.confidence.column if config.confidence else "_lakelogic_extraction_confidence"
-            row_copy["_lakelogic_errors"] = f"Extraction error: {exc}"
-            row_copy[conf_col] = 0.0
-            results.append(row_copy)
+            return not_read(row, f"Extraction error: {exc}")
+        finally:
+            if calls_model:
+                budget.done(cost)
 
-    if unmeasured:
-        logger.info(
-            f"Extraction complete: {len(results)} rows processed; cost not measured for {unmeasured} "
-            f"(no price for model {config.model!r} — set extraction.input_price_per_million and "
-            f"output_price_per_million). Measured: ${total_cost:.4f}"
-        )
-        if config.max_cost_per_run:
-            logger.warning(
-                f"max_cost_per_run (${config.max_cost_per_run}) could not be enforced on "
-                f"{unmeasured} call(s) with no known price"
-            )
-    else:
-        logger.info(f"Extraction complete: {len(results)} rows processed, total cost: ${total_cost:.4f}")
+    # Only a provider's own API is called several at a time: a local model or parser is one
+    # engine in this process.
+    at_once = config.concurrency if calls_model else 1
+    results = [r for got in in_order(list(enumerate(rows)), read, at_once) for r in got]
+    log_spending(budget, config, f"Extraction complete: {len(results)} rows processed")
 
     return results
+
+
+def log_spending(budget: ModelBudget, config: ExtractionConfig, done: str) -> None:
+    """What a run spent on models, and what of it could not be measured or was not allowed."""
+    if budget.unpriced:
+        logger.info(
+            f"{done}; cost not measured for {budget.unpriced} (no price for the model: set "
+            f"input_price_per_million and output_price_per_million). Measured: ${budget.spent:.4f}"
+        )
+        if budget.limit:
+            logger.warning(
+                f"max_cost_per_run (${budget.limit:g}) could not be enforced on "
+                f"{budget.unpriced} call(s) with no known price"
+            )
+    else:
+        logger.info(f"{done}, total cost: ${budget.spent:.4f}")
+    if budget.limit and budget.spent >= budget.limit:
+        logger.warning(
+            f"Spending limit reached (${budget.spent:.2f} of ${budget.limit:g}): "
+            "the documents still to be read by a model were not."
+        )

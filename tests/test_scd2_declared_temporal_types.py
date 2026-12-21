@@ -96,7 +96,7 @@ def test_a_fact_can_join_the_dimension_on_its_effective_dates(tmp_path):
     hit = duckdb.sql(
         "SELECT count(*) FROM dim WHERE TIMESTAMP '2026-09-15 10:00:00' >= effective_from "
         "AND TIMESTAMP '2026-09-15 10:00:00' < effective_to"
-    ).fetchone()[0]
+    ).fetchall()[0][0]
     assert hit == 3
 
 

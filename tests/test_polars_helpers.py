@@ -316,7 +316,7 @@ def test_polars_helper_apply_sql_transformation_duckdb_fallback_and_strict_mode(
         def close(self):
             return None
 
-    monkeypatch.setattr(pl, "SQLContext", BrokenSQLContext)
+    monkeypatch.setattr("lakelogic.engines.polars.SQLContext", BrokenSQLContext)
     monkeypatch.setitem(
         sys.modules, "duckdb", types.SimpleNamespace(connect=lambda database=":memory:": FakeDuckConnection())
     )
@@ -519,7 +519,7 @@ def test_polars_helper_post_transformations_date_range_and_derive_failure_paths(
         def execute(self, sql):
             raise RuntimeError("sql failed")
 
-    monkeypatch.setattr(pl, "SQLContext", BrokenContext)
+    monkeypatch.setattr("lakelogic.engines.polars.SQLContext", BrokenContext)
 
     contract = types.SimpleNamespace(
         dataset="orders",
@@ -685,7 +685,7 @@ def test_polars_pre_transform_derive_duckdb_failure_raises(monkeypatch):
         def execute(self, sql):
             raise RuntimeError("polars failed")
 
-    monkeypatch.setattr(pl, "SQLContext", BrokenContext)
+    monkeypatch.setattr("lakelogic.engines.polars.SQLContext", BrokenContext)
 
     with pytest.raises(RuntimeError, match="failed in both Polars SQL and DuckDB"):
         adapter._apply_pre_transformations(pl.DataFrame({"id": [1]}).lazy())
@@ -751,7 +751,7 @@ def test_polars_post_derive_regex_fallbacks_for_cast_and_extract(monkeypatch):
     adapter = PolarsAdapter(contract)
     monkeypatch.setattr(adapter, "_try_native_polars_derive", lambda raw_sql, field_name, lf: None)
     monkeypatch.setattr(adapter, "_transpile_derive_sql", lambda derive: derive.sql)
-    monkeypatch.setattr(pl, "SQLContext", BrokenContext)
+    monkeypatch.setattr("lakelogic.engines.polars.SQLContext", BrokenContext)
     monkeypatch.setitem(
         sys.modules,
         "duckdb",

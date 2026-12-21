@@ -27,6 +27,8 @@ import traceback
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
+from lakelogic.engines.duckdb_version import first_row
+
 
 def capture_universal_context(
     engine_name: str,
@@ -101,8 +103,8 @@ def capture_duckdb_context() -> Dict[str, Any]:
         ctx["engine_version"] = duckdb.__version__
         # Connect briefly to read config
         conn = duckdb.connect(":memory:")
-        ctx["threads"] = conn.execute("SELECT current_setting('threads')").fetchone()[0]
-        ctx["memory_limit"] = conn.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+        ctx["threads"] = first_row(conn.execute("SELECT current_setting('threads')"))[0]
+        ctx["memory_limit"] = first_row(conn.execute("SELECT current_setting('memory_limit')"))[0]
         # Check extensions
         try:
             exts = conn.execute("SELECT extension_name FROM duckdb_extensions() WHERE loaded = true").fetchall()

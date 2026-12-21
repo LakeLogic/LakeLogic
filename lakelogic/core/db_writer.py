@@ -38,6 +38,8 @@ from urllib.parse import urlparse
 
 from loguru import logger
 
+from lakelogic.engines.duckdb_version import first_row
+
 BATCH_KEY_COLUMN = "_lakelogic_batch_key"
 #: ``batch_key=ROW_KEYS``: the rows already carry their own key in BATCH_KEY_COLUMN (one per row,
 #: e.g. quarantined rows keyed by content); a re-sent row replaces itself even when the rest of
@@ -559,10 +561,10 @@ class _EmbeddedWriter:
             return conn
         with self._lock:
             if self.dialect == "duckdb":
-                import duckdb
+                from lakelogic.engines.duckdb_version import open_file
 
                 if self._base is None:
-                    self._base = duckdb.connect(self._path)
+                    self._base = open_file(self._path)
                 conn = self._base.cursor()
             else:
                 import sqlite3
@@ -688,7 +690,7 @@ class _EmbeddedWriter:
         if schema and self.dialect == "duckdb":
             # The file's stem names its catalog: a schema of the same name (sales.duckdb with
             # schema sales) made "sales"."t" ambiguous and every write failed. Qualify fully.
-            catalog = self._exec("SELECT current_database()").fetchone()[0]
+            catalog = first_row(self._exec("SELECT current_database()"))[0]
             schema_ref = f"{_q(catalog)}.{_q(schema)}"
             target = f"{schema_ref}.{_q(name)}"
         self._connection()

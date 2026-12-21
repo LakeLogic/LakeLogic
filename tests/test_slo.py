@@ -490,8 +490,8 @@ def test_check_freshness_duckdb_fallback_and_no_data(monkeypatch):
         def __init__(self, value):
             self._value = value
 
-        def fetchone(self):
-            return self._value
+        def fetchall(self):
+            return [self._value]
 
     calls = []
 
@@ -660,8 +660,8 @@ def test_check_row_counts_duckdb_polars_and_configuration_edges(monkeypatch):
         def __init__(self, value):
             self._value = value
 
-        def fetchone(self):
-            return self._value
+        def fetchall(self):
+            return [self._value]
 
     class DuckCon:
         # Matches the QUOTED ENTITY, not the whole predicate. The run-log lookup now
@@ -816,8 +816,8 @@ def test_check_retention_duckdb_and_polars_paths(monkeypatch):
         def __init__(self, value):
             self._value = value
 
-        def fetchone(self):
-            return self._value
+        def fetchall(self):
+            return [self._value]
 
     class DuckCon:
         def execute(self, query):

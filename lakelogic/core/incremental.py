@@ -313,8 +313,9 @@ class Boundary:
 
         # â”€â”€ Temporal filter â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if field is not None:
-            expr = expr & (pl.col(field).cast(pl.Date) >= self.from_date)
-            expr = expr & (pl.col(field).cast(pl.Date) <= self.to_date)
+            # Through text, so a date, a timestamp and an ISO date in a text column all work.
+            day = pl.col(field).cast(pl.Utf8).str.slice(0, 10).str.to_date("%Y-%m-%d")
+            expr = expr & (day >= self.from_date) & (day <= self.to_date)
 
         elif date_parts is not None:
             if isinstance(date_parts, list):

@@ -5,7 +5,7 @@ REM Usage:   release.bat           (auto-detect bump: patch/minor/major)
 REM          release.bat minor     (force minor bump)
 REM          release.bat major     (force major bump)
 REM          release.bat --with-spark  (optionally with minor or major as well)
-REM                                (also run the real-Spark tests and Spark conformance)
+REM                                (also run the real-Spark tests, Spark conformance and LakeConform on Spark)
 REM
 REM Spark is OFF by default. A change that touches Spark is proven on Spark BEFORE it gets
 REM here (RUN_SPARK_TESTS=1 pytest tests/, and the OLC conformance suite with
@@ -19,7 +19,10 @@ REM   winget install git-cliff     (or: cargo install git-cliff)
 REM
 REM What it does:
 REM   0.  uv lock --upgrade   - pull latest patched dependency versions
+REM   0a. engine versions     - stop if .venv holds another Polars or DuckDB than uv.lock
 REM   0b. pytest              - compatibility check (abort if tests fail)
+REM   0b2. OLC conformance    - one case, one answer, on every engine
+REM   0b3. LakeConform        - a whole test lakehouse, run twice, on every engine
 REM   0c. ruff check/format   - auto-fix lint & formatting
 REM   1.  cz bump             - bumps version in pyproject.toml + creates git tag
 REM   2.  git cliff           - regenerates CHANGELOG.md from all tags
@@ -140,6 +143,11 @@ if errorlevel 1 (
 )
 git add uv.lock
 
+REM Step 0a: the tests below run on what .venv holds, not on uv.lock. Stop if its Polars or DuckDB
+REM is not the locked one, or the release is proven on a version new installs do not get.
+"%PY%" scripts\check_release_engines.py
+if errorlevel 1 exit /b 1
+
 REM Step 0b: Compatibility check — abort release if upgraded deps break tests
 echo.
 echo [0b/6] Running compatibility tests...
@@ -216,6 +224,34 @@ if %CONF_RC% EQU 1 (
         echo ERROR: OLC conformance failed twice. An engine disagrees with the contract.
         exit /b 1
     )
+)
+
+REM Step 0b3: LakeConform
+REM One small lakehouse (bronze, silver, gold) that covers every file, transform, SQL and write case
+REM the blueprints use. It is loaded twice, with changed and re-sent records in the second load, and
+REM every table is checked against known answers. The cases above test one step each; this catches
+REM what only breaks when the steps run together. About a minute an engine, longer on Spark.
+set "LAKECONFORM=%CD%\..\LakeLogic_SaaS\tests\conformance_blueprint\scripts\run_local.py"
+if not exist "%LAKECONFORM%" (
+    echo ERROR: LakeConform not found at %LAKECONFORM%.
+    echo   Clone LakeLogic_SaaS next to this repo. A release does not ship untested.
+    exit /b 1
+)
+set "LAKECONFORM_ENGINES=polars duckdb"
+if defined WITH_SPARK set "LAKECONFORM_ENGINES=polars duckdb spark"
+set "PYTHONIOENCODING=utf-8"
+for %%e in (%LAKECONFORM_ENGINES%) do (
+    echo.
+    echo [0b3/6] Running LakeConform on %%e...
+    if exist "%TEMP%\ll_release_lakeconform_%%e" rmdir /s /q "%TEMP%\ll_release_lakeconform_%%e"
+    "%PY%" "%LAKECONFORM%" "%TEMP%\ll_release_lakeconform_%%e" --engine %%e > "%TEMP%\ll_release_lakeconform_%%e.log" 2>&1
+    if errorlevel 1 (
+        type "%TEMP%\ll_release_lakeconform_%%e.log"
+        echo.
+        echo ERROR: LakeConform failed on %%e. Full log: %TEMP%\ll_release_lakeconform_%%e.log
+        exit /b 1
+    )
+    findstr /c:"tables match expected.yaml" "%TEMP%\ll_release_lakeconform_%%e.log"
 )
 
 REM Step 0c: Lint and format (auto-fix safe issues)

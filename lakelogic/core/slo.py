@@ -29,6 +29,16 @@ from lakelogic.core.paths import (
     to_sql_table_ref,
 )
 from lakelogic.core.registry import DomainRegistry
+from lakelogic.engines.duckdb_version import first_row
+
+
+def _earliest(df, column):
+    """The earliest timestamp in a polars column, read from text where it is text."""
+    import polars as pl
+
+    from lakelogic.engines.polars import PolarsAdapter
+
+    return df.select(PolarsAdapter._cast_as(pl.col(column), df.schema[column], pl.Datetime("us")).min()).item()
 
 
 def _local_or(path: Any) -> Any:
@@ -740,13 +750,17 @@ class SLOValidator:
                         latest_ts = row[0] if row else None
                     elif self.duckdb_con:
                         try:
-                            result = self.duckdb_con.execute(
-                                f"SELECT MAX({col}) as latest_ts FROM delta_scan('{polars_path}')"
-                            ).fetchone()
+                            result = first_row(
+                                self.duckdb_con.execute(
+                                    f"SELECT MAX({col}) as latest_ts FROM delta_scan('{polars_path}')"
+                                )
+                            )
                         except Exception:
-                            result = self.duckdb_con.execute(
-                                f"SELECT MAX({col}) as latest_ts FROM parquet_scan('{polars_path}')"
-                            ).fetchone()
+                            result = first_row(
+                                self.duckdb_con.execute(
+                                    f"SELECT MAX({col}) as latest_ts FROM parquet_scan('{polars_path}')"
+                                )
+                            )
                         latest_ts = result[0] if result else None
                     else:
                         import polars as pl
@@ -1029,11 +1043,13 @@ class SLOValidator:
                         LIMIT 1
                     """
                     try:
-                        result = self.duckdb_con.execute(
-                            f"SELECT {check_field}, timestamp, pipeline_run_id, run_id {_where}"
-                        ).fetchone()
+                        result = first_row(
+                            self.duckdb_con.execute(
+                                f"SELECT {check_field}, timestamp, pipeline_run_id, run_id {_where}"
+                            )
+                        )
                     except Exception:
-                        result = self.duckdb_con.execute(f"SELECT {check_field}, timestamp {_where}").fetchone()
+                        result = first_row(self.duckdb_con.execute(f"SELECT {check_field}, timestamp {_where}"))
                     if result:
                         # Index defensively: a row from a run log without the
                         # produced-by columns must still yield a verdict.
@@ -1435,7 +1451,7 @@ class SLOValidator:
                         }
                 elif self._sql_con or self.duckdb_con:
                     _q_fetch = (
-                        self._snowflake_fetchone if self._sql_con else lambda q: self.duckdb_con.execute(q).fetchone()
+                        self._snowflake_fetchone if self._sql_con else lambda q: first_row(self.duckdb_con.execute(q))
                     )
                     _q_where = f"""
                         FROM {run_log_table if self._sql_con else duckdb_ref}
@@ -1889,9 +1905,11 @@ class SLOValidator:
                     continue
                 stamp = pick(cols)
                 src = f"{scan}('{path}')"
-                res = self.duckdb_con.execute(
-                    f"SELECT MIN({cast}) FROM {src} WHERE {stamp} = (SELECT MAX({stamp}) FROM {src})"
-                ).fetchone()
+                res = first_row(
+                    self.duckdb_con.execute(
+                        f"SELECT MIN({cast}) FROM {src} WHERE {stamp} = (SELECT MAX({stamp}) FROM {src})"
+                    )
+                )
                 return res[0] if res else None
             return None
         import polars as pl
@@ -1904,7 +1922,7 @@ class SLOValidator:
         stamp = pick(df.columns)
         last = df.filter(pl.col(stamp) == pl.col(stamp).max())
         try:
-            return last.select(pl.col(column).cast(pl.Datetime, strict=False).min()).item()
+            return _earliest(last, column)
         except Exception:
             return None
 
@@ -2067,15 +2085,19 @@ class SLOValidator:
                         min_ts = res[0] if res else None
                     elif self.duckdb_con:
                         try:
-                            res = self.duckdb_con.execute(
-                                f"SELECT MIN(TRY_CAST({src_col} AS TIMESTAMP)) AS min_ts "
-                                f"FROM delta_scan('{polars_path}')"
-                            ).fetchone()
+                            res = first_row(
+                                self.duckdb_con.execute(
+                                    f"SELECT MIN(TRY_CAST({src_col} AS TIMESTAMP)) AS min_ts "
+                                    f"FROM delta_scan('{polars_path}')"
+                                )
+                            )
                         except Exception:
-                            res = self.duckdb_con.execute(
-                                f"SELECT MIN(TRY_CAST({src_col} AS TIMESTAMP)) AS min_ts "
-                                f"FROM parquet_scan('{polars_path}')"
-                            ).fetchone()
+                            res = first_row(
+                                self.duckdb_con.execute(
+                                    f"SELECT MIN(TRY_CAST({src_col} AS TIMESTAMP)) AS min_ts "
+                                    f"FROM parquet_scan('{polars_path}')"
+                                )
+                            )
                         min_ts = res[0] if res else None
                     else:
                         import polars as pl
@@ -2086,7 +2108,7 @@ class SLOValidator:
                         except Exception:
                             src_df = pl.read_parquet(polars_path, storage_options=storage_opts)
                         try:
-                            min_ts = src_df.select(pl.col(src_col).cast(pl.Datetime, strict=False).min()).item()
+                            min_ts = _earliest(src_df, src_col)
                         except Exception:
                             min_ts = None
 
@@ -2375,8 +2397,8 @@ def _get_max_timestamp(df: Any, field: str, engine_name: str) -> Optional[dateti
             import duckdb
 
             if isinstance(df, duckdb.DuckDBPyRelation):
-                result = df.aggregate(f"MAX({field})").fetchone()
-                return _coerce_datetime(result[0]) if result else None
+                result = df.aggregate(f"MAX({field})").fetchall()
+                return _coerce_datetime(result[0][0]) if result else None
     except Exception as e:
         logger.debug(f"_get_max_timestamp failed: {e}")
     return None
@@ -2400,9 +2422,9 @@ def _non_null_ratio(df: Any, field: str, engine_name: str) -> Optional[float]:
             import duckdb
 
             if isinstance(df, duckdb.DuckDBPyRelation):
-                result = df.aggregate(f"COUNT({field}), COUNT(*)").fetchone()
-                if result and result[1] > 0:
-                    return result[0] / result[1]
+                result = df.aggregate(f"COUNT({field}), COUNT(*)").fetchall()
+                if result and result[0][1] > 0:
+                    return result[0][0] / result[0][1]
                 return None
     except Exception as e:
         logger.debug(f"_non_null_ratio failed: {e}")

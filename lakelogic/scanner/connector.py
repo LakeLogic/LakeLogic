@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
+from lakelogic.engines.duckdb_version import first_row
 from lakelogic.scanner.config import ConnectionConfig, DiscoveryConfig
 
 # ── Data classes ──────────────────────────────────────────────────────────────
@@ -300,7 +301,7 @@ class DeltaConnector(BaseConnector):
             con = duckdb.connect()
             for col in columns:
                 try:
-                    res = con.execute(f"SELECT MIN(TRY_CAST({col} AS TIMESTAMP)) FROM delta_scan('{path}')").fetchone()
+                    res = first_row(con.execute(f"SELECT MIN(TRY_CAST({col} AS TIMESTAMP)) FROM delta_scan('{path}')"))
                     if res and res[0] is not None:
                         ts = res[0]
                         if hasattr(ts, "tzinfo") and ts.tzinfo is None:
@@ -380,7 +381,7 @@ class DuckDBConnector(BaseConnector):
         try:
             desc = con.execute(f"DESCRIBE SELECT * FROM delta_scan('{path}') LIMIT 0").fetchall()
             schema_fields = [{"name": r[0], "type": r[1], "nullable": True} for r in desc]
-            row = con.execute(f"SELECT COUNT(*) FROM delta_scan('{path}')").fetchone()
+            row = first_row(con.execute(f"SELECT COUNT(*) FROM delta_scan('{path}')"))
             if row:
                 num_rows = row[0]
         except Exception:
@@ -388,7 +389,7 @@ class DuckDBConnector(BaseConnector):
                 parquet_glob = f"{path}/**/*.parquet"
                 desc = con.execute(f"DESCRIBE SELECT * FROM parquet_scan('{parquet_glob}') LIMIT 0").fetchall()
                 schema_fields = [{"name": r[0], "type": r[1], "nullable": True} for r in desc]
-                row = con.execute(f"SELECT COUNT(*) FROM parquet_scan('{parquet_glob}')").fetchone()
+                row = first_row(con.execute(f"SELECT COUNT(*) FROM parquet_scan('{parquet_glob}')"))
                 if row:
                     num_rows = row[0]
             except Exception as exc:
@@ -415,7 +416,7 @@ class DuckDBConnector(BaseConnector):
         for col in columns:
             for scan_fn in (f"delta_scan('{path}')", f"parquet_scan('{path}/**/*.parquet')"):
                 try:
-                    res = con.execute(f"SELECT MIN(TRY_CAST({col} AS TIMESTAMP)) FROM {scan_fn}").fetchone()
+                    res = first_row(con.execute(f"SELECT MIN(TRY_CAST({col} AS TIMESTAMP)) FROM {scan_fn}"))
                     if res and res[0] is not None:
                         ts = res[0]
                         if hasattr(ts, "tzinfo") and ts.tzinfo is None:

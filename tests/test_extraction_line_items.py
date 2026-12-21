@@ -164,8 +164,12 @@ def test_a_batch_returns_every_item_and_the_cost_cap_counts_documents(monkeypatc
     reply = {"note_no": "DN-1", "line_items": ITEMS, "_lakelogic_llm_cost_usd": 0.01}
     monkeypatch.setitem(llm._PROVIDER_EXTRACT, "xai", lambda client, cfg, prompt, system: dict(reply))
     rows = llm.extract_batch([{"file_path": f"{n}.pdf", "text": NOTE} for n in "abc"], contract)
-    # Two documents reach the cap; the third is not read. Three rows each.
-    assert [(r["file_path"], r["item_number"]) for r in rows] == [(f, n) for f in ("a.pdf", "b.pdf") for n in (1, 2, 3)]
+    # Two documents reach the cap, three rows each. The third is not read, and its row says so.
+    assert [(r["file_path"], r.get("item_number")) for r in rows] == [
+        (f, n) for f in ("a.pdf", "b.pdf") for n in (1, 2, 3)
+    ] + [("c.pdf", None)]
+    assert "spending limit" in rows[-1]["_lakelogic_errors"]
+    assert rows[-1]["_lakelogic_extraction_confidence"] == 0.0
 
 
 def test_a_field_first_found_after_a_hundred_documents_does_not_crash_the_run():

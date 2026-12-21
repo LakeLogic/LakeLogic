@@ -1335,8 +1335,8 @@ def test_processor_compute_counts_spark_optimized_and_fallback(monkeypatch):
 
 def test_validation_result_edge_counts_quality_and_repr():
     class CursorCount:
-        def fetchone(self):
-            return [7]
+        def fetchall(self):
+            return [(7,)]
 
     class RelationLike:
         def count(self):

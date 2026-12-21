@@ -718,9 +718,9 @@ def apply_match(contract: Any, df: Any, engine: str, adapter: Any, run_id: str) 
             df = _as_polars(df)
         if config.tables:
             if engine == "polars":
-                import polars as pl
+                from lakelogic.engines.polars_sql import SQLContext
 
-                adapter._matching_links = pl.SQLContext()
+                adapter._matching_links = SQLContext()
                 adapter._register_links(adapter._matching_links)
             else:
                 adapter._register_links(*([spark] if engine == "spark" else []))

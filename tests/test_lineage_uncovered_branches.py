@@ -301,7 +301,7 @@ class TestAddColumnsDuckDB:
                 "_lakelogic_apostrophe": "O'Brien",  # tests SQL escaping
             }
             out = lineage.add_columns(rel, cols, "duckdb")
-            row = out.fetchone()
+            row = out.fetchall()[0]
             # Existing cols come first, then new in declaration order
             colnames = [c for c in out.columns]
             assert "id" in colnames

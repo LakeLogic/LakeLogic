@@ -60,7 +60,7 @@ def test_run_log_reader_duckdb_paths(monkeypatch, tmp_path):
         def execute(self, query, params):
             if self.raises:
                 raise RuntimeError("missing table")
-            return types.SimpleNamespace(fetchone=lambda: self.result)
+            return types.SimpleNamespace(fetchall=lambda: [self.result])
 
         def close(self):
             return None

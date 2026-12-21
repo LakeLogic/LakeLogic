@@ -1236,9 +1236,9 @@ def create_table(
             _init_delta_table_from_contract(contract)
             return ddl
 
-        import duckdb
+        from lakelogic.engines.duckdb_version import open_file
 
-        con = connection or duckdb.connect(database=str(db_path or ":memory:"))
+        con = connection or open_file(str(db_path or ":memory:"))
         try:
             for statement in split_sql_statements(ddl):
                 if statement:

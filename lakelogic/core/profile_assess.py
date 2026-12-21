@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from lakelogic.core import profile as core
 from lakelogic.core import profile_findings as pf
 from lakelogic.core import profile_scope as ps
+from lakelogic.engines.duckdb_version import first_row, up_to
 
 _TEXT_TYPE = {"databricks": "STRING", "spark": "STRING", "tsql": "NVARCHAR(4000)"}
 
@@ -272,7 +273,7 @@ def assess_files(
             schema = [(r[0], str(r[1])) for r in con.execute("DESCRIBE _src").fetchall()]
             sql, selection = ps.sample_sql("_src", schema, s, core._dq, dialect="duckdb")
             con.execute(f"CREATE TABLE _sample AS {sql}")
-            total = con.execute("SELECT COUNT(*) FROM _src").fetchone()[0]
+            total = first_row(con.execute("SELECT COUNT(*) FROM _src"))[0]
             sdoc = core.profile_table("_sample", core.DuckDBExecutor(con), sensitive_columns=pii)
             sdoc["source"] = doc.get("source")
             sdoc["file_checks"] = None
@@ -285,7 +286,7 @@ def assess_files(
                 "file_checks": "run on full scans only",
             }
             doc, rel_name = sdoc, "_sample"
-        rel = pf.Relation(rel_name, core._dq, lambda sql, limit: con.execute(sql).fetchmany(limit))
+        rel = pf.Relation(rel_name, core._dq, lambda sql, limit: up_to(con.execute(sql), limit))
         return findings_entry(name or location, doc, rel, contract=cdoc, sampled=not full)
     finally:
         con.close()

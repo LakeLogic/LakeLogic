@@ -1744,7 +1744,7 @@ def _read_sql_script(path: Any, max_rows: int) -> Any:
             raise ValueError(
                 "A sample SQL script must define exactly one table" + (f", not {len(tables)}." if tables else ".")
             )
-        return con.execute(f'SELECT * FROM "{tables[0]}" LIMIT {int(max_rows)}').pl()
+        return con.sql(f'SELECT * FROM "{tables[0]}" LIMIT {int(max_rows)}').pl()
     finally:
         con.close()
 

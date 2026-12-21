@@ -177,14 +177,14 @@ _SUMMARY_COLUMNS = [
 
 def _write_summary_duckdb(record: Dict[str, object], table_name: str, database: Optional[str]) -> None:
     try:
-        import duckdb
+        from lakelogic.engines.duckdb_version import open_file
     except Exception as exc:  # pragma: no cover
         logger.warning(f"Summary table backend 'duckdb' unavailable: {exc}")  # pragma: no cover
         return  # pragma: no cover
 
     db_path = Path(database or _mn_db("pipeline_runs", "duckdb"))
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect(database=str(db_path))
+    con = open_file(db_path)
     try:
         con.execute(f"""
             CREATE TABLE IF NOT EXISTS {table_name} (

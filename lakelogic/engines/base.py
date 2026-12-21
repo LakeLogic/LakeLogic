@@ -341,8 +341,8 @@ class EngineAdapter(ABC):
                 # DuckDB/Spark relation
                 try:
                     res = df.count()
-                    if hasattr(res, "fetchone"):
-                        return res.fetchone()[0]
+                    if hasattr(res, "fetchall"):
+                        return res.fetchall()[0][0]
                     if isinstance(res, int):
                         return res
                 except Exception as e:

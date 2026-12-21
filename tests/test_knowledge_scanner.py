@@ -307,8 +307,8 @@ def test_delta_connector_metadata_and_timestamp_paths(monkeypatch: pytest.Monkey
                 raise RuntimeError("bad column")
             return self
 
-        def fetchone(self):
-            return [dt.datetime(2026, 1, 1, 12, 0)]
+        def fetchall(self):
+            return [(dt.datetime(2026, 1, 1, 12, 0),)]
 
         def close(self):
             pass
@@ -571,14 +571,11 @@ def test_duckdb_connector_discover_metadata_and_timestamps(tmp_path: Path, monke
             return self
 
         def fetchall(self):
-            return [("id", "INTEGER")]
-
-        def fetchone(self):
-            if "MIN" in self.last_sql and self.no_timestamp:
-                return [None]
             if "MIN" in self.last_sql:
-                return [dt.datetime(2026, 2, 1)]
-            return [42]
+                return [(None if self.no_timestamp else dt.datetime(2026, 2, 1),)]
+            if "COUNT" in self.last_sql.upper():
+                return [(42,)]
+            return [("id", "INTEGER")]
 
     conn = DuckDBConnector(ConnectionConfig(type="duckdb", path=str(tmp_path)))
     monkeypatch.setitem(sys.modules, "duckdb", SimpleNamespace(connect=lambda: FakeDuckConnection()))

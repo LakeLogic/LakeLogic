@@ -23,6 +23,7 @@ from lakelogic.core.markers import CARRIED_MARKERS
 from lakelogic.engines.base import EngineAdapter, TransformationFailed, struct_drift_errors, null_means_no_rows
 from lakelogic.core.models import runtime_category
 from lakelogic.core.plain_values import plain_text
+from lakelogic.engines.duckdb_version import each, first_row
 from ..core import types as _types
 
 
@@ -52,7 +53,7 @@ def _read_ducklake_table_arrow(fq_table: str, columns=None):
         cols = "*"
         if columns:
             cols = ", ".join(f'"{c}"' for c in columns)
-        return con.execute(f"SELECT {cols} FROM {fq_table}").arrow()
+        return con.sql(f"SELECT {cols} FROM {fq_table}").to_arrow_table()
     finally:
         con.close()
 
@@ -556,18 +557,19 @@ class DuckDBAdapter(EngineAdapter):
         """A Spark SQL expression (row rule, filter, derive) as DuckDB runs it on ``table``: the first
         of ``duckdb_candidates`` that binds, else ``expr`` as written (its error then surfaces where
         it is used). Rules went to DuckDB raw, so `x RLIKE '...'` failed the whole table."""
+        from lakelogic.core.pattern_sql import for_duckdb
         from lakelogic.engines.duckdb_sql import duckdb_candidates
 
         attempts = duckdb_candidates(expr)
         if len(attempts) == 1:
-            return expr
+            return attempts[0]
         for q in attempts:
             try:
-                self.con.execute(f"SELECT ({q}) FROM {table} LIMIT 0")
+                self.con.execute(f"SELECT ({q}) FROM {table} LIMIT 0").fetchall()
                 return q
             except Exception:  # noqa: BLE001 - try the next form
                 continue
-        return expr
+        return for_duckdb(expr)
 
     @staticmethod
     def _spark_to_duckdb(sql: str) -> Optional[str]:
@@ -729,10 +731,11 @@ class DuckDBAdapter(EngineAdapter):
                 if col_type == "VARCHAR":
                     # A JSON-text array (nested JSON/XML/Avro after flatten_nested): one row per
                     # element, scalars as plain text and objects as JSON text — as the Polars engine.
-                    lst = (
-                        f"list_transform(from_json({lst}, '[\"JSON\"]'), x -> CASE WHEN json_type(x) = 'VARCHAR' "
-                        f"THEN json_extract_string(x, '$') ELSE CAST(x AS VARCHAR) END)"
+                    as_text = (
+                        "CASE WHEN json_type(x) = 'VARCHAR' THEN json_extract_string(x, '$') "
+                        "ELSE CAST(x AS VARCHAR) END"
                     )
+                    lst = f"list_transform(from_json({lst}, '[\"JSON\"]'), {each('x', as_text)})"
                 # An empty or null list keeps its row (one null element), as Polars does. Bare
                 # UNNEST dropped the row: an order with no items vanished on DuckDB instead of
                 # being quarantined — unaccounted row loss (found 2026-10-07).
@@ -860,7 +863,7 @@ class DuckDBAdapter(EngineAdapter):
                 # their fate as a row rule (base._blank_dedup_key_rules).
                 blank = self._blank_key_predicate_sql(list(dedupe_cfg.on), quote=lambda c: f'"{c}"')
                 try:
-                    n_blank = self.con.sql(f"SELECT COUNT(*) FROM {current} WHERE {blank}").fetchone()[0]
+                    n_blank = first_row(self.con.execute(f"SELECT COUNT(*) FROM {current} WHERE {blank}"))[0]
                 except Exception:
                     n_blank = None
                 self._record_blank_dedup_keys(n_blank, dedupe_cfg)
@@ -1259,7 +1262,7 @@ class DuckDBAdapter(EngineAdapter):
         if self.contract.links:
             self._register_links()
 
-        raw_count = self.con.sql("SELECT COUNT(*) FROM source").fetchone()[0]
+        raw_count = first_row(self.con.execute("SELECT COUNT(*) FROM source"))[0]
         self._add_trace(
             "Load Source",
             input_rows=None,
@@ -1272,7 +1275,7 @@ class DuckDBAdapter(EngineAdapter):
         if self.contract.transformations:
             step_start = time.perf_counter()
             current_table = self._apply_pre_transformations(current_table)
-            pre_count = self.con.sql(f"SELECT COUNT(*) FROM {current_table}").fetchone()[0]
+            pre_count = first_row(self.con.execute(f"SELECT COUNT(*) FROM {current_table}"))[0]
             self._add_trace(
                 "Pre-Transformations",
                 input_rows=raw_count,
@@ -1282,9 +1285,9 @@ class DuckDBAdapter(EngineAdapter):
 
         # 2. Schema enforcement
         step_start = time.perf_counter()
-        schema_input = self.con.sql(f"SELECT COUNT(*) FROM {current_table}").fetchone()[0]
+        schema_input = first_row(self.con.execute(f"SELECT COUNT(*) FROM {current_table}"))[0]
         current_table, schema_errors = self._apply_schema(current_table)
-        schema_output = self.con.sql(f"SELECT COUNT(*) FROM {current_table}").fetchone()[0]
+        schema_output = first_row(self.con.execute(f"SELECT COUNT(*) FROM {current_table}"))[0]
         self._add_trace(
             "Schema Enforcement",
             input_rows=schema_input,
@@ -1314,9 +1317,9 @@ class DuckDBAdapter(EngineAdapter):
         good_table = "_good_pre"
         if self.contract.transformations:
             step_start = time.perf_counter()
-            post_input = self.con.sql(f"SELECT COUNT(*) FROM {good_table}").fetchone()[0]
+            post_input = first_row(self.con.execute(f"SELECT COUNT(*) FROM {good_table}"))[0]
             good_table = self._apply_post_transformations(good_table)
-            post_output = self.con.sql(f"SELECT COUNT(*) FROM {good_table}").fetchone()[0]
+            post_output = first_row(self.con.execute(f"SELECT COUNT(*) FROM {good_table}"))[0]
             self._add_trace(
                 "Post-Transformations",
                 input_rows=post_input,
@@ -1413,8 +1416,8 @@ class DuckDBAdapter(EngineAdapter):
                 self.con.sql(
                     f"CREATE OR REPLACE TEMP TABLE _with_errors{prefix} AS "
                     f"SELECT *, "
-                    f"list_filter({error_array}, x -> x IS NOT NULL) AS {self.ERROR_COLUMN}, "
-                    f"list_filter({category_array}, x -> x IS NOT NULL) AS {self.CATEGORY_COLUMN} "
+                    f"list_filter({error_array}, {each('x', 'x IS NOT NULL')}) AS {self.ERROR_COLUMN}, "
+                    f"list_filter({category_array}, {each('x', 'x IS NOT NULL')}) AS {self.CATEGORY_COLUMN} "
                     f"FROM _evaluated{prefix}"
                 )
             else:
@@ -1426,7 +1429,7 @@ class DuckDBAdapter(EngineAdapter):
                     f"FROM _evaluated{prefix}"
                 )
 
-            eval_count = self.con.sql(f"SELECT COUNT(*) FROM _with_errors{prefix}").fetchone()[0]
+            eval_count = first_row(self.con.execute(f"SELECT COUNT(*) FROM _with_errors{prefix}"))[0]
             self._add_trace(
                 "Row Rules Evaluation",
                 input_rows=eval_count,
@@ -1494,7 +1497,7 @@ class DuckDBAdapter(EngineAdapter):
                 attempts = duckdb_candidates(sql)
                 for n, q in enumerate(attempts):
                     try:
-                        res = self.con.sql(q).fetchone()
+                        res = first_row(self.con.execute(q))
                         sql = q
                         break
                     except Exception:
@@ -1505,7 +1508,7 @@ class DuckDBAdapter(EngineAdapter):
                 passed = True
                 expected = ""
                 if val is None:
-                    passed = null_means_no_rows(sql, lambda q: self.con.sql(q).fetchone()[0])
+                    passed = null_means_no_rows(sql, lambda q: first_row(self.con.execute(q))[0])
                 elif rule.must_be_between:
                     passed = rule.must_be_between[0] <= val <= rule.must_be_between[1]
                     expected = f"(expected {rule.must_be_between[0]} to {rule.must_be_between[1]})"

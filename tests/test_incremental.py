@@ -113,10 +113,6 @@ def test_boundary_polars_filter_variants(monkeypatch):
         partition_filters={"country": "GB"},
     )
 
-    expr = boundary.polars_filter("snapshot_dt")
-    assert "country" in str(expr)
-    assert "cast(snapshot_dt, Date)" in str(expr)
-
     day_expr = boundary.polars_filter(date_parts=["year", "month", "day"])
     assert "year" in str(day_expr)
     assert "10000" in str(day_expr)
@@ -131,6 +127,21 @@ def test_boundary_polars_filter_variants(monkeypatch):
         boundary.polars_filter(date_parts={"year": "yy"})
     with pytest.raises(ValueError, match="Provide either field"):
         boundary.polars_filter()
+
+
+def test_boundary_polars_filter_reads_dates_timestamps_and_text():
+    import polars as pl
+
+    boundary = inc.Boundary(
+        from_dt=datetime(2024, 3, 1, tzinfo=timezone.utc),
+        to_dt=datetime(2024, 3, 31, tzinfo=timezone.utc),
+        strategy="date_range",
+        partition_filters={"country": "GB"},
+    )
+    stamps = [datetime(2024, 2, 29, 23), datetime(2024, 3, 1), datetime(2024, 3, 31, 23, 59), datetime(2024, 4, 1)]
+    for values in (stamps, [s.date() for s in stamps], [s.isoformat() for s in stamps]):
+        df = pl.DataFrame({"d": values, "country": ["GB"] * 4, "n": [0, 1, 2, 3]})
+        assert df.filter(boundary.polars_filter("d"))["n"].to_list() == [1, 2]
 
 
 def test_parse_lookback_supports_numbers_and_units():

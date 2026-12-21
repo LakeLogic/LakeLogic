@@ -29,6 +29,7 @@ from uuid import uuid4
 from loguru import logger
 
 from lakelogic.core.plain_values import plain_record, plain_text, plain_value
+from lakelogic.engines.duckdb_version import first_row
 
 
 # ── Cloud path helpers ────────────────────────────────────────────────────────
@@ -586,7 +587,7 @@ def _duckdb_schema_ref(con, schema: str) -> str:
     """A DuckDB file's stem names its catalog: ``ws.duckdb`` with schema ``ws`` made ``ws.t``
     ambiguous and every run-log read and write failed. Qualify with the catalog then."""
     try:
-        catalog = con.execute("SELECT current_database()").fetchone()[0]
+        catalog = first_row(con.execute("SELECT current_database()"))[0]
     except Exception:  # noqa: BLE001
         return schema
     return f'"{catalog}".{schema}' if str(catalog).lower() == str(schema).lower() else schema
@@ -1065,7 +1066,7 @@ def _write_run_log_table(report: Dict[str, Any], contract, engine_name: Optional
 
     if backend == "duckdb":
         try:
-            import duckdb
+            from lakelogic.engines.duckdb_version import open_file
         except Exception as exc:
             logger.warning(f"Run log table backend 'duckdb' unavailable: {exc}")
             return None
@@ -1104,7 +1105,7 @@ def _write_run_log_table(report: Dict[str, Any], contract, engine_name: Optional
                     f"DuckDB backend uses schema '{schema_name}' and table "
                     f"'{table_only}' (ignoring catalog parts if provided)."
                 )
-        con = duckdb.connect(database=str(db_path))
+        con = open_file(db_path)
         if schema_name:
             schema_ref = _duckdb_schema_ref(con, schema_name)
             con.execute(f"CREATE SCHEMA IF NOT EXISTS {schema_ref}")
@@ -1890,7 +1891,7 @@ def _write_slo_checks_table(
     # ── DuckDB ─────────────────────────────────────────────────────────────
     if backend == "duckdb":
         try:
-            import duckdb
+            from lakelogic.engines.duckdb_version import open_file
         except Exception as exc:
             logger.warning(f"SLO checks DuckDB backend unavailable: {exc}")
             return None
@@ -1921,7 +1922,7 @@ def _write_slo_checks_table(
             parts = tbl.split(".")
             schema_name = parts[-2] if len(parts) >= 2 else None
             table_only = parts[-1]
-        con = duckdb.connect(database=str(db_path))
+        con = open_file(db_path)
         if schema_name:
             schema_ref = _duckdb_schema_ref(con, schema_name)
             con.execute(f"CREATE SCHEMA IF NOT EXISTS {schema_ref}")
@@ -3138,9 +3139,9 @@ def recent_document_counts(
                 return []
             ref = _prepare_table_name(table, backend)
             if backend == "duckdb":
-                import duckdb
+                from lakelogic.engines.duckdb_version import open_file
 
-                con = duckdb.connect(database=str(db))
+                con = open_file(db)
                 parts = ref.split(".")
                 if len(parts) >= 2:
                     ref = f"{_duckdb_schema_ref(con, parts[-2])}.{parts[-1]}"
@@ -3279,10 +3280,12 @@ def get_last_run_watermark(
                 if data_layer:
                     where += " AND data_layer = ?"
                     params.append(data_layer)
-            res = con.execute(
-                f"SELECT max(max_source_mtime) FROM {full_table} WHERE {where}{_WM_POSITIVE}",
-                params,
-            ).fetchone()
+            res = first_row(
+                con.execute(
+                    f"SELECT max(max_source_mtime) FROM {full_table} WHERE {where}{_WM_POSITIVE}",
+                    params,
+                )
+            )
             return res[0] if res and res[0] is not None else None
         except Exception:
             return None
@@ -3590,10 +3593,12 @@ def get_last_run_dlt_state(
                 if data_layer:
                     where += " AND data_layer = ?"
                     params.append(data_layer)
-            res = con.execute(
-                f"SELECT dlt_state_json FROM {full_table} WHERE {where} AND dlt_state_json IS NOT NULL ORDER BY timestamp DESC LIMIT 1",  # noqa: E501
-                params,
-            ).fetchone()
+            res = first_row(
+                con.execute(
+                    f"SELECT dlt_state_json FROM {full_table} WHERE {where} AND dlt_state_json IS NOT NULL ORDER BY timestamp DESC LIMIT 1",  # noqa: E501
+                    params,
+                )
+            )
             return res[0] if res and res[0] is not None else None
         except Exception:
             return None

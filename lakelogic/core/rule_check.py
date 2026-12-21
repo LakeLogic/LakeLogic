@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 from lakelogic.core import changes, quality_standard, shared_definitions
 from lakelogic.core.changes import FULL_EVERY_DAYS
 from lakelogic.core.run_log import MEASUREMENT_VERSION, build_rule_results, rules_fingerprint
+from lakelogic.engines.duckdb_version import first_row
 
 #: What a check row is tagged as when it reaches the platform: a check, not a pipeline run.
 RECORD_TYPE = "quality_check"
@@ -334,9 +335,11 @@ class DuckDBExecutor:
             from lakelogic.core.pattern_sql import read_rule
 
             sql = read_rule(sql).sql(dialect="duckdb")
-        cur = self.con.execute(sql)
+        from lakelogic.core.pattern_sql import for_duckdb
+
+        cur = self.con.execute(for_duckdb(sql))
         names = [d[0] for d in cur.description]
-        row = cur.fetchone()
+        row = first_row(cur)
         return dict(zip(names, row)) if row is not None else {}
 
 

@@ -48,9 +48,9 @@ def test_count_rows_handles_polars_dataframe() -> None:
 
 
 def test_count_rows_handles_duckdb_cursor_count() -> None:
-    """Lines 58-59: object whose .count() returns a cursor with .fetchone()."""
+    """Lines 58-59: object whose .count() returns a cursor with .fetchall()."""
     cursor = MagicMock()
-    cursor.fetchone.return_value = (42,)
+    cursor.fetchall.return_value = [(42,)]
     fake_obj = MagicMock()
     fake_obj.count.return_value = cursor
     # Strip 'height' so it falls through to the count() branch

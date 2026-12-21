@@ -8,7 +8,7 @@ so a bad value such as ``xA1x`` passed or failed by which one was installed. Bot
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterator, List, Tuple
 
 
 def _whole(pattern: str) -> str:
@@ -21,33 +21,68 @@ def whole_value_matches(sql: str) -> str:
 
     Raises ``ValueError`` when the pattern is not one piece of text: what it would match cannot be
     said to another engine, and "contains" would let bad values through."""
-    if "~" not in sql:
+    tokens, out, at = [], [], 0
+    for tokens, i, start, negated in _marks(sql):
+        value = tokens[i + 1] if i + 1 < len(tokens) else None
+        then = tokens[i + 2].text if i + 2 < len(tokens) else ""
+        if value is None or not _is_text(value) or then in ("||", "+"):
+            raise ValueError("The pattern after ~ must be written as one piece of text, in quotes.")
+        text = _whole(value.text).replace("'", "''")
+        out.append(f"{sql[at:start]} {'NOT ' if negated else ''}RLIKE '{text}'")
+        at = value.end + 1
+    return "".join(out) + sql[at:]
+
+
+def for_duckdb(sql: str) -> str:
+    """``sql`` with each ``~`` as ``SIMILAR TO``, which asks for the whole value on every DuckDB.
+    DuckDB 2 reads ``~`` as "contains", so a rule written on DuckDB 1 would let bad values through."""
+    out, at = [], 0
+    try:
+        for tokens, i, start, negated in _marks(sql):
+            out.append(f"{sql[at:start]} {'NOT ' if negated else ''}SIMILAR TO ")
+            at = tokens[i].end + 1
+    except Exception:  # noqa: BLE001 - not readable as DuckDB: DuckDB says what is wrong with it
         return sql
-    import sqlglot
+    return "".join(out) + sql[at:]
+
+
+def for_polars(sql: str) -> str:
+    """``sql`` with each ``~`` as a match of the whole value; Polars reads ``~`` as "contains"."""
+    try:
+        return whole_value_matches(sql)
+    except Exception:  # noqa: BLE001 - a pattern that is not one text: Polars runs or refuses it as written
+        return sql
+
+
+def _is_text(token: Any) -> bool:
     from sqlglot.tokens import TokenType
 
+    return token.token_type == TokenType.STRING
+
+
+def _marks(sql: str) -> Iterator[Tuple[List[Any], int, int, bool]]:
+    """Each ``~`` and ``!~`` that matches a pattern: all tokens, its index, where it starts, whether negated."""
+    if "~" not in sql:
+        return
+    import sqlglot
+
     tokens = sqlglot.tokenize(sql, read="duckdb")
-    out, at, i = [], 0, 0
+    i = 0
     while i < len(tokens):
         t, start = tokens[i], tokens[i].start
         negated = t.text == "!~"
         if t.text == "!" and i + 1 < len(tokens) and tokens[i + 1].text == "~" and tokens[i + 1].start == t.end + 1:
             negated, i = True, i + 1  # older releases read ``!~`` as two marks
             t = tokens[i]
-        if t.text not in ("~", "!~") or t.token_type == TokenType.STRING or not _after_a_value(tokens, i, negated):
+        if t.text not in ("~", "!~") or _is_text(t) or not _after_a_value(tokens, i, negated):
             i += 1
             continue
         value = tokens[i + 1] if i + 1 < len(tokens) else None
         if value is not None and value.text in ("~", "*") and value.start == t.end + 1:
             i += 2  # ``~~`` and ``~*`` are other marks, which older releases read as two
             continue
-        then = tokens[i + 2].text if i + 2 < len(tokens) else ""
-        if value is None or value.token_type != TokenType.STRING or then in ("||", "+"):
-            raise ValueError("The pattern after ~ must be written as one piece of text, in quotes.")
-        text = _whole(value.text).replace("'", "''")
-        out.append(f"{sql[at:start]} {'NOT ' if negated else ''}RLIKE '{text}'")
-        at, i = value.end + 1, i + 2
-    return "".join(out) + sql[at:]
+        yield tokens, i, start, negated
+        i += 2
 
 
 #: What can stand before a ``~`` that turns a number's bits around (``~5``), never before a match.

@@ -447,13 +447,13 @@ def generate_date_dimension(
         return df
 
     elif engine == "duckdb":
-        import duckdb
+        from lakelogic.engines.duckdb_version import open_file
         import pandas as pd
 
         pdf = pd.DataFrame(records)
         pdf["full_date"] = pd.to_datetime(pdf["full_date"]).dt.date
 
-        con = connection or duckdb.connect(database=str(db_path or ":memory:"))
+        con = connection or open_file(str(db_path or ":memory:"))
         resolved_table = table_name or "dim_date"
 
         try:

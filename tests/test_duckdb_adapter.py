@@ -223,7 +223,7 @@ def test_duckdb_adapter_links_and_register_df_variants(tmp_path: Path) -> None:
     assert adapter._get_columns(object()) == []
 
     adapter._register_df("pandas_like", pd.DataFrame({"id": [2]}))
-    assert adapter.con.sql("SELECT id FROM pandas_like").fetchone()[0] == 2
+    assert adapter.con.sql("SELECT id FROM pandas_like").fetchall()[0][0] == 2
 
 
 def test_duckdb_adapter_parquet_directory_link_and_base_path_resolution(tmp_path: Path, monkeypatch) -> None:
@@ -366,7 +366,7 @@ def test_duckdb_adapter_cast_to_string_and_transform_failure_branches(monkeypatc
     ok_adapter = DuckDBAdapter(contract_ok)
     ok_adapter._register_df("source", pl.DataFrame({"id": [1]}))
     out = ok_adapter._apply_post_transformations("source")
-    assert ok_adapter.con.sql(f"SELECT id FROM {out}").fetchone()[0] == 2
+    assert ok_adapter.con.sql(f"SELECT id FROM {out}").fetchall()[0][0] == 2
 
 
 def test_duckdb_adapter_to_output_df_falls_back_to_pandas(monkeypatch: pytest.MonkeyPatch) -> None:
