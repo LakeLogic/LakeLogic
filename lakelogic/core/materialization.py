@@ -5186,32 +5186,10 @@ def _to_iceberg_types(tbl: Any, data: Any) -> Any:
     return pa.Table.from_arrays(columns, schema=pa.schema(fields))
 
 
-def _write_iceberg_via_catalog(df, table_identifier: str, contract, mat, strategy: str = "append") -> Dict[str, Any]:
-    """Create/update a **catalog-registered** Iceberg table via pyiceberg.
-
-    Lets non-Spark engines (polars/duckdb) write the SAME catalog-registered
-    Iceberg tables Spark uses — the open, multi-engine promise of Iceberg — rather
-    than falling back to a path-based (Hadoop-catalog) table that no catalog
-    (e.g. AWS Glue / Athena) can see.
-
-    ``table_identifier`` is the target with the ``table:`` prefix stripped, e.g.
-    ``glue.reference.dim_country`` — the first segment is the catalog name and the
-    remainder is ``namespace.table``. Catalog connection props resolve from contract
-    metadata (``iceberg_catalog_type|region|uri|warehouse``) then env
-    (``ICEBERG_CATALOG_*`` / ``AWS_REGION`` / ``ICEBERG_WAREHOUSE``), defaulting to
-    Glue. Write op follows the materialization ``strategy``: overwrite → overwrite,
-    merge/scd2 → upsert on the primary key (pyiceberg), else append.
-    """
-    try:
-        from pyiceberg.catalog import load_catalog
-    except ImportError:
-        raise ValueError("Catalog-registered Iceberg writes need the iceberg extra: pip install 'lakelogic[iceberg]'")
-    if strategy in ("merge", "scd2", "upsert"):
-        try:
-            import pandas  # noqa: F401 - merge / scd2 run the shared frame logic
-        except ImportError:
-            raise ValueError(f"An Iceberg {strategy} needs pandas: pip install 'lakelogic[iceberg]'") from None
-    import pyarrow as pa
+def _iceberg_catalog(table_identifier: str, contract) -> Tuple[Any, str, str]:
+    """The pyiceberg catalog for a ``catalog.namespace.table`` target, with the table's identifier
+    and namespace. Connection props from contract metadata, then env (see the writer below)."""
+    from pyiceberg.catalog import load_catalog
 
     metadata = getattr(contract, "metadata", None) or {}
     parts = [p for p in str(table_identifier).split(".") if p]
@@ -5248,6 +5226,37 @@ def _write_iceberg_via_catalog(df, table_identifier: str, contract, mat, strateg
         props.update({str(k): v for k, v in extra.items()})
 
     catalog = load_catalog(catalog_name, **props)
+    return catalog, identifier, namespace
+
+
+def _write_iceberg_via_catalog(df, table_identifier: str, contract, mat, strategy: str = "append") -> Dict[str, Any]:
+    """Create/update a **catalog-registered** Iceberg table via pyiceberg.
+
+    Lets non-Spark engines (polars/duckdb) write the SAME catalog-registered
+    Iceberg tables Spark uses — the open, multi-engine promise of Iceberg — rather
+    than falling back to a path-based (Hadoop-catalog) table that no catalog
+    (e.g. AWS Glue / Athena) can see.
+
+    ``table_identifier`` is the target with the ``table:`` prefix stripped, e.g.
+    ``glue.reference.dim_country`` — the first segment is the catalog name and the
+    remainder is ``namespace.table``. Catalog connection props resolve from contract
+    metadata (``iceberg_catalog_type|region|uri|warehouse``) then env
+    (``ICEBERG_CATALOG_*`` / ``AWS_REGION`` / ``ICEBERG_WAREHOUSE``), defaulting to
+    Glue. Write op follows the materialization ``strategy``: overwrite → overwrite,
+    merge/scd2 → upsert on the primary key (pyiceberg), else append.
+    """
+    try:
+        from pyiceberg.catalog import load_catalog
+    except ImportError:
+        raise ValueError("Catalog-registered Iceberg writes need the iceberg extra: pip install 'lakelogic[iceberg]'")
+    if strategy in ("merge", "scd2", "upsert"):
+        try:
+            import pandas  # noqa: F401 - merge / scd2 run the shared frame logic
+        except ImportError:
+            raise ValueError(f"An Iceberg {strategy} needs pandas: pip install 'lakelogic[iceberg]'") from None
+    import pyarrow as pa
+
+    catalog, identifier, namespace = _iceberg_catalog(table_identifier, contract)
 
     if hasattr(df, "to_arrow"):  # polars
         arrow = df.to_arrow()
@@ -5327,8 +5336,8 @@ def _write_iceberg_via_catalog(df, table_identifier: str, contract, mat, strateg
             tbl.append(data)
         op = strategy
 
-    logger.info(f"Materialized {arrow.num_rows} rows to Iceberg catalog table {catalog_name}.{identifier} (op={op})")
-    return {"target": f"{catalog_name}.{identifier}", "rows_written": arrow.num_rows, "format": "iceberg", "op": op}
+    logger.info(f"Materialized {arrow.num_rows} rows to Iceberg catalog table {table_identifier} (op={op})")
+    return {"target": f"{table_identifier}", "rows_written": arrow.num_rows, "format": "iceberg", "op": op}
 
 
 def _configure_ducklake_cloud(con, *paths) -> None:

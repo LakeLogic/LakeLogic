@@ -3365,6 +3365,8 @@ class DataProcessor:
             # Per-contract SLO checks are deferred to the pipeline level.
             slos = []
         self.last_report = self._build_report(contract_title, counts, slos, row_rule_failures, drift)
+        if getattr(self, "_is_reprocess", False):
+            self._attach_reprocess_checks(good_df)
         # Bad rows per severity level, for the domain's `slo.quality.by_severity`. Absent = not counted.
         _by_level = self._rows_failed_by_severity(bad_df, bad)
         if _by_level is not None:
@@ -3696,6 +3698,7 @@ class DataProcessor:
         reprocess_column: Optional[str] = None,
         reprocess_values: Optional[List[str]] = None,
         lookback_days: Optional[int] = None,
+        reprocess_request: Optional[str] = None,
         _staged: bool = False,
     ) -> ValidationResult:
         """
@@ -3717,6 +3720,10 @@ class DataProcessor:
             reprocess_values: Optional list of values for ID-based reprocessing.
             lookback_days: Optional runtime override for partition lookback_days.
                 Overrides the contract's ``source.partition.lookback_days``.
+            reprocess_request: Optional id of a request file in ``reprocess/`` to carry out now,
+                including one with ``run: manual``. Without it, the first ``run: auto`` request
+                this table has not done, whose upstream tables have, is carried out
+                (core/reprocess_requests.py).
 
         Returns:
             ValidationResult object (unpacks to good_df, bad_df).
@@ -3731,6 +3738,72 @@ class DataProcessor:
         # False until the rows are read and handed to run(): a failure before that point is a
         # file that could not be read, which `post_ingestion.on_error` acts on.
         self._validation_started = False
+
+        # A reprocess request file in reprocess/ beside contracts/ that lists this contract:
+        # explicit dates win. Status comes from this environment's run log, never the file.
+        self._reprocess_request = None
+        self._period_column = None
+        if not (reprocess_from or reprocess_to or reprocess_values):
+            from lakelogic.core.reprocess_requests import pending
+
+            # `lakelogic-driver --reprocess-request ID` (or a job setting the variable) names a
+            # request for the whole run; only the contracts that request lists act on it.
+            named = reprocess_request or os.environ.get("LAKELOGIC_REPROCESS_REQUEST") or None
+            self._reprocess_request = pending(
+                self.contract,
+                engine_name=getattr(self, "engine_name", None),
+                environment=getattr(self, "_resolved_environment", None),
+                dataset=self._run_log_dataset(),
+                data_layer=getattr(self, "_resolved_data_layer", None),
+                named=named,
+                contract_path=getattr(self, "_explicit_contract_path", None),
+            )
+            if reprocess_request and self._reprocess_request is None:
+                raise ValueError(f"No reprocess request '{reprocess_request}' lists this contract.")
+            if self._reprocess_request is None and not named:
+                self._reprocess_request = self._follow_upstream_late_repair()
+            if self._reprocess_request is not None:
+                reprocess_from = self._reprocess_request.from_
+                reprocess_to = self._reprocess_request.to
+                if self._reprocess_request.only:
+                    reprocess_values = list(self._reprocess_request.only["values"])
+                    reprocess_column = self._reprocess_request.column
+                # A table that adds up by period cannot be restated for a few days or records:
+                # recompute the whole periods the window touches.
+                from lakelogic.core import late_members as _lm
+
+                _grain = _lm.period_of(self.contract)
+                self._period_column = _lm.period_column(self.contract) if _grain else None
+                if _grain:
+                    reprocess_from, reprocess_to = _lm.widen(reprocess_from, reprocess_to or reprocess_from, _grain)
+                    reprocess_values = None
+                    logger.info(f"Adds up by {_grain}: reprocessing whole periods {reprocess_from} to {reprocess_to}.")
+                    if not self._period_column:
+                        logger.warning(
+                            f"Adds up by {_grain} but has no DATE_TRUNC period column: whole periods are "
+                            "recomputed and merged, but a group the fix emptied is not removed.")
+                logger.info(
+                    f"Carrying out reprocess request '{self._reprocess_request.id}' for "
+                    f"{self._reprocess_request.table} from {reprocess_from} to {reprocess_to or 'now'}"
+                )
+        elif reprocess_request:
+            raise ValueError("Name a reprocess request, or give reprocess dates; not both.")
+        if (reprocess_from or reprocess_to) and self._reprocess_request is None:
+            # A window reprocess by dates: refuse a table it would damage (same rule as requests).
+            from lakelogic.core.reprocess_requests import unsafe_write
+
+            _unsafe = unsafe_write(self.contract)
+            if _unsafe:
+                raise ValueError(f"Reprocess not run: {_unsafe}.")
+            if not reprocess_values:
+                # The same window as a request listing this table counts towards it.
+                from lakelogic.core.reprocess_requests import matching
+
+                self._reprocess_request = matching(
+                    self.contract, reprocess_from, reprocess_to,
+                    contract_path=getattr(self, "_explicit_contract_path", None))
+                if self._reprocess_request is not None:
+                    logger.info(f"Manual reprocess recorded against request '{self._reprocess_request.id}'.")
 
         # Store reprocess range for downstream use by materialize
         self._reprocess_from = reprocess_from
@@ -3749,6 +3822,17 @@ class DataProcessor:
                 f"Using per-contract reprocess_column '{per_contract_col}' (overriding global '{reprocess_column}')"
             )
 
+        _req = self._reprocess_request
+        if _req is not None and _req.only:
+            # The request names the column this table filters on; it wins over the contract's.
+            resolved_reprocess_column = self._reprocess_column = _req.column
+        elif reprocess_values:
+            # Named records by hand: the same rule as a targeted request.
+            from lakelogic.core.reprocess_requests import unsafe_targeted
+
+            _unsafe = unsafe_targeted(self.contract, resolved_reprocess_column)
+            if _unsafe:
+                raise ValueError(f"Reprocess not run: {_unsafe}.")
         self._is_reprocess = bool(reprocess_from or reprocess_to or (resolved_reprocess_column and reprocess_values))
 
         # ── a message broker declared in the contract (Kafka / Azure Event Hubs) ──
@@ -5641,7 +5725,109 @@ class DataProcessor:
             return table.rsplit(".", 1)[-1].strip("`")
         return str(getattr(c, "dataset", None) or getattr(getattr(c, "info", None), "title", None) or "unnamed")
 
-    def _resolve_reprocess_date_column(self) -> str:
+    def _run_log_dataset(self) -> Optional[str]:
+        """The run log's ``dataset``: the target table's name, else the contract's dataset or title."""
+        info = getattr(self.contract, "info", None)
+        mat_obj = getattr(self.contract, "materialization", None)
+        _target_path = ""
+        if mat_obj:
+            _target_path = getattr(mat_obj, "target_path", "") or getattr(mat_obj, "path", "") or ""
+        if str(_target_path).startswith("table:"):
+            _table_full = str(_target_path)[len("table:") :]
+            return _table_full.split(".")[-1] if "." in _table_full else _table_full
+        _info_table = getattr(info, "table_name", None) if info else None
+        return _info_table or getattr(self.contract, "dataset", None) or (getattr(info, "title", None) if info else None)
+
+    def _delete_targeted_records(self) -> None:
+        """A targeted reprocess request: delete its named records' rows in the window before the
+        rewrite, so rows the fix removed do not linger (a merge only updates and inserts)."""
+        req = getattr(self, "_reprocess_request", None)
+        period_col = getattr(self, "_period_column", None)
+        if req is not None and period_col:
+            # A table that adds up by period: delete the whole periods, so a group the fix emptied
+            # (say "Unknown customer, November") does not linger after the merge.
+            from lakelogic.core.reprocess_requests import delete_targeted
+
+            spark = None
+            if self.engine_name == "spark":  # pragma: no cover - needs a Spark session
+                from pyspark.sql import SparkSession
+
+                spark = SparkSession.getActiveSession()
+            n = delete_targeted(self.contract, None, None, date_col=period_col,
+                                reprocess_from=getattr(self, "_reprocess_from", None),
+                                reprocess_to=getattr(self, "_reprocess_to", None), spark=spark)
+            logger.info(f"Reprocess '{req.id}': removed {n if n is not None else 'the'} rows of whole periods "
+                        f"before recomputing them.")
+            inc = self.last_report.setdefault("incremental_metadata", {}) if isinstance(self.last_report, dict) else None
+            if isinstance(inc, dict):
+                inc["reprocess_periods"] = {"column": period_col, "from": self._reprocess_from,
+                                            "to": self._reprocess_to, "deleted": n}
+            return
+        if req is None or not req.only or not getattr(self, "_reprocess_column", None):
+            return
+        from lakelogic.core.reprocess_requests import delete_targeted
+
+        try:
+            date_col = self._resolve_reprocess_date_column(ignore_target_column=True)
+        except ValueError:
+            date_col = None
+        spark = None
+        if self.engine_name == "spark":  # pragma: no cover - needs a Spark session
+            from pyspark.sql import SparkSession
+
+            spark = SparkSession.getActiveSession()
+        n = delete_targeted(self.contract, self._reprocess_column, req.only["values"], date_col=date_col,
+                            reprocess_from=getattr(self, "_reprocess_from", None),
+                            reprocess_to=getattr(self, "_reprocess_to", None), spark=spark)
+        logger.info(f"Reprocess request '{req.id}': removed {n if n is not None else 'the'} rows of "
+                    f"{len(req.only['values'])} named records before rewriting them.")
+        inc = self.last_report.setdefault("incremental_metadata", {}) if isinstance(self.last_report, dict) else None
+        if isinstance(inc, dict):
+            inc["reprocess_only"] = {"column": self._reprocess_column, "values": list(req.only["values"]),
+                                     "deleted": n}
+
+    def _attach_reprocess_checks(self, good_df: Any) -> None:
+        """Counts that prove a reprocess (spec step 6): the window in the target before this run
+        writes, and what this run writes. Counts only; a count that cannot be taken is absent,
+        and LakeLogic shows it as not measured. Never fails the run."""
+        try:
+            from lakelogic.core.reprocess_requests import target_window_profile, window_profile
+
+            try:
+                date_col = self._resolve_reprocess_date_column(ignore_target_column=True)
+            except ValueError:
+                date_col = None
+            keys = list(getattr(self.contract, "primary_key", None) or [])
+            frm, to = getattr(self, "_reprocess_from", None), getattr(self, "_reprocess_to", None)
+            req = getattr(self, "_reprocess_request", None)
+            only = None
+            if req is not None and req.only and getattr(self, "_reprocess_column", None):
+                only = {"column": self._reprocess_column, "values": list(req.only["values"])}
+            checks = {
+                "date_column": date_col,
+                "keys": keys,
+                "before": target_window_profile(self.contract, date_col, keys, frm, to, only=only),
+                "after": window_profile(good_df, date_col, keys),
+            }
+            if only:
+                checks["only"] = only
+            inc = self.last_report.setdefault("incremental_metadata", {})
+            if isinstance(inc, dict):
+                inc["reprocess_checks"] = checks
+        except Exception as exc:  # pragma: no cover - proof is advisory to the run
+            logger.warning(f"Reprocess checks not attached: {exc}")
+
+    def _run_log_incremental_metadata(self, is_reprocess: bool) -> Dict[str, Any]:
+        """``incremental_metadata`` for the run log; a reprocess run adds its window and request."""
+        meta = dict(getattr(self, "_incremental_metadata", None) or {})
+        if is_reprocess:
+            from lakelogic.core.reprocess_requests import run_log_fields
+
+            meta.update(run_log_fields(getattr(self, "_reprocess_request", None),
+                                       getattr(self, "_reprocess_from", None), getattr(self, "_reprocess_to", None)))
+        return meta
+
+    def _resolve_reprocess_date_column(self, *, ignore_target_column: bool = False) -> str:
         """Resolve which column to use for date-range reprocessing.
 
         Resolution order:
@@ -5650,7 +5836,7 @@ class DataProcessor:
           3. First entry in ``materialization.partition_by``
           4. Raise ValueError with guidance
         """
-        if getattr(self, "_reprocess_column", None):
+        if getattr(self, "_reprocess_column", None) and not ignore_target_column:
             return self._reprocess_column
 
         mat = getattr(self.contract, "materialization", None)
@@ -7915,6 +8101,7 @@ class DataProcessor:
             if not target_str.startswith("table:") and "://" not in target_str:
                 target = Path(target_path)
         good_df = self._without_absent_columns_for_merge(good_df)
+        self._delete_targeted_records()
         result = self._try_native_materialize(target)
         if result is None:
             result = materialize_dataframe(
@@ -8017,8 +8204,115 @@ class DataProcessor:
         # The write landed: commit the file stream's files, as Spark commits its checkpoint
         # after the batch is written. A failed write above raised, so they are read again.
         self._commit_file_stream()
+        self._repair_late_members()
 
         return result
+
+    def _follow_upstream_late_repair(self) -> Any:
+        """A table that reads a table whose late members were repaired reprocesses the repaired
+        dates once, recorded under the repair's id, so its readers follow in turn."""
+        try:
+            from lakelogic.core import late_members as lm
+            from lakelogic.core.reprocess_requests import ReprocessRequest, _run_log_rows, unsafe_write
+
+            rows = _run_log_rows(self.contract, self.engine_name, getattr(self, "_resolved_environment", None))
+            up = lm.upstream_repair(self.contract, rows or [])
+            if not up:
+                return None
+            why = unsafe_write(self.contract)
+            if why:
+                logger.warning(f"Upstream late-member repair {up['id']} not carried on: {why}.")
+                return None
+            name = self._run_log_dataset() or "table"
+            logger.info(f"Carrying on late-member repair {up['id']}: {up['from']} to {up['to']}.")
+            return ReprocessRequest(id=up["id"], from_=up["from"], to=up["to"], tables=[{"contract": name, "after": []}],
+                                    table=name, target=lm.target_of(self.contract))
+        except Exception as exc:  # noqa: BLE001 - following is best effort, never fails a run
+            logger.warning(f"Upstream late-member repairs not read: {exc}")
+            return None
+
+    def _repair_late_members(self) -> None:
+        """After a normal gold write: re-run this table's transformation for rows still on a
+        dimension's unknown key and merge them, so a member that arrived since gets its real key
+        (lakelogic/core/late_members.py). Matches older than ``auto_days`` are only recorded, for a
+        person to approve. Never fails the run that just wrote."""
+        if getattr(self, "_is_reprocess", False) or getattr(self, "_late_child", False):
+            return
+        try:
+            from lakelogic.core import late_members as lm
+
+            auto_days = lm.settings(self.contract)
+            if auto_days is None:
+                return
+            mat = getattr(self.contract, "materialization", None)
+            if str(getattr(mat, "strategy", "") or "").lower() != "merge":
+                return
+            date_col = getattr(mat, "reprocess_date_column", None)
+            found = lm.stuck_rows(self.contract, date_col=date_col, auto_days=auto_days)
+            if not found or not (found["auto"] or found["older"]):
+                return
+            summary: Dict[str, Any] = {"stuck": len(found["auto"]) + len(found["older"]),
+                                       "older": len(found["older"]), "older_keys": found["older"][:500],
+                                       "per_key": found["per_key"], "auto_days": auto_days,
+                                       "key": found["key"], "older_from": found.get("older_from")}
+            if found["auto"]:
+                if found["source_key"] != found["key"]:
+                    logger.info("late_members: the table's key is renamed from its source; not repaired.")
+                    return
+                _before_tbl = lm._read_target(self.contract)
+                rows_before = _before_tbl.height if _before_tbl is not None else None
+                child = DataProcessor(engine=self.engine_name, contract=self.contract)
+                child._late_child = True
+                good = child.run_source(reprocess_column=found["key"], reprocess_values=found["auto"])[0]
+                child.materialize(good, None)
+                after = lm.stuck_rows(self.contract, date_col=date_col, auto_days="all")
+                still = set((after or {}).get("auto") or [])
+                repaired = [k for k in found["auto"] if k not in still]
+                summary.update({"repaired": len(repaired), "still_unknown": len(found["auto"]) - len(repaired)})
+                _after_tbl = lm._read_target(self.contract)
+                # Proof (counts only): no row gained or lost, and the unknown keys fell by exactly
+                # what was repaired. Absent counts are "not measured" in LakeLogic.
+                summary["checks"] = {
+                    "rows_before": rows_before,
+                    "rows_after": _after_tbl.height if _after_tbl is not None else None,
+                    "unknown_before": sum(found["per_key"].values()),
+                    "unknown_after": sum(((after or {}).get("per_key") or {}).values()) if after else None,
+                }
+                days = []
+                if date_col:
+                    tbl = lm._read_target(self.contract)
+                    if tbl is not None and date_col in tbl.columns:
+                        import polars as _pl
+
+                        hit = tbl.filter(_pl.col(found["key"]).cast(_pl.Utf8).is_in(repaired))
+                        days = sorted({str(d)[:10] for d in hit[date_col].to_list() if d is not None})
+                inc = child.last_report.setdefault("incremental_metadata", {})
+                if isinstance(inc, dict):
+                    inc["reprocess_late_members"] = summary
+                    if repaired:
+                        from datetime import datetime as _dt
+
+                        inc["reprocess_request_id"] = (
+                            f"late-{self._run_log_dataset() or 'table'}-{_dt.utcnow().strftime('%Y%m%d%H%M%S')}")
+                        inc["reprocess_table"] = self._run_log_dataset()
+                        inc["reprocess_target"] = lm.target_of(self.contract)
+                        if days:
+                            inc["reprocess_from"], inc["reprocess_to"] = days[0], days[-1]
+                try:
+                    from lakelogic.core.run_log import write_run_log
+
+                    write_run_log(child.last_report, child.contract, engine_name=self.engine_name)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"late_members: repair not written to the run log ({exc})")
+                logger.info(f"late_members: {summary['repaired']} rows got their real key; "
+                            f"{summary['still_unknown']} still unknown; {summary['older']} older matches "
+                            f"wait for approval.")
+            inc = self.last_report.setdefault("incremental_metadata", {}) if isinstance(self.last_report, dict) else None
+            if isinstance(inc, dict):
+                inc["reprocess_late_members"] = summary
+            self.late_members = summary
+        except Exception as exc:  # noqa: BLE001 - a repair never fails the write before it
+            logger.warning(f"late_members: repair skipped ({type(exc).__name__}: {exc})")
 
     def _commit_file_stream(self) -> None:
         """Commit the files this run read from a ``kind: files`` stream (off Spark)."""
@@ -8241,18 +8535,7 @@ class DataProcessor:
         # ── Resolve dataset ─────────────────────────────────────────────────────
         # Prefer actual target table name for easier filtering in run_log queries.
         # Falls back to contract.dataset or info.title.
-        mat_obj = getattr(self.contract, "materialization", None)
-        _target_path = ""
-        if mat_obj:
-            _target_path = getattr(mat_obj, "target_path", "") or getattr(mat_obj, "path", "") or ""
-        if str(_target_path).startswith("table:"):
-            # Use just the table name part (after "table:")
-            _table_full = str(_target_path)[len("table:") :]
-            # Use the last part (table name) for the dataset field
-            dataset = _table_full.split(".")[-1] if "." in _table_full else _table_full
-        else:
-            _info_table = getattr(info, "table_name", None) if info else None
-            dataset = _info_table or self.contract.dataset or (info.title if info else None)
+        dataset = self._run_log_dataset()
 
         # ── Resolve source_path ─────────────────────────────────────────────────
         # run() callers set last_source_path; run_source() doesn't — use first
@@ -8303,7 +8586,7 @@ class DataProcessor:
             "slos": slos or {},
             "row_rule_failures": row_rule_failures or [],
             "schema_drift": schema_drift or {},
-            "incremental_metadata": getattr(self, "_incremental_metadata", {}),
+            "incremental_metadata": self._run_log_incremental_metadata(_is_reprocess),
         }
 
         # ── Execution context (auto-captured for AI diagnosis) ──────────────
@@ -9278,7 +9561,29 @@ class DataProcessor:
             )
 
         watermark = None
-        if load_mode == "incremental":
+        _rp_from = getattr(self, "_reprocess_from", None)
+        _rp_to = getattr(self, "_reprocess_to", None)
+        _rp_col = (getattr(getattr(self.contract, "materialization", None), "reprocess_date_column", None)
+                   or watermark_field)
+        _rp_vals = getattr(self, "_reprocess_values", None) and getattr(self, "_reprocess_column", None)
+        if load_mode == "incremental" and ((_rp_from or _rp_to) and _rp_col or _rp_vals):
+            # A reprocess re-reads its window, not what is newer than the watermark: the
+            # watermark would skip every row the window asks for (2026-12-21).
+            _bounds = []
+            if _rp_from and _rp_col:
+                _bounds.append(f"{_rp_col} >= '{_rp_from}'")
+            if _rp_to and _rp_col:
+                _end = _rp_to if "T" in _rp_to or " " in _rp_to else f"{_rp_to} 23:59:59.999999"
+                _bounds.append(f"{_rp_col} <= '{_end}'")
+            _vals = getattr(self, "_reprocess_values", None)
+            _vcol = getattr(self, "_reprocess_column", None)
+            if _vals and _vcol:
+                # Named records: pushed to the database, so only their rows are read.
+                _in = ", ".join("'" + str(v).replace("'", "''") + "'" for v in _vals)
+                _bounds.append(f"CAST({_vcol} AS VARCHAR(255)) IN ({_in})")
+            query += " WHERE " + " AND ".join(_bounds)
+            logger.info(f"Reprocess window: {' AND '.join(_bounds)} (the watermark is not used)")
+        elif load_mode == "incremental":
             if not watermark_field:
                 raise ValueError("Incremental load mode requires 'source.watermark_field' in contract config")
 

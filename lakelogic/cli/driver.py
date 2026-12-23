@@ -1166,6 +1166,17 @@ def main() -> None:
     parser.add_argument("--reprocess-date", help="Reprocess a specific date (YYYY-MM-DD).")
     parser.add_argument("--reprocess-start-date", help="Reprocess start date (YYYY-MM-DD).")
     parser.add_argument("--reprocess-end-date", help="Reprocess end date (YYYY-MM-DD).")
+    parser.add_argument(
+        "--reprocess-request",
+        help="Carry out the reprocess request with this id (a file in reprocess/ beside "
+        "contracts/), including one with run: manual; contracts it does not list run as normal.",
+    )
+    parser.add_argument(
+        "--reprocess-plan",
+        action="store_true",
+        help="Show the reprocess requests in reprocess/ (or LAKELOGIC_REPROCESS_DIR) and their table "
+        "order, then stop without running anything.",
+    )
     parser.add_argument("--engine", default="polars")
     parser.add_argument("--max-workers", type=int, default=4, help="Max parallel workers (0 = auto).")
     parser.add_argument("--summary-path", help="Write a run summary JSON to this path.")
@@ -1248,6 +1259,14 @@ def main() -> None:
         args.reprocess_start_date,
         args.reprocess_end_date,
     )
+    if getattr(args, "reprocess_plan", False):
+        from lakelogic.core.reprocess_requests import describe, load_folder
+
+        folder = Path(os.environ.get("LAKELOGIC_REPROCESS_DIR") or Path(args.registry).resolve().parent / "reprocess")
+        print(describe(load_folder(folder) if folder.is_dir() else []))
+        return
+    if getattr(args, "reprocess_request", None):
+        os.environ["LAKELOGIC_REPROCESS_REQUEST"] = args.reprocess_request
     overrides = parse_overrides(args.overrides)
     policy_pack_dir = Path(args.policy_pack_dir) if args.policy_pack_dir else None
     state_path = Path(args.state_path) if args.state_path else None
