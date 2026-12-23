@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.17.0] — 2026-12-23
+
+### Added
+
+- **reprocess**: Reprocess request files, targeted reprocess and late dimension members
+
+### Documentation
+
+- Update changelog for v2.16.0
 ## [2.16.0] — 2026-12-21
 
 ### Added
@@ -1613,6 +1622,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
+[2.17.0]: https://github.com/lakelogic/LakeLogic/compare/v2.16.0...v2.17.0
 [2.16.0]: https://github.com/lakelogic/LakeLogic/compare/v2.15.0...v2.16.0
 [2.15.0]: https://github.com/lakelogic/LakeLogic/compare/v2.14.5...v2.15.0
 [2.14.5]: https://github.com/lakelogic/LakeLogic/compare/v2.14.4...v2.14.5
