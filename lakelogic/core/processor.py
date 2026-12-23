@@ -5517,7 +5517,7 @@ class DataProcessor:
         # to only include rows within the requested date range.  The date column
         # is resolved from materialization.reprocess_date_column (explicit) or
         # the first partition_by column (implicit fallback).
-        if _is_reprocess:
+        if _is_reprocess and (reprocess_from or reprocess_to):
             df = self._apply_reprocess_date_filter(df, reprocess_from, reprocess_to)
 
         # ── Pre-validation upstream rename (lineage.preserve_upstream) ────────
@@ -5738,11 +5738,20 @@ class DataProcessor:
         _info_table = getattr(info, "table_name", None) if info else None
         return _info_table or getattr(self.contract, "dataset", None) or (getattr(info, "title", None) if info else None)
 
-    def _delete_targeted_records(self) -> None:
+    def _delete_targeted_records(self, empty: Optional[bool] = None) -> None:
         """A targeted reprocess request: delete its named records' rows in the window before the
         rewrite, so rows the fix removed do not linger (a merge only updates and inserts)."""
         req = getattr(self, "_reprocess_request", None)
         period_col = getattr(self, "_period_column", None)
+        if req is not None and (period_col or req.only) and empty is not False:
+            # Never delete what the rewrite will not put back: a read that found nothing (or could
+            # not be checked) leaves the table as it is.
+            logger.warning(f"Reprocess '{req.id}': the rewrite read no rows"
+                           f"{'' if empty else ' (or could not be checked)'}; nothing deleted.")
+            inc = self.last_report.setdefault("incremental_metadata", {}) if isinstance(self.last_report, dict) else None
+            if isinstance(inc, dict):
+                inc["reprocess_delete_skipped"] = "the rewrite read no rows"
+            return
         if req is not None and period_col:
             # A table that adds up by period: delete the whole periods, so a group the fix emptied
             # (say "Unknown customer, November") does not linger after the merge.
@@ -5806,7 +5815,8 @@ class DataProcessor:
             checks = {
                 "date_column": date_col,
                 "keys": keys,
-                "before": target_window_profile(self.contract, date_col, keys, frm, to, only=only),
+                "before": target_window_profile(self.contract, date_col, keys, frm, to, only=only,
+                                                spark=_active_spark() if self.engine_name == "spark" else None),
                 "after": window_profile(good_df, date_col, keys),
             }
             if only:
@@ -5869,7 +5879,7 @@ class DataProcessor:
         as strings (YYYY-MM-DD) for string columns, or cast to date for
         typed columns.
         """
-        date_col = self._resolve_reprocess_date_column()
+        date_col = self._resolve_reprocess_date_column(ignore_target_column=True)
 
         # ── Polars ────────────────────────────────────────────────────────────
         try:
@@ -8101,7 +8111,7 @@ class DataProcessor:
             if not target_str.startswith("table:") and "://" not in target_str:
                 target = Path(target_path)
         good_df = self._without_absent_columns_for_merge(good_df)
-        self._delete_targeted_records()
+        self._delete_targeted_records(_frame_is_empty(good_df))
         result = self._try_native_materialize(target)
         if result is None:
             result = materialize_dataframe(
@@ -8248,7 +8258,12 @@ class DataProcessor:
             if str(getattr(mat, "strategy", "") or "").lower() != "merge":
                 return
             date_col = getattr(mat, "reprocess_date_column", None)
-            found = lm.stuck_rows(self.contract, date_col=date_col, auto_days=auto_days)
+            spark = None
+            if self.engine_name == "spark":  # read and count through Spark (OneLake needs its credentials)
+                from pyspark.sql import SparkSession
+
+                spark = SparkSession.getActiveSession()
+            found = lm.stuck_rows(self.contract, date_col=date_col, auto_days=auto_days, spark=spark)
             if not found or not (found["auto"] or found["older"]):
                 return
             summary: Dict[str, Any] = {"stuck": len(found["auto"]) + len(found["older"]),
@@ -8259,28 +8274,26 @@ class DataProcessor:
                 if found["source_key"] != found["key"]:
                     logger.info("late_members: the table's key is renamed from its source; not repaired.")
                     return
-                _before_tbl = lm._read_target(self.contract)
-                rows_before = _before_tbl.height if _before_tbl is not None else None
+                rows_before = lm.row_count(self.contract, spark)
                 child = DataProcessor(engine=self.engine_name, contract=self.contract)
                 child._late_child = True
                 good = child.run_source(reprocess_column=found["key"], reprocess_values=found["auto"])[0]
                 child.materialize(good, None)
-                after = lm.stuck_rows(self.contract, date_col=date_col, auto_days="all")
+                after = lm.stuck_rows(self.contract, date_col=date_col, auto_days="all", spark=spark)
                 still = set((after or {}).get("auto") or [])
                 repaired = [k for k in found["auto"] if k not in still]
                 summary.update({"repaired": len(repaired), "still_unknown": len(found["auto"]) - len(repaired)})
-                _after_tbl = lm._read_target(self.contract)
                 # Proof (counts only): no row gained or lost, and the unknown keys fell by exactly
                 # what was repaired. Absent counts are "not measured" in LakeLogic.
                 summary["checks"] = {
                     "rows_before": rows_before,
-                    "rows_after": _after_tbl.height if _after_tbl is not None else None,
+                    "rows_after": lm.row_count(self.contract, spark),
                     "unknown_before": sum(found["per_key"].values()),
                     "unknown_after": sum(((after or {}).get("per_key") or {}).values()) if after else None,
                 }
                 days = []
                 if date_col:
-                    tbl = lm._read_target(self.contract)
+                    tbl = lm._read_target(self.contract, spark, in_keys=(found["key"], repaired))
                     if tbl is not None and date_col in tbl.columns:
                         import polars as _pl
 
@@ -10632,3 +10645,33 @@ class DataProcessor:
             hash_salt=hash_salt,
             columns=columns,
         )
+
+
+def _frame_is_empty(df: Any) -> Optional[bool]:
+    """True or False when a DataFrame's emptiness can be told cheaply; None otherwise."""
+    if df is None:
+        return True
+    try:
+        if hasattr(df, "isEmpty"):  # Spark
+            return bool(df.isEmpty())
+        if hasattr(df, "height"):  # Polars
+            return df.height == 0
+        if hasattr(df, "fetchone") and hasattr(df, "limit"):  # DuckDB relation
+            return df.limit(1).fetchone() is None
+        if hasattr(df, "empty"):  # pandas
+            return bool(df.empty)
+        if hasattr(df, "collect") and hasattr(df, "head"):  # Polars LazyFrame
+            return df.head(1).collect().height == 0
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _active_spark() -> Any:
+    try:
+        from pyspark.sql import SparkSession
+
+        return SparkSession.getActiveSession()
+    except Exception:  # noqa: BLE001
+        return None
+

@@ -548,3 +548,44 @@ def test_path_iceberg_table_is_refused_for_a_targeted_delete(tmp_path):
             delete_targeted(object(), "id", ["1"])
     finally:
         m._resolve_target = orig
+
+
+def test_date_filter_uses_the_date_column_when_records_are_named():
+    """Fabric 2026-12-23: with named records, the window filter compared the record column
+    (order_id) with dates, read nothing, and the delete then removed the record for good."""
+    import polars as pl
+
+    from lakelogic import DataProcessor
+
+    c = {"version": "1.0.0", "dataset": "t", "info": {"title": "t"}, "primary_key": ["order_id"],
+         "model": {"fields": [{"name": "order_id", "type": "long"}, {"name": "order_date", "type": "date"}]},
+         "materialization": {"strategy": "merge", "reprocess_date_column": "order_date"}}
+    proc = DataProcessor(engine="polars", contract=c)
+    proc._reprocess_column = "order_id"
+    df = pl.DataFrame({"order_id": [1, 2], "order_date": ["2026-12-22", "2026-11-01"]}).with_columns(
+        pl.col("order_date").str.to_date())
+    out = proc._apply_reprocess_date_filter(df, "2026-12-18", None)
+    assert out["order_id"].to_list() == [1]
+
+
+def test_nothing_is_deleted_when_the_rewrite_read_no_rows(tmp_path):
+    from types import SimpleNamespace
+
+    from lakelogic import DataProcessor
+    from lakelogic.core.processor import _frame_is_empty
+    import polars as pl
+
+    assert _frame_is_empty(pl.DataFrame({"a": []})) is True
+    assert _frame_is_empty(pl.DataFrame({"a": [1]})) is False
+    target = tmp_path / "t.parquet"
+    pl.DataFrame({"order_id": [1, 2]}).write_parquet(target)
+    c = {"version": "1.0.0", "dataset": "t", "info": {"title": "t"}, "primary_key": ["order_id"],
+         "model": {"fields": [{"name": "order_id", "type": "long"}]},
+         "materialization": {"strategy": "merge", "format": "parquet", "target_path": str(target)}}
+    proc = DataProcessor(engine="polars", contract=c)
+    proc._reprocess_request = SimpleNamespace(id="rp-x", only={"column": "order_id", "values": [1]})
+    proc._reprocess_column = "order_id"
+    proc.last_report = {}
+    proc._delete_targeted_records(True)
+    assert pl.read_parquet(target)["order_id"].to_list() == [1, 2]
+    assert proc.last_report["incremental_metadata"]["reprocess_delete_skipped"]

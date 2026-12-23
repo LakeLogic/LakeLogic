@@ -105,13 +105,60 @@ def orphan_keys(contract: Any) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     return keys, passthrough
 
 
-def _read_target(contract: Any) -> Any:
-    """The table as written, for a path target Polars can read; None otherwise."""
+def _spark_frame(contract: Any, spark: Any) -> Any:
+    """The target as a Spark DataFrame (Delta or Parquet, path or catalogue), or None."""
+    from lakelogic.core.materialization import _resolve_target
+
+    path, fmt = _resolve_target(contract)
+    if path is None:
+        return None
+    target = str(path)
+    try:
+        if target.startswith("table:"):
+            return spark.table(target[len("table:"):])
+        return spark.read.format(fmt or "delta").load(target)
+    except Exception:  # noqa: BLE001 - nothing written yet
+        return None
+
+
+def row_count(contract: Any, spark: Any = None) -> Optional[int]:
+    """Rows in the target, counted where it lives; None when it cannot be read."""
+    if spark is not None:
+        sdf = _spark_frame(contract, spark)
+        return int(sdf.count()) if sdf is not None else None
+    df = _read_target(contract)
+    return df.height if df is not None else None
+
+
+def _read_target(contract: Any, spark: Any = None, *, unknown: Optional[List[Dict[str, Any]]] = None,
+                 in_keys: Optional[Tuple[str, List[str]]] = None) -> Any:
+    """The table as written, as a Polars frame; None when it cannot be read. On Spark the table is
+    read through Spark (OneLake and cloud stores need its credentials) and only the rows asked for
+    are brought back: those on an ``unknown`` key, or those whose ``in_keys`` column is listed."""
     import os
 
     import polars as pl
 
     from lakelogic.core.materialization import _resolve_target
+
+    if spark is not None:
+        from pyspark.sql import functions as F
+
+        sdf = _spark_frame(contract, spark)
+        if sdf is None:
+            return None
+        if unknown:
+            cond = None
+            for k in unknown:
+                if k["column"] in sdf.columns:
+                    c = F.col(k["column"]).cast("string") == str(k["unknown"])
+                    cond = c if cond is None else (cond | c)
+            if cond is None:
+                return None
+            sdf = sdf.filter(cond)
+        if in_keys:
+            sdf = sdf.filter(F.col(in_keys[0]).cast("string").isin([str(v) for v in in_keys[1]]))
+        return pl.from_pandas(sdf.toPandas())
 
     path, fmt = _resolve_target(contract)
     if path is None:
@@ -141,7 +188,7 @@ def _read_target(contract: Any) -> Any:
 
 
 def stuck_rows(contract: Any, *, date_col: Optional[str], auto_days: Any,
-               today: Optional[date] = None, frame: Any = None) -> Optional[Dict[str, Any]]:
+               today: Optional[date] = None, frame: Any = None, spark: Any = None) -> Optional[Dict[str, Any]]:
     """The rows still on an unknown key: their keys split into ``auto`` (repaired now) and
     ``older`` (proposed for approval), with counts per key column. None when the table cannot
     be read or has no orphan-capable key and pass-through key."""
@@ -151,7 +198,7 @@ def stuck_rows(contract: Any, *, date_col: Optional[str], auto_days: Any,
     pk = [k for k in (getattr(contract, "primary_key", None) or [])]
     if not keys or len(pk) != 1 or pk[0] not in passthrough:
         return None
-    df = frame if frame is not None else _read_target(contract)
+    df = frame if frame is not None else _read_target(contract, spark, unknown=keys if spark is not None else None)
     if df is None or df.height == 0:
         return None
     hit = None

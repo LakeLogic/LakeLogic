@@ -623,11 +623,32 @@ def window_profile(df: Any, date_col: Optional[str], keys: Sequence[str]) -> Opt
 
 def target_window_profile(contract: Any, date_col: Optional[str], keys: Sequence[str],
                           reprocess_from: Optional[str], reprocess_to: Optional[str],
-                          only: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """What the target held for the window before the reprocess writes: Delta, Parquet or CSV on a
-    path Polars can read. Anything else (a catalogue table, Spark) is "not measured"."""
+                          only: Optional[Dict[str, Any]] = None, spark: Any = None) -> Optional[Dict[str, Any]]:
+    """What the target held for the window before the reprocess writes. On Spark it is read and
+    counted through Spark (Delta or Parquet, path or catalogue); elsewhere Delta, Parquet or CSV on
+    a path Polars can read. Anything else is "not measured"."""
     if not date_col:
         return None
+    if spark is not None:
+        try:
+            from pyspark.sql import functions as F
+
+            from lakelogic.core.late_members import _spark_frame
+
+            sdf = _spark_frame(contract, spark)
+            if sdf is None:
+                return None
+            day = F.substring(F.col(date_col).cast("string"), 1, 10)
+            if reprocess_from:
+                sdf = sdf.filter(day >= str(reprocess_from)[:10])
+            if reprocess_to:
+                sdf = sdf.filter(day <= str(reprocess_to)[:10])
+            if only:
+                sdf = sdf.filter(F.col(only["column"]).cast("string").isin([str(v) for v in only["values"]]))
+            return window_profile(sdf, date_col, keys)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Reprocess 'before' counts not measured on Spark: {exc}")
+            return None
     try:
         import polars as pl
 
