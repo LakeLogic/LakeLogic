@@ -46,7 +46,7 @@ from lakelogic.engines.generic_sql import GenericSQLAdapter
 from lakelogic.core.delta_compat import read_delta
 from lakelogic.engines.polars_version import prefer_in_memory_engine
 
-__version__ = "2.17.0"
+__version__ = "2.17.1"
 
 prefer_in_memory_engine()
 
