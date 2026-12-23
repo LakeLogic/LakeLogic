@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.17.1] — 2026-12-23
+
+### Documentation
+
+- Update changelog for v2.17.0
+
+### Fixed
+
+- **reprocess**: No record loss on Spark; late members and counts read through Spark
 ## [2.17.0] — 2026-12-23
 
 ### Added
@@ -1622,6 +1631,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
+[2.17.1]: https://github.com/lakelogic/LakeLogic/compare/v2.17.0...v2.17.1
 [2.17.0]: https://github.com/lakelogic/LakeLogic/compare/v2.16.0...v2.17.0
 [2.16.0]: https://github.com/lakelogic/LakeLogic/compare/v2.15.0...v2.16.0
 [2.15.0]: https://github.com/lakelogic/LakeLogic/compare/v2.14.5...v2.15.0
