@@ -790,6 +790,27 @@ class PolarsAdapter(EngineAdapter):
         dtype = self._to_polars_dtype(cfg.cast) or pl.Utf8
         return extracted.cast(dtype, strict=False)
 
+    def _all_as_text(self, schema) -> list:
+        """Every column but LakeLogic's own as text, for ``cast_to_string`` (raw Bronze).
+        A list or struct becomes JSON, as on the typed path: Polars cannot cast it to a
+        string at all, and its display form drops the field names."""
+        import json as _json
+
+        def _dump(v):
+            if v is None:
+                return None
+            return _json.dumps(v.to_list() if hasattr(v, "to_list") else v, ensure_ascii=False, separators=(",", ":"))
+
+        out = []
+        for col, dtype in schema.items():
+            if self._keeps_its_type(col):
+                continue
+            if isinstance(dtype, (pl.List, pl.Struct)):
+                out.append(pl.col(col).map_elements(_dump, return_dtype=pl.Utf8).alias(col))
+            else:
+                out.append(pl.col(col).cast(pl.Utf8, strict=False))
+        return out
+
     def _to_polars_dtype(self, type_name: str):
         """
         Map contract type names to Polars dtypes.
@@ -827,8 +848,7 @@ class PolarsAdapter(EngineAdapter):
         """
         if not self.contract.model or not self.contract.model.fields:
             if self.contract.server and self.contract.server.mode == "ingest" and self.contract.server.cast_to_string:
-                columns = [c for c in lf.collect_schema().names() if not self._keeps_its_type(c)]
-                lf = lf.with_columns([pl.col(col).cast(pl.Utf8, strict=False) for col in columns])
+                lf = lf.with_columns(self._all_as_text(lf.collect_schema()))
             return lf, []
 
         expected_fields = [f.name for f in self.contract.model.fields]
@@ -870,8 +890,7 @@ class PolarsAdapter(EngineAdapter):
             self._type_err_cols.append("__type_err__record")
 
         if cast_to_string:
-            columns = [c for c in lf.collect_schema().names() if not self._keeps_its_type(c)]
-            lf = lf.with_columns([pl.col(col).cast(pl.Utf8, strict=False) for col in columns])
+            lf = lf.with_columns(self._all_as_text(lf.collect_schema()))
         else:
             current_schema = lf.collect_schema()
             exprs = []

@@ -5399,15 +5399,20 @@ class DataProcessor:
                             _self_describing = ("delta", "iceberg", "hudi", "parquet", "avro", "orc")
                             if _fields_list and not _flatten and str(fmt).lower() not in _self_describing:
                                 from pyspark.sql.types import (
+                                    ArrayType,
+                                    MapType,
                                     StructType,
                                     StructField,
                                     StringType,
                                 )
 
+                                from lakelogic.core.schema_alignment import _lands_as_text
+
                                 # Resolved through lakelogic.core.types so the reader
                                 # schema matches the CAST and the CREATE TABLE.
                                 from lakelogic.core import types as _types
 
+                                _as_text = _lands_as_text(self.contract)
                                 spark_fields = []
                                 for f in _fields_list:
                                     fname = f.get("name") if isinstance(f, dict) else getattr(f, "name", None)
@@ -5427,6 +5432,11 @@ class DataProcessor:
                                         # Landing CSV is TEXT, as on Polars and DuckDB: the engine's
                                         # try_cast then QUARANTINES "n/a" in a number column. A typed
                                         # reader schema turned it into NULL silently (found 2026-10-07).
+                                        spark_type = StringType()
+                                    elif _as_text and not isinstance(spark_type, (ArrayType, MapType, StructType)):
+                                        # Raw Bronze keeps what was sent. A typed JSON reader turned
+                                        # "TBC" in a number field into NULL before it could be kept
+                                        # as text (found on Fabric, 2026-12-24).
                                         spark_type = StringType()
                                     if fname:
                                         spark_fields.append(StructField(fname, spark_type, nullable))

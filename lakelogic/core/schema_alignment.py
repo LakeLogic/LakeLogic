@@ -112,6 +112,10 @@ def contract_spark_types(contract: Any) -> Dict[str, str]:
     from lakelogic.core.types import spark_type_name
 
     out: Dict[str, str] = {}
+    # `server.cast_to_string` lands every declared column as text (raw Bronze), so that is the
+    # table's type: comparing with the declared types asked for a migration on the second load.
+    if _lands_as_text(contract):
+        return {f.name: "string" for f in getattr(getattr(contract, "model", None), "fields", None) or []}
     for f in getattr(getattr(contract, "model", None), "fields", None) or []:
         try:
             t = spark_type_name(str(getattr(f, "type", "") or ""))
@@ -120,6 +124,16 @@ def contract_spark_types(contract: Any) -> Dict[str, str]:
         if t is not None:
             out[f.name] = t
     return out
+
+
+def _lands_as_text(contract: Any) -> bool:
+    """True when the contract's server lands every column as text (``cast_to_string``)."""
+    try:
+        effective = getattr(contract, "effective_server", None)
+        srv = effective() if effective else getattr(contract, "server", None)
+    except Exception:  # noqa: BLE001
+        srv = getattr(contract, "server", None)
+    return bool(getattr(srv, "cast_to_string", False)) if srv is not None else False
 
 
 def managed_columns(contract: Any) -> set:
