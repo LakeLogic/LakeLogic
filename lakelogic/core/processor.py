@@ -3791,7 +3791,8 @@ class DataProcessor:
                     if not self._period_column:
                         logger.warning(
                             f"Adds up by {_grain} but has no DATE_TRUNC period column: whole periods are "
-                            "recomputed and merged, but a group the fix emptied is not removed.")
+                            "recomputed and merged, but a group the fix emptied is not removed."
+                        )
                 logger.info(
                     f"Carrying out reprocess request '{self._reprocess_request.id}' for "
                     f"{self._reprocess_request.table} from {reprocess_from} to {reprocess_to or 'now'}"
@@ -3810,8 +3811,11 @@ class DataProcessor:
                 from lakelogic.core.reprocess_requests import matching
 
                 self._reprocess_request = matching(
-                    self.contract, reprocess_from, reprocess_to,
-                    contract_path=getattr(self, "_explicit_contract_path", None))
+                    self.contract,
+                    reprocess_from,
+                    reprocess_to,
+                    contract_path=getattr(self, "_explicit_contract_path", None),
+                )
                 if self._reprocess_request is not None:
                     logger.info(f"Manual reprocess recorded against request '{self._reprocess_request.id}'.")
 
@@ -5783,8 +5787,10 @@ class DataProcessor:
         if req is not None and (period_col or req.only) and empty is not False:
             # Never delete what the rewrite will not put back: a read that found nothing (or could
             # not be checked) leaves the table as it is.
-            logger.warning(f"Reprocess '{req.id}': the rewrite read no rows"
-                           f"{'' if empty else ' (or could not be checked)'}; nothing deleted.")
+            logger.warning(
+                f"Reprocess '{req.id}': the rewrite read no rows"
+                f"{'' if empty else ' (or could not be checked)'}; nothing deleted."
+            )
             report = self.last_report if isinstance(self.last_report, dict) else None
             inc = report.setdefault("incremental_metadata", {}) if report is not None else None
             if isinstance(inc, dict):
@@ -5800,16 +5806,28 @@ class DataProcessor:
                 from pyspark.sql import SparkSession
 
                 spark = SparkSession.getActiveSession()
-            n = delete_targeted(self.contract, None, None, date_col=period_col,
-                                reprocess_from=getattr(self, "_reprocess_from", None),
-                                reprocess_to=getattr(self, "_reprocess_to", None), spark=spark)
-            logger.info(f"Reprocess '{req.id}': removed {n if n is not None else 'the'} rows of whole periods "
-                        f"before recomputing them.")
+            n = delete_targeted(
+                self.contract,
+                None,
+                None,
+                date_col=period_col,
+                reprocess_from=getattr(self, "_reprocess_from", None),
+                reprocess_to=getattr(self, "_reprocess_to", None),
+                spark=spark,
+            )
+            logger.info(
+                f"Reprocess '{req.id}': removed {n if n is not None else 'the'} rows of whole periods "
+                f"before recomputing them."
+            )
             report = self.last_report if isinstance(self.last_report, dict) else None
             inc = report.setdefault("incremental_metadata", {}) if report is not None else None
             if isinstance(inc, dict):
-                inc["reprocess_periods"] = {"column": period_col, "from": self._reprocess_from,
-                                            "to": self._reprocess_to, "deleted": n}
+                inc["reprocess_periods"] = {
+                    "column": period_col,
+                    "from": self._reprocess_from,
+                    "to": self._reprocess_to,
+                    "deleted": n,
+                }
             return
         if req is None or not req.only or not getattr(self, "_reprocess_column", None):
             return
@@ -5824,15 +5842,22 @@ class DataProcessor:
             from pyspark.sql import SparkSession
 
             spark = SparkSession.getActiveSession()
-        n = delete_targeted(self.contract, self._reprocess_column, req.only["values"], date_col=date_col,
-                            reprocess_from=getattr(self, "_reprocess_from", None),
-                            reprocess_to=getattr(self, "_reprocess_to", None), spark=spark)
-        logger.info(f"Reprocess request '{req.id}': removed {n if n is not None else 'the'} rows of "
-                    f"{len(req.only['values'])} named records before rewriting them.")
+        n = delete_targeted(
+            self.contract,
+            self._reprocess_column,
+            req.only["values"],
+            date_col=date_col,
+            reprocess_from=getattr(self, "_reprocess_from", None),
+            reprocess_to=getattr(self, "_reprocess_to", None),
+            spark=spark,
+        )
+        logger.info(
+            f"Reprocess request '{req.id}': removed {n if n is not None else 'the'} rows of "
+            f"{len(req.only['values'])} named records before rewriting them."
+        )
         inc = self.last_report.setdefault("incremental_metadata", {}) if isinstance(self.last_report, dict) else None
         if isinstance(inc, dict):
-            inc["reprocess_only"] = {"column": self._reprocess_column, "values": list(req.only["values"]),
-                                     "deleted": n}
+            inc["reprocess_only"] = {"column": self._reprocess_column, "values": list(req.only["values"]), "deleted": n}
 
     def _attach_reprocess_checks(self, good_df: Any) -> None:
         """Counts that prove a reprocess (spec step 6): the window in the target before this run
@@ -5861,8 +5886,15 @@ class DataProcessor:
             checks = {
                 "date_column": date_col,
                 "keys": keys,
-                "before": target_window_profile(self.contract, date_col, keys, frm, to, only=only,
-                                                spark=_active_spark() if self.engine_name == "spark" else None),
+                "before": target_window_profile(
+                    self.contract,
+                    date_col,
+                    keys,
+                    frm,
+                    to,
+                    only=only,
+                    spark=_active_spark() if self.engine_name == "spark" else None,
+                ),
                 "after": window_profile(good_df, date_col, keys),
             }
             if only:
@@ -5879,8 +5911,13 @@ class DataProcessor:
         if is_reprocess:
             from lakelogic.core.reprocess_requests import run_log_fields
 
-            meta.update(run_log_fields(getattr(self, "_reprocess_request", None),
-                                       getattr(self, "_reprocess_from", None), getattr(self, "_reprocess_to", None)))
+            meta.update(
+                run_log_fields(
+                    getattr(self, "_reprocess_request", None),
+                    getattr(self, "_reprocess_from", None),
+                    getattr(self, "_reprocess_to", None),
+                )
+            )
         return meta
 
     def _resolve_reprocess_date_column(self, *, ignore_target_column: bool = False) -> str:
@@ -5926,8 +5963,9 @@ class DataProcessor:
         if reprocess_from:
             window = window & (F.col(date_col) >= F.lit(reprocess_from))
         if reprocess_to:
-            window = window & (F.col(date_col) <= F.lit(
-                reprocess_to + "T23:59:59" if "T" not in reprocess_to else reprocess_to))
+            window = window & (
+                F.col(date_col) <= F.lit(reprocess_to + "T23:59:59" if "T" not in reprocess_to else reprocess_to)
+            )
         return window
 
     def _mark_unread_rows(self, df, boundary, src_cfg, reprocess_from, reprocess_to):
@@ -5945,8 +5983,11 @@ class DataProcessor:
 
         if boundary.strategy != "max_target":
             return df
-        field = getattr(src_cfg, "watermark_field", None) or getattr(
-            getattr(self.contract, "lineage", None), "timestamp_column_name", None) or "_lakelogic_processed_at"
+        field = (
+            getattr(src_cfg, "watermark_field", None)
+            or getattr(getattr(self.contract, "lineage", None), "timestamp_column_name", None)
+            or "_lakelogic_processed_at"
+        )
         unread = F.coalesce(F.expr(boundary.spark_filter(field)), F.lit(False))
         strategy = str(getattr(getattr(self.contract, "materialization", None), "strategy", "") or "").lower()
         if strategy == "merge" and not self._period_column:
@@ -5954,17 +5995,22 @@ class DataProcessor:
             return df.withColumn(_UNREAD, unread)
         outside = unread
         if reprocess_from or reprocess_to:
-            window = self._spark_window(self._resolve_reprocess_date_column(ignore_target_column=True),
-                                        reprocess_from, reprocess_to)
+            window = self._spark_window(
+                self._resolve_reprocess_date_column(ignore_target_column=True), reprocess_from, reprocess_to
+            )
             outside = unread & ~F.coalesce(window, F.lit(False))
         if df.filter(outside).limit(1).count() == 0:
             return df
         if self._reprocess_request is not None:
-            logger.warning(f"Reprocess request '{self._reprocess_request.id}' waits one run: new rows outside "
-                           "its window have not been loaded yet, and are loaded first.")
+            logger.warning(
+                f"Reprocess request '{self._reprocess_request.id}' waits one run: new rows outside "
+                "its window have not been loaded yet, and are loaded first."
+            )
             return None
-        logger.warning("This table has new rows outside the reprocess window that are not loaded by this run. "
-                       "Load them with a normal run before reprocessing, or the next run may start after them.")
+        logger.warning(
+            "This table has new rows outside the reprocess window that are not loaded by this run. "
+            "Load them with a normal run before reprocessing, or the next run may start after them."
+        )
         return df
 
     def _apply_reprocess_date_filter(self, df, reprocess_from, reprocess_to):
@@ -8318,7 +8364,11 @@ class DataProcessor:
         try:
             from lakelogic.core import late_members as lm
             from lakelogic.core.reprocess_requests import (
-                ReprocessRequest, _other_domain_rows, _run_log_rows, unsafe_write)
+                ReprocessRequest,
+                _other_domain_rows,
+                _run_log_rows,
+                unsafe_write,
+            )
             from lakelogic.core.telemetry_replay import run_log_source
 
             env, own = getattr(self, "_resolved_environment", None), getattr(self, "_resolved_domain", None)
@@ -8337,9 +8387,14 @@ class DataProcessor:
                 return None
             name = self._run_log_dataset() or "table"
             logger.info(f"Carrying on late-member repair {up['id']}: {up['from']} to {up['to']}.")
-            return ReprocessRequest(id=up["id"], from_=up["from"], to=up["to"],
-                                    tables=[{"contract": name, "after": []}], table=name,
-                                    target=lm.target_of(self.contract))
+            return ReprocessRequest(
+                id=up["id"],
+                from_=up["from"],
+                to=up["to"],
+                tables=[{"contract": name, "after": []}],
+                table=name,
+                target=lm.target_of(self.contract),
+            )
         except Exception as exc:  # noqa: BLE001 - following is best effort, never fails a run
             logger.warning(f"Upstream late-member repairs not read: {exc}")
             return None
@@ -8369,10 +8424,15 @@ class DataProcessor:
             found = lm.stuck_rows(self.contract, date_col=date_col, auto_days=auto_days, spark=spark)
             if not found or not (found["auto"] or found["older"]):
                 return
-            summary: Dict[str, Any] = {"stuck": len(found["auto"]) + len(found["older"]),
-                                       "older": len(found["older"]), "older_keys": found["older"][:500],
-                                       "per_key": found["per_key"], "auto_days": auto_days,
-                                       "key": found["key"], "older_from": found.get("older_from")}
+            summary: Dict[str, Any] = {
+                "stuck": len(found["auto"]) + len(found["older"]),
+                "older": len(found["older"]),
+                "older_keys": found["older"][:500],
+                "per_key": found["per_key"],
+                "auto_days": auto_days,
+                "key": found["key"],
+                "older_from": found.get("older_from"),
+            }
             if found["auto"]:
                 if found["source_key"] != found["key"]:
                     logger.info("late_members: the table's key is renamed from its source; not repaired.")
@@ -8409,7 +8469,8 @@ class DataProcessor:
                         from datetime import datetime as _dt
 
                         inc["reprocess_request_id"] = (
-                            f"late-{self._run_log_dataset() or 'table'}-{_dt.utcnow().strftime('%Y%m%d%H%M%S')}")
+                            f"late-{self._run_log_dataset() or 'table'}-{_dt.utcnow().strftime('%Y%m%d%H%M%S')}"
+                        )
                         inc["reprocess_table"] = self._run_log_dataset()
                         inc["reprocess_target"] = lm.target_of(self.contract)
                         if days:
@@ -8420,9 +8481,11 @@ class DataProcessor:
                     write_run_log(child.last_report, child.contract, engine_name=self.engine_name)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"late_members: repair not written to the run log ({exc})")
-                logger.info(f"late_members: {summary['repaired']} rows got their real key; "
-                            f"{summary['still_unknown']} still unknown; {summary['older']} older matches "
-                            f"wait for approval.")
+                logger.info(
+                    f"late_members: {summary['repaired']} rows got their real key; "
+                    f"{summary['still_unknown']} still unknown; {summary['older']} older matches "
+                    f"wait for approval."
+                )
             report = self.last_report if isinstance(self.last_report, dict) else None
             inc = report.setdefault("incremental_metadata", {}) if report is not None else None
             if isinstance(inc, dict):
@@ -9680,8 +9743,9 @@ class DataProcessor:
         watermark = None
         _rp_from = getattr(self, "_reprocess_from", None)
         _rp_to = getattr(self, "_reprocess_to", None)
-        _rp_col = (getattr(getattr(self.contract, "materialization", None), "reprocess_date_column", None)
-                   or watermark_field)
+        _rp_col = (
+            getattr(getattr(self.contract, "materialization", None), "reprocess_date_column", None) or watermark_field
+        )
         _rp_vals = getattr(self, "_reprocess_values", None) and getattr(self, "_reprocess_column", None)
         if load_mode == "incremental" and ((_rp_from or _rp_to) and _rp_col or _rp_vals):
             # A reprocess re-reads its window, not what is newer than the watermark: the
@@ -10778,4 +10842,3 @@ def _active_spark() -> Any:
         return SparkSession.getActiveSession()
     except Exception:  # noqa: BLE001
         return None
-

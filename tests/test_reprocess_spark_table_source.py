@@ -27,23 +27,38 @@ def spark():
 def _land(spark, rows, mode="append"):
     from pyspark.sql import functions as F
 
-    (spark.createDataFrame(rows, "id string, day string, currency string")
-     .withColumn("_lakelogic_processed_at", F.current_timestamp())
-     .write.format("delta").mode(mode).saveAsTable("rp.bronze_x"))
+    (
+        spark.createDataFrame(rows, "id string, day string, currency string")
+        .withColumn("_lakelogic_processed_at", F.current_timestamp())
+        .write.format("delta")
+        .mode(mode)
+        .saveAsTable("rp.bronze_x")
+    )
 
 
 def _contract(allowed, **mat):
     return {
-        "version": "1.0.0", "dataset": "silver_x", "primary_key": ["id"],
+        "version": "1.0.0",
+        "dataset": "silver_x",
+        "primary_key": ["id"],
         "info": {"title": "silver_x", "table_name": "silver_x", "target_layer": "silver"},
-        "source": {"type": "table", "path": "table:rp.bronze_x", "load_mode": "incremental",
-                   "watermark_field": "_lakelogic_processed_at"},
+        "source": {
+            "type": "table",
+            "path": "table:rp.bronze_x",
+            "load_mode": "incremental",
+            "watermark_field": "_lakelogic_processed_at",
+        },
         "model": {"fields": [{"name": n, "type": "string"} for n in ("id", "day", "currency")]},
         "quality": {"row_rules": [{"name": "known", "sql": f"currency IN ({allowed})"}]},
         "lineage": {"enabled": True},
         "metadata": {"run_log_table": "rp.run_log", "run_log_backend": "spark"},
-        "materialization": {"strategy": "merge", "format": "delta", "target_path": "table:rp.silver_x",
-                            "reprocess_date_column": "day", **mat},
+        "materialization": {
+            "strategy": "merge",
+            "format": "delta",
+            "target_path": "table:rp.silver_x",
+            "reprocess_date_column": "day",
+            **mat,
+        },
     }
 
 

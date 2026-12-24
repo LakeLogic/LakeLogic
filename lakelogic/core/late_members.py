@@ -28,8 +28,11 @@ DEFAULT_AUTO_DAYS = 30
 def layer_of(contract: Any) -> Optional[str]:
     meta = getattr(contract, "metadata", None) or {}
     info = getattr(contract, "info", None)
-    layer = (meta.get("data_layer") if isinstance(meta, dict) else None) or \
-        (getattr(info, "target_layer", None) if info else None) or (getattr(info, "data_layer", None) if info else None)
+    layer = (
+        (meta.get("data_layer") if isinstance(meta, dict) else None)
+        or (getattr(info, "target_layer", None) if info else None)
+        or (getattr(info, "data_layer", None) if info else None)
+    )
     if layer:
         return str(layer).lower()
     ds = str(getattr(contract, "dataset", "") or "").lower()
@@ -87,7 +90,7 @@ def orphan_keys(contract: Any) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
         aliases: Dict[str, str] = {}
         from_ = select.args.get("from") or select.args.get("from_")
         base = from_.this if from_ is not None else None
-        base_alias = (base.alias_or_name if isinstance(base, exp.Table) else None)
+        base_alias = base.alias_or_name if isinstance(base, exp.Table) else None
         for j in select.args.get("joins") or []:
             if isinstance(j.this, exp.Table):
                 aliases[j.this.alias_or_name] = j.this.name
@@ -97,8 +100,12 @@ def orphan_keys(contract: Any) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
             if isinstance(inner, exp.Coalesce):
                 first = inner.this
                 rest = inner.expressions
-                if isinstance(first, exp.Column) and first.table in aliases and len(rest) == 1 \
-                        and isinstance(rest[0], exp.Literal):
+                if (
+                    isinstance(first, exp.Column)
+                    and first.table in aliases
+                    and len(rest) == 1
+                    and isinstance(rest[0], exp.Literal)
+                ):
                     keys.append({"column": out, "unknown": rest[0].this, "dimension": aliases[first.table]})
             elif isinstance(inner, exp.Column) and out in pk and (not inner.table or inner.table == base_alias):
                 passthrough[out] = inner.name
@@ -115,7 +122,7 @@ def _spark_frame(contract: Any, spark: Any) -> Any:
     target = str(path)
     try:
         if target.startswith("table:"):
-            return spark.table(target[len("table:"):])
+            return spark.table(target[len("table:") :])
         return spark.read.format(fmt or "delta").load(target)
     except Exception:  # noqa: BLE001 - nothing written yet
         return None
@@ -130,8 +137,13 @@ def row_count(contract: Any, spark: Any = None) -> Optional[int]:
     return df.height if df is not None else None
 
 
-def _read_target(contract: Any, spark: Any = None, *, unknown: Optional[List[Dict[str, Any]]] = None,
-                 in_keys: Optional[Tuple[str, List[str]]] = None) -> Any:
+def _read_target(
+    contract: Any,
+    spark: Any = None,
+    *,
+    unknown: Optional[List[Dict[str, Any]]] = None,
+    in_keys: Optional[Tuple[str, List[str]]] = None,
+) -> Any:
     """The table as written, as a Polars frame; None when it cannot be read. On Spark the table is
     read through Spark (OneLake and cloud stores need its credentials) and only the rows asked for
     are brought back: those on an ``unknown`` key, or those whose ``in_keys`` column is listed."""
@@ -168,7 +180,7 @@ def _read_target(contract: Any, spark: Any = None, *, unknown: Optional[List[Dic
         if fmt == "iceberg":
             from lakelogic.core.materialization import _iceberg_catalog
 
-            cat, ident, _ = _iceberg_catalog(target[len("table:"):], contract)
+            cat, ident, _ = _iceberg_catalog(target[len("table:") :], contract)
             try:
                 return pl.from_arrow(cat.load_table(ident).scan().to_arrow())
             except Exception:  # noqa: BLE001 - nothing written yet
@@ -187,8 +199,15 @@ def _read_target(contract: Any, spark: Any = None, *, unknown: Optional[List[Dic
     return None
 
 
-def stuck_rows(contract: Any, *, date_col: Optional[str], auto_days: Any,
-               today: Optional[date] = None, frame: Any = None, spark: Any = None) -> Optional[Dict[str, Any]]:
+def stuck_rows(
+    contract: Any,
+    *,
+    date_col: Optional[str],
+    auto_days: Any,
+    today: Optional[date] = None,
+    frame: Any = None,
+    spark: Any = None,
+) -> Optional[Dict[str, Any]]:
     """The rows still on an unknown key: their keys split into ``auto`` (repaired now) and
     ``older`` (proposed for approval), with counts per key column. None when the table cannot
     be read or has no orphan-capable key and pass-through key."""
@@ -212,8 +231,14 @@ def stuck_rows(contract: Any, *, date_col: Optional[str], auto_days: Any,
     if hit is None:
         return None
     stuck = df.filter(hit)
-    out: Dict[str, Any] = {"key": pk[0], "source_key": passthrough[pk[0]], "per_key": per_key,
-                           "auto": [], "older": [], "from": None}
+    out: Dict[str, Any] = {
+        "key": pk[0],
+        "source_key": passthrough[pk[0]],
+        "per_key": per_key,
+        "auto": [],
+        "older": [],
+        "from": None,
+    }
     if stuck.height == 0:
         return out
     if auto_days == "all" or not date_col or date_col not in stuck.columns:
@@ -285,12 +310,12 @@ def source_domains(contract: Any, own: Optional[str], log_name: Optional[str]) -
         return []
     at = spots[-1]
     hit = list(re.finditer(rf"(?<![a-z0-9]){re.escape(own)}(?![a-z0-9])", log[at]))[-1]
-    before, after = log[at][: hit.start()], log[at][hit.end():]
+    before, after = log[at][: hit.start()], log[at][hit.end() :]
     for read in reads_from(contract):
         p = parts(read)
         if len(p) <= at or p[:at] != log[:at] or not p[at].startswith(before) or not p[at].endswith(after):
             continue
-        other = p[at][len(before): len(p[at]) - len(after)]
+        other = p[at][len(before) : len(p[at]) - len(after)]
         if other and other != own and other not in out:
             out.append(other)
     return out
@@ -325,8 +350,11 @@ def upstream_repair(contract: Any, rows: List[Dict[str, Any]]) -> Optional[Dict[
             done.add(rid)
         elif any(r == tgt or r.startswith(tgt + "/") for r in reads if tgt):
             if inc.get("reprocess_from"):
-                seen[rid] = {"id": rid, "from": str(inc["reprocess_from"])[:10],
-                             "to": str(inc.get("reprocess_to") or inc["reprocess_from"])[:10]}
+                seen[rid] = {
+                    "id": rid,
+                    "from": str(inc["reprocess_from"])[:10],
+                    "to": str(inc.get("reprocess_to") or inc["reprocess_from"])[:10],
+                }
     for rid in sorted(seen):
         if rid not in done:
             return seen[rid]
@@ -429,8 +457,11 @@ def period_column(contract: Any) -> Optional[str]:
                 if e.alias_or_name and any(isinstance(n, kinds) for n in e.walk()):
                     found = [n for n in e.walk() if isinstance(n, kinds)]
                     n = found[0]
-                    g = (str(getattr(n.args.get("unit"), "name", "") or "").strip("'\"").lower()
-                         if isinstance(n, (exp.DateTrunc, exp.TimestampTrunc)) else type(n).__name__.lower())
+                    g = (
+                        str(getattr(n.args.get("unit"), "name", "") or "").strip("'\"").lower()
+                        if isinstance(n, (exp.DateTrunc, exp.TimestampTrunc))
+                        else type(n).__name__.lower()
+                    )
                     if g == grain and isinstance(n, (exp.DateTrunc, exp.TimestampTrunc)):
                         return e.alias_or_name
     return None

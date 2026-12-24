@@ -2721,9 +2721,12 @@ def build_observatory_payload(
             # before/after counts (counts only, never values), so LakeLogic can show where each
             # table stands on a request without reading the platform's run log.
             "stage": report.get("stage"),
-            "incremental_metadata": ({k: v for k, v in (report.get("incremental_metadata") or {}).items()
-                                      if str(k).startswith("reprocess_")} or None)
-            if isinstance(report.get("incremental_metadata"), dict) else None,
+            "incremental_metadata": (
+                {k: v for k, v in (report.get("incremental_metadata") or {}).items() if str(k).startswith("reprocess_")}
+                or None
+            )
+            if isinstance(report.get("incremental_metadata"), dict)
+            else None,
             # Rows that left the pipeline WITHOUT being quarantined, and
             # why. `rows_input` minus `rows_output` was previously an
             # unexplained gap on the platform (4,572 in, 3,166 out, 1,406

@@ -20,12 +20,22 @@ tables:
 
 
 def _contract(name="silver_pay", domain="pay", **over):
-    c = {"version": "1.0.0", "dataset": name, "info": {"title": name, "domain": domain}, "primary_key": ["id"],
-         "source": {"type": "table", "path": "table:pay.bronze_pay", "load_mode": "incremental"},
-         "model": {"fields": [{"name": "id", "type": "integer"}, {"name": "day", "type": "string"},
-                              {"name": "v", "type": "string"}]},
-         "materialization": {"strategy": "merge", "reprocess_date_column": "day"},
-         "metadata": {"domain": domain, "run_log_table": f"{domain}.run_log", "run_log_backend": "snowflake"}}
+    c = {
+        "version": "1.0.0",
+        "dataset": name,
+        "info": {"title": name, "domain": domain},
+        "primary_key": ["id"],
+        "source": {"type": "table", "path": "table:pay.bronze_pay", "load_mode": "incremental"},
+        "model": {
+            "fields": [
+                {"name": "id", "type": "integer"},
+                {"name": "day", "type": "string"},
+                {"name": "v", "type": "string"},
+            ]
+        },
+        "materialization": {"strategy": "merge", "reprocess_date_column": "day"},
+        "metadata": {"domain": domain, "run_log_table": f"{domain}.run_log", "run_log_backend": "snowflake"},
+    }
     for k, v in over.items():
         c[k] = {**c[k], **v} if isinstance(v, dict) else v
     return c
@@ -40,19 +50,34 @@ def lake(tmp_path, monkeypatch):
     db = duckdb.connect()
     for d in ("pay", "fin"):
         db.execute(f"CREATE SCHEMA {d}")
-        db.execute(f"CREATE TABLE {d}.run_log (stage VARCHAR, status VARCHAR, report_json VARCHAR, environment VARCHAR)")
-    db.execute("CREATE TABLE pay.bronze_pay AS SELECT * FROM (VALUES (1,'2026-12-21','a'),(2,'2026-12-22','b'),"
-               "(3,'2026-12-22','c')) t(id, day, v)")
+        db.execute(
+            f"CREATE TABLE {d}.run_log (stage VARCHAR, status VARCHAR, report_json VARCHAR, environment VARCHAR)"
+        )
+    db.execute(
+        "CREATE TABLE pay.bronze_pay AS SELECT * FROM (VALUES (1,'2026-12-21','a'),(2,'2026-12-22','b'),"
+        "(3,'2026-12-22','c')) t(id, day, v)"
+    )
     db.execute("CREATE TABLE pay.silver_pay AS SELECT * FROM pay.bronze_pay WHERE id <> 3")
     return SimpleNamespace(root=tmp_path, db=db, query=lambda sql: db.execute(sql).fetchall())
 
 
-def _begin(lake, contract, path="pay/stripe/contracts/silver/silver_pay.yaml", target="pay.silver_pay",
-           source="table:pay.bronze_pay"):
+def _begin(
+    lake,
+    contract,
+    path="pay/stripe/contracts/silver/silver_pay.yaml",
+    target="pay.silver_pay",
+    source="table:pay.bronze_pay",
+):
     proc = DataProcessor(contract, engine="polars")
     proc._resolved_environment = "dev"
-    return proc, wr.begin(proc, dialect="snowflake", query=lake.query, target=target, source=source,
-                          contract_path=lake.root / "contracts" / path)
+    return proc, wr.begin(
+        proc,
+        dialect="snowflake",
+        query=lake.query,
+        target=target,
+        source=source,
+        contract_path=lake.root / "contracts" / path,
+    )
 
 
 def test_the_window_is_read_written_and_proved(lake):
@@ -67,7 +92,10 @@ def test_the_window_is_read_written_and_proved(lake):
     inc = rep["incremental_metadata"]
     assert rep["stage"] == "reprocess"
     assert (inc["reprocess_request_id"], inc["reprocess_table"], inc["reprocess_from"]) == (
-        "rp-1", "pay/stripe/contracts/silver/silver_pay", "2026-12-22")
+        "rp-1",
+        "pay/stripe/contracts/silver/silver_pay",
+        "2026-12-22",
+    )
     checks = inc["reprocess_checks"]
     assert checks["before"]["rows_per_day"] == {"2026-12-22": 1}
     assert checks["after"]["rows_per_day"] == {"2026-12-22": 2}
@@ -82,20 +110,29 @@ def _done(lake, domain, table):
 def test_done_once_and_another_domain_waits_for_it(lake):
     lake.db.execute("CREATE TABLE fin.gold_ledger AS SELECT * FROM pay.silver_pay")
     ledger = _contract("gold_ledger", "fin", source={"path": "table:pay.silver_pay"})
-    at = dict(path="fin/ledger/contracts/gold/gold_ledger.yaml", target="fin.gold_ledger", source="table:pay.silver_pay")
-    assert _begin(lake, ledger, **at)[1] is None           # payments has not done it
+    at = dict(
+        path="fin/ledger/contracts/gold/gold_ledger.yaml", target="fin.gold_ledger", source="table:pay.silver_pay"
+    )
+    assert _begin(lake, ledger, **at)[1] is None  # payments has not done it
     _done(lake, "pay", "pay/stripe/contracts/silver/silver_pay")
-    assert _begin(lake, _contract())[1] is None            # payments never does it twice
-    assert _begin(lake, ledger, **at)[1] is not None       # finance sees it in payments' log
+    assert _begin(lake, _contract())[1] is None  # payments never does it twice
+    assert _begin(lake, ledger, **at)[1] is not None  # finance sees it in payments' log
 
 
-@pytest.mark.parametrize("over", [
-    {"materialization": {"strategy": "append", "partition_by": ["day"]}},
-    {"materialization": {"strategy": "overwrite", "partition_by": ["day"]}},
-    {"primary_key": []},
-    {"materialization": {"reprocess_date_column": "not_there"}},
-    {"transformations": [{"phase": "pre", "sql": "select date_trunc('month', day) m, count(*) n from source group by 1"}]},
-])
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"materialization": {"strategy": "append", "partition_by": ["day"]}},
+        {"materialization": {"strategy": "overwrite", "partition_by": ["day"]}},
+        {"primary_key": []},
+        {"materialization": {"reprocess_date_column": "not_there"}},
+        {
+            "transformations": [
+                {"phase": "pre", "sql": "select date_trunc('month', day) m, count(*) n from source group by 1"}
+            ]
+        },
+    ],
+)
 def test_what_cannot_be_repaired_in_place_runs_as_normal(lake, over):
     proc, rp = _begin(lake, _contract(**over))
     assert rp is None and not getattr(proc, "_is_reprocess", False)
@@ -113,7 +150,7 @@ def test_a_full_load_already_reads_the_window(lake):
 
 
 def test_named_records_only(lake):
-    (lake.root / "reprocess" / "rp-1.yaml").write_text(REQ + "only: {column: id, values: [\"3\"]}\n", encoding="utf-8")
+    (lake.root / "reprocess" / "rp-1.yaml").write_text(REQ + 'only: {column: id, values: ["3"]}\n', encoding="utf-8")
     _, rp = _begin(lake, _contract())
     assert lake.query(f"SELECT id FROM pay.bronze_pay WHERE {rp.predicate}") == [(3,)]
 
@@ -121,5 +158,6 @@ def test_named_records_only(lake):
 def test_bigquery_sql_is_quoted_and_escaped():
     req = SimpleNamespace(from_="2026-12-22", to=None, only={"values": ["O'Neil"]}, column="name")
     rp = wr.WarehouseReprocess(req, "day", ["id"], "p-1.d.t", "bigquery", lambda s: [])
-    assert rp.predicate == ("SUBSTR(CAST(`day` AS STRING), 1, 10) >= '2026-12-22' AND "
-                            "CAST(`name` AS STRING) IN ('O\\'Neil')")
+    assert rp.predicate == (
+        "SUBSTR(CAST(`day` AS STRING), 1, 10) >= '2026-12-22' AND CAST(`name` AS STRING) IN ('O\\'Neil')"
+    )

@@ -104,8 +104,10 @@ def parse(data: Dict[str, Any], source: Optional[str] = None) -> ReprocessReques
             raise ValueError(f"reprocess request '{rid}': every table needs a contract")
         after = entry.get("after") or []
         col = entry.get("column")
-        entry = {"contract": name, "after": [str(a).strip().strip("/") for a in
-                                              ([after] if isinstance(after, str) else after)]}
+        entry = {
+            "contract": name,
+            "after": [str(a).strip().strip("/") for a in ([after] if isinstance(after, str) else after)],
+        }
         if col:
             entry["column"] = str(col).strip()
         tables.append(entry)
@@ -116,11 +118,21 @@ def parse(data: Dict[str, Any], source: Optional[str] = None) -> ReprocessReques
         if not isinstance(only, dict) or not only.get("values"):
             raise ValueError(f"reprocess request '{rid}': only needs values (and a column)")
         vals = only["values"]
-        only = {"column": str(only.get("column") or "").strip() or None,
-                "values": [str(v) for v in (vals if isinstance(vals, list) else [vals])]}
+        only = {
+            "column": str(only.get("column") or "").strip() or None,
+            "values": [str(v) for v in (vals if isinstance(vals, list) else [vals])],
+        }
     to = data.get("to")
-    return ReprocessRequest(id=rid, from_=str(frm)[:10], to=str(to)[:10] if to else None, run=run,
-                            reason=data.get("reason"), tables=tables, source=source, only=only)
+    return ReprocessRequest(
+        id=rid,
+        from_=str(frm)[:10],
+        to=str(to)[:10] if to else None,
+        run=run,
+        reason=data.get("reason"),
+        tables=tables,
+        source=source,
+        only=only,
+    )
 
 
 def _contract_names(contract: Any, contract_path: Optional[Any]) -> List[str]:
@@ -180,8 +192,9 @@ def load_folder(folder: Path) -> List[ReprocessRequest]:
     return sorted(out, key=lambda r: r.id)
 
 
-def requests_for(contract: Any, contract_path: Optional[Any] = None,
-                 requests: Optional[List[ReprocessRequest]] = None) -> List[ReprocessRequest]:
+def requests_for(
+    contract: Any, contract_path: Optional[Any] = None, requests: Optional[List[ReprocessRequest]] = None
+) -> List[ReprocessRequest]:
     """The requests that list this contract, each with ``table`` and ``after`` set for it."""
     if requests is None:
         folder = find_folder(contract, contract_path)
@@ -193,8 +206,9 @@ def requests_for(contract: Any, contract_path: Optional[Any] = None,
             if _matches(t["contract"], names):
                 after = t["after"] or [x["contract"] for x in req.tables[:i]]
                 column = (t.get("column") or (req.only or {}).get("column")) if req.only else None
-                out.append(ReprocessRequest(**{**req.__dict__, "table": t["contract"], "after": after,
-                                               "column": column}))
+                out.append(
+                    ReprocessRequest(**{**req.__dict__, "table": t["contract"], "after": after, "column": column})
+                )
                 break
     return out
 
@@ -223,8 +237,9 @@ def done_tables(rows: Iterable[Dict[str, Any]], request_id: str) -> Set[str]:
     return out
 
 
-def _run_log_rows(contract: Any, engine_name: Optional[str],
-                  environment: Optional[str]) -> Optional[List[Dict[str, Any]]]:
+def _run_log_rows(
+    contract: Any, engine_name: Optional[str], environment: Optional[str]
+) -> Optional[List[Dict[str, Any]]]:
     from lakelogic.core.telemetry_replay import read_rows, run_log_source
 
     source = run_log_source(contract, engine_name)
@@ -248,11 +263,17 @@ def _name_for_domain(name: Optional[str], own: str, other: str) -> Optional[str]
     hits = list(re.finditer(rf"(?<![A-Za-z0-9]){re.escape(own)}(?![A-Za-z0-9])", str(name or "")))
     if not hits:
         return None
-    return str(name)[: hits[-1].start()] + other + str(name)[hits[-1].end():]
+    return str(name)[: hits[-1].start()] + other + str(name)[hits[-1].end() :]
 
 
-def _other_domain_rows(contract: Any, engine_name: Optional[str], environment: Optional[str],
-                       own: str, other: str, read_log: Optional[Any] = None) -> List[Dict[str, Any]]:
+def _other_domain_rows(
+    contract: Any,
+    engine_name: Optional[str],
+    environment: Optional[str],
+    own: str,
+    other: str,
+    read_log: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
     """The other domain's run log, where each domain keeps its own. Empty when there is one log for
     every domain, or it cannot be read: the table then keeps waiting, which is safe. ``read_log``
     reads a log table by name on a platform ``read_rows`` has no reader for."""
@@ -268,8 +289,12 @@ def _other_domain_rows(contract: Any, engine_name: Optional[str], environment: O
     try:
         if read_log is not None:
             return read_log(table2 or table) or []
-        return read_rows(backend, table2 or table, environment or "", since_days=HISTORY_DAYS,
-                         database=database2 or database) or []
+        return (
+            read_rows(
+                backend, table2 or table, environment or "", since_days=HISTORY_DAYS, database=database2 or database
+            )
+            or []
+        )
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"The run log of domain '{other}' could not be read ({table2 or database2}): {exc}")
         return []
@@ -305,15 +330,25 @@ def unsafe_write(contract: Any) -> Optional[str]:
         return None
     if list(getattr(mat, "partition_by", None) or []):
         return None
-    what = ("replace the whole table with the window" if strategy == "overwrite"
-            else "add the window again as duplicate rows")
-    return (f"an unpartitioned {strategy} table: reprocessing a window would {what}. "
-            "Partition it by the reprocess date column, or use merge")
+    what = (
+        "replace the whole table with the window"
+        if strategy == "overwrite"
+        else "add the window again as duplicate rows"
+    )
+    return (
+        f"an unpartitioned {strategy} table: reprocessing a window would {what}. "
+        "Partition it by the reprocess date column, or use merge"
+    )
 
 
-def matching(contract: Any, reprocess_from: Optional[str], reprocess_to: Optional[str], *,
-             contract_path: Optional[Any] = None,
-             requests: Optional[List[ReprocessRequest]] = None) -> Optional[ReprocessRequest]:
+def matching(
+    contract: Any,
+    reprocess_from: Optional[str],
+    reprocess_to: Optional[str],
+    *,
+    contract_path: Optional[Any] = None,
+    requests: Optional[List[ReprocessRequest]] = None,
+) -> Optional[ReprocessRequest]:
     """A request this manual run by dates carries out: one listing this contract with the same
     window (from, and to when the request sets one). So a person who runs the dates by hand is
     recorded against the request, and the table is not reprocessed again."""
@@ -341,11 +376,17 @@ def describe(requests: List[ReprocessRequest]) -> str:
         return "No reprocess requests found."
     lines: List[str] = []
     for req in requests:
-        when = ("started by a person" if req.run == "manual"
-                else "waits for a person: window over the size limit" if _too_large(req)
-                else "next scheduled run")
-        lines.append(f"{req.id}: from {str(req.from_)[:10]} to {str(req.to)[:10] if req.to else 'today'} "
-                     f"({when})" + (f". {req.reason}" if req.reason else ""))
+        when = (
+            "started by a person"
+            if req.run == "manual"
+            else "waits for a person: window over the size limit"
+            if _too_large(req)
+            else "next scheduled run"
+        )
+        lines.append(
+            f"{req.id}: from {str(req.from_)[:10]} to {str(req.to)[:10] if req.to else 'today'} "
+            f"({when})" + (f". {req.reason}" if req.reason else "")
+        )
         names = [t["contract"] for t in req.tables]
         for i, t in enumerate(req.tables):
             needs = list(t.get("after") or names[:i])
@@ -372,8 +413,10 @@ def unsafe_targeted(contract: Any, column: Optional[str]) -> Optional[str]:
     if strategy != "merge" and not _writes_somewhere(contract):
         strategy = "merge"  # nothing is written, so no record can be lost or duplicated
     if strategy != "merge":
-        return (f"a targeted reprocess needs a merge table; this one is '{strategy or 'append'}', so it "
-                f"would lose or duplicate every other record. Reprocess its window instead")
+        return (
+            f"a targeted reprocess needs a merge table; this one is '{strategy or 'append'}', so it "
+            f"would lose or duplicate every other record. Reprocess its window instead"
+        )
     if not column:
         return "no column to target: name one in the request (only.column, or column on this table)"
     fields = {getattr(f, "name", None) for f in (getattr(getattr(contract, "model", None), "fields", None) or [])}
@@ -382,10 +425,16 @@ def unsafe_targeted(contract: Any, column: Optional[str]) -> Optional[str]:
     return None
 
 
-def delete_targeted(contract: Any, column: Optional[str], values: Optional[Sequence[str]], *,
-                    date_col: Optional[str] = None,
-                    reprocess_from: Optional[str] = None, reprocess_to: Optional[str] = None,
-                    spark: Any = None) -> Optional[int]:
+def delete_targeted(
+    contract: Any,
+    column: Optional[str],
+    values: Optional[Sequence[str]],
+    *,
+    date_col: Optional[str] = None,
+    reprocess_from: Optional[str] = None,
+    reprocess_to: Optional[str] = None,
+    spark: Any = None,
+) -> Optional[int]:
     """Delete the named records' rows in the window from the target, so the rewrite that follows
     leaves none the fix removed. Delta (delta-rs or Spark) and Parquet/CSV files on a path. Returns
     rows deleted when known. Raises ValueError for a target it cannot delete from. With no column
@@ -410,21 +459,36 @@ def delete_targeted(contract: Any, column: Optional[str], values: Optional[Seque
         raise ValueError("a targeted reprocess needs a target to delete from")
     target = str(path)
     if spark is not None:
-        name = target[len("table:"):] if target.startswith("table:") else f"delta.`{target}`"
+        name = target[len("table:") :] if target.startswith("table:") else f"delta.`{target}`"
         spark.sql(f"DELETE FROM {name} WHERE {pred}")
         return None
     if target.startswith("table:") and fmt == "iceberg":
-        return _delete_iceberg(contract, target[len("table:"):], column, values, date_col=date_col,
-                               reprocess_from=reprocess_from, reprocess_to=reprocess_to)
+        return _delete_iceberg(
+            contract,
+            target[len("table:") :],
+            column,
+            values,
+            date_col=date_col,
+            reprocess_from=reprocess_from,
+            reprocess_to=reprocess_to,
+        )
     if target.startswith("table:"):
         raise ValueError("a catalogue table is deleted from by Spark; run this on Spark")
     if fmt == "iceberg":
-        raise ValueError("a path Iceberg table has no catalogue to delete through; register it in a "
-                         "catalogue (table:catalog.namespace.table) or use Delta")
+        raise ValueError(
+            "a path Iceberg table has no catalogue to delete through; register it in a "
+            "catalogue (table:catalog.namespace.table) or use Delta"
+        )
     import os
 
-    pred_args = {"column": column, "values": values, "whole": whole, "date_col": date_col,
-                 "reprocess_from": reprocess_from, "reprocess_to": reprocess_to}
+    pred_args = {
+        "column": column,
+        "values": values,
+        "whole": whole,
+        "date_col": date_col,
+        "reprocess_from": reprocess_from,
+        "reprocess_to": reprocess_to,
+    }
     if not os.path.exists(target) and "://" not in target:
         return 0  # nothing written yet
     if fmt == "delta":
@@ -460,9 +524,16 @@ def _delete_from_file(target: str, fmt: str, args: Dict[str, Any]) -> int:
         return frame.height - kept.height
 
 
-def _delete_iceberg(contract: Any, table_identifier: str, column: Optional[str], values: Optional[Sequence[str]], *,
-                    date_col: Optional[str], reprocess_from: Optional[str],
-                    reprocess_to: Optional[str]) -> int:
+def _delete_iceberg(
+    contract: Any,
+    table_identifier: str,
+    column: Optional[str],
+    values: Optional[Sequence[str]],
+    *,
+    date_col: Optional[str],
+    reprocess_from: Optional[str],
+    reprocess_to: Optional[str],
+) -> int:
     """Delete the named records' rows in the window from a catalogue Iceberg table (pyiceberg),
     as one new snapshot. Values are cast to the column's type."""
     from pyiceberg.expressions import And, GreaterThanOrEqual, In, LessThanOrEqual
@@ -526,6 +597,7 @@ def pending(
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"Reprocess requests not read: {exc}")
         return None
+
     def _unsafe(req: ReprocessRequest) -> Optional[str]:
         return unsafe_targeted(contract, req.column) if req.only else unsafe_write(contract)
 
@@ -551,8 +623,10 @@ def pending(
     if str(getattr(mat, "strategy", "") or "").lower() == "scd2":
         # A window re-read of a history table can create false new versions: a person decides
         # (owner 2026-12-21). Tables below it wait, because this one is never recorded as done.
-        logger.warning(f"Reprocess request for {mine[0].table} waits for a person: it keeps history "
-                       f"(SCD2). Run it by name (--reprocess-request {mine[0].id}) once decided.")
+        logger.warning(
+            f"Reprocess request for {mine[0].table} waits for a person: it keeps history "
+            f"(SCD2). Run it by name (--reprocess-request {mine[0].id}) once decided."
+        )
         return None
     auto = []
     for r in mine:
@@ -619,6 +693,7 @@ def run_log_fields(request: Any, reprocess_from: Optional[str], reprocess_to: Op
 
 # ── Proof the data is right (spec step 6): counts only, never values ──────────────────────
 
+
 def _as_polars(df: Any) -> Any:
     import polars as pl
 
@@ -638,8 +713,11 @@ def _as_polars(df: Any) -> Any:
 def _spark_profile(df: Any, date_col: str, keys: List[str]) -> Dict[str, Any]:  # pragma: no cover - Spark
     from pyspark.sql import functions as F
 
-    per_day = {str(r[0])[:10]: int(r[1]) for r in
-               df.groupBy(F.to_date(F.col(date_col)).alias("d")).count().collect() if r[0] is not None}
+    per_day = {
+        str(r[0])[:10]: int(r[1])
+        for r in df.groupBy(F.to_date(F.col(date_col)).alias("d")).count().collect()
+        if r[0] is not None
+    }
     nulls_row = df.select([F.sum(F.col(c).isNull().cast("int")).alias(c) for c in df.columns]).collect()[0]
     nulls = {c: int(nulls_row[c] or 0) for c in df.columns}
     dupes = None
@@ -665,16 +743,26 @@ def window_profile(df: Any, date_col: Optional[str], keys: Sequence[str]) -> Opt
         keys = [k for k in keys if k in frame.columns]
         if keys:
             dupes = int(frame.group_by(keys).len().filter(pl.col("len") > 1).height)
-        return {"rows": frame.height, "rows_per_day": dict(sorted(per_day.items())), "nulls": nulls,
-                "duplicate_keys": dupes}
+        return {
+            "rows": frame.height,
+            "rows_per_day": dict(sorted(per_day.items())),
+            "nulls": nulls,
+            "duplicate_keys": dupes,
+        }
     except Exception as exc:  # noqa: BLE001 - a proof we cannot count is "not measured", never a failure
         logger.warning(f"Reprocess checks not counted: {exc}")
         return None
 
 
-def target_window_profile(contract: Any, date_col: Optional[str], keys: Sequence[str],
-                          reprocess_from: Optional[str], reprocess_to: Optional[str],
-                          only: Optional[Dict[str, Any]] = None, spark: Any = None) -> Optional[Dict[str, Any]]:
+def target_window_profile(
+    contract: Any,
+    date_col: Optional[str],
+    keys: Sequence[str],
+    reprocess_from: Optional[str],
+    reprocess_to: Optional[str],
+    only: Optional[Dict[str, Any]] = None,
+    spark: Any = None,
+) -> Optional[Dict[str, Any]]:
     """What the target held for the window before the reprocess writes. On Spark it is read and
     counted through Spark (Delta or Parquet, path or catalogue); elsewhere Delta, Parquet or CSV on
     a path Polars can read. Anything else is "not measured"."""

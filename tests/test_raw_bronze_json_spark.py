@@ -29,14 +29,28 @@ def spark():
 def test_a_value_of_the_wrong_type_is_kept_as_text(spark, tmp_path, engine):
     (tmp_path / "a.json").write_text(
         '{"id": 1, "amount": 12.50, "ok": true, "lines": [{"n": 1}]}\n'
-        '{"id": 2, "amount": "TBC", "ok": "maybe", "lines": []}\n', encoding="utf-8")
+        '{"id": 2, "amount": "TBC", "ok": "maybe", "lines": []}\n',
+        encoding="utf-8",
+    )
     contract = {
-        "version": "1.0.0", "dataset": "bronze_reserve", "info": {"title": "bronze_reserve", "target_layer": "bronze"},
+        "version": "1.0.0",
+        "dataset": "bronze_reserve",
+        "info": {"title": "bronze_reserve", "target_layer": "bronze"},
         "server": {"type": "local", "path": str(tmp_path), "format": "json", "mode": "ingest", "cast_to_string": True},
-        "source": {"type": "landing", "path": str(tmp_path / "*.json") if engine != "spark" else str(tmp_path),
-                   "format": "json", "options": {"multiline": False}},
-        "model": {"fields": [{"name": "id", "type": "integer"}, {"name": "amount", "type": "decimal"},
-                             {"name": "ok", "type": "boolean"}, {"name": "lines", "type": "array<struct<n:int>>"}]},
+        "source": {
+            "type": "landing",
+            "path": str(tmp_path / "*.json") if engine != "spark" else str(tmp_path),
+            "format": "json",
+            "options": {"multiline": False},
+        },
+        "model": {
+            "fields": [
+                {"name": "id", "type": "integer"},
+                {"name": "amount", "type": "decimal"},
+                {"name": "ok", "type": "boolean"},
+                {"name": "lines", "type": "array<struct<n:int>>"},
+            ]
+        },
     }
     good = DataProcessor(engine=engine, contract=contract).run_source().good
     if engine == "spark":

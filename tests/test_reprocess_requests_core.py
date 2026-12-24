@@ -19,12 +19,18 @@ def _contract(db, log):
         "version": "1.0.0",
         "dataset": "rides",
         "info": {"title": "rides"},
-        "source": {"type": "database", "path": f"sqlite:///{db.as_posix()}", "load_mode": "incremental",
-                   "watermark_field": "updated_at"},
-        "model": {"fields": [
-            {"name": "ride_id", "type": "long", "required": True},
-            {"name": "updated_at", "type": "timestamp"},
-        ]},
+        "source": {
+            "type": "database",
+            "path": f"sqlite:///{db.as_posix()}",
+            "load_mode": "incremental",
+            "watermark_field": "updated_at",
+        },
+        "model": {
+            "fields": [
+                {"name": "ride_id", "type": "long", "required": True},
+                {"name": "updated_at", "type": "timestamp"},
+            ]
+        },
         "primary_key": ["ride_id"],
         "materialization": {"reprocess_date_column": "updated_at", "strategy": "merge"},
         "metadata": {"run_log_table": "run_log", "run_log_backend": "duckdb", "run_log_database": str(log)},
@@ -51,8 +57,7 @@ def _source(tmp_path):
     db = tmp_path / "src.db"
     con = sqlite3.connect(db)
     con.execute("CREATE TABLE rides (ride_id INTEGER PRIMARY KEY, updated_at TEXT)")
-    con.executemany("INSERT INTO rides VALUES (?, ?)",
-                    [(i, f"2026-10-{1 + i % 20:02d} 09:00:00") for i in range(40)])
+    con.executemany("INSERT INTO rides VALUES (?, ?)", [(i, f"2026-10-{1 + i % 20:02d} 09:00:00") for i in range(40)])
     con.commit()
     con.close()
     return db
@@ -60,6 +65,7 @@ def _source(tmp_path):
 
 def _stages(log):
     import duckdb
+
     con = duckdb.connect(str(log))
     try:
         return [r[0] for r in con.execute("select stage from run_log").fetchall()]
@@ -93,8 +99,13 @@ def test_failed_attempt_is_retried(setup):
     req = parse({"id": "rp-x", "from": "2026-10-15", "to": "2026-10-20", "tables": ["rides"]})
     rides = _C(None)
     rides.dataset = "rides"
-    failed = [{"stage": "reprocess", "status": "failed",
-               "report_json": '{"incremental_metadata": {"reprocess_request_id": "rp-x", "reprocess_table": "rides"}}'}]
+    failed = [
+        {
+            "stage": "reprocess",
+            "status": "failed",
+            "report_json": '{"incremental_metadata": {"reprocess_request_id": "rp-x", "reprocess_table": "rides"}}',
+        }
+    ]
     assert pending(rides, engine_name="duckdb", environment="", requests=[req], rows=failed).id == "rp-x"
 
 
@@ -156,10 +167,16 @@ def test_bad_file_is_skipped_not_fatal(setup):
 
 # ── The chain: a table waits for the tables before it, or the ones it names in `after` ─────
 
+
 def _rows(*done):
-    return [{"stage": "reprocess", "status": "success",
-             "report_json": '{"incremental_metadata": {"reprocess_request_id": "rp-c", "reprocess_table": "%s"}}' % t}
-            for t in done]
+    return [
+        {
+            "stage": "reprocess",
+            "status": "success",
+            "report_json": '{"incremental_metadata": {"reprocess_request_id": "rp-c", "reprocess_table": "%s"}}' % t,
+        }
+        for t in done
+    ]
 
 
 class _C:
@@ -168,11 +185,18 @@ class _C:
         self.dataset = None
 
 
-CHAIN = parse({"id": "rp-c", "from": "2026-03-01", "to": "2026-03-31", "tables": [
-    "housing/repairs/silver_repairs_job",
-    "housing/repairs/gold_fact_repairs",
-    {"contract": "housing/assets/gold_asset_condition.yaml", "after": ["housing/repairs/silver_repairs_job"]},
-]})
+CHAIN = parse(
+    {
+        "id": "rp-c",
+        "from": "2026-03-01",
+        "to": "2026-03-31",
+        "tables": [
+            "housing/repairs/silver_repairs_job",
+            "housing/repairs/gold_fact_repairs",
+            {"contract": "housing/assets/gold_asset_condition.yaml", "after": ["housing/repairs/silver_repairs_job"]},
+        ],
+    }
+)
 
 
 def _pending(path, rows):
@@ -201,8 +225,13 @@ def test_match_is_on_whole_path_segments():
 
 
 def test_done_tables_reads_only_this_request():
-    rows = _rows("a") + [{"stage": "reprocess", "status": "success",
-                          "report_json": '{"incremental_metadata": {"reprocess_request_id": "rp-other", "reprocess_table": "b"}}'}]
+    rows = _rows("a") + [
+        {
+            "stage": "reprocess",
+            "status": "success",
+            "report_json": '{"incremental_metadata": {"reprocess_request_id": "rp-other", "reprocess_table": "b"}}',
+        }
+    ]
     assert done_tables(rows, "rp-c") == {"a"}
 
 
@@ -223,6 +252,7 @@ def test_driver_has_the_option():
     import inspect
 
     from lakelogic.cli import driver
+
     assert "--reprocess-request" in inspect.getsource(driver)
 
 
@@ -233,8 +263,7 @@ def test_reprocess_run_records_request_table_and_checks(setup):
 
     folder, c, log = setup
     c["primary_key"] = ["ride_id"]
-    c["materialization"].update({"strategy": "merge", "format": "parquet",
-                                 "target_path": str(folder.parent / "out")})
+    c["materialization"].update({"strategy": "merge", "format": "parquet", "target_path": str(folder.parent / "out")})
     proc = DataProcessor(engine="duckdb", contract=c)
     good, bad = proc.run_source()[:2]
     proc.materialize(good, bad)
@@ -316,13 +345,24 @@ def test_history_table_waits_for_a_person():
 def test_lakelogic_payload_carries_the_request_and_table():
     from lakelogic.core.run_log import build_observatory_payload
 
-    report = {"dataset": "rides", "stage": "reprocess", "counts": {},
-              "incremental_metadata": {"reprocess_request_id": "rp-9", "reprocess_table": "rides",
-                                       "reprocess_from": "2026-10-15", "to_version": 7}}
+    report = {
+        "dataset": "rides",
+        "stage": "reprocess",
+        "counts": {},
+        "incremental_metadata": {
+            "reprocess_request_id": "rp-9",
+            "reprocess_table": "rides",
+            "reprocess_from": "2026-10-15",
+            "to_version": 7,
+        },
+    }
     meta = build_observatory_payload(report, None, "success", {})["metadata"]
     assert meta["stage"] == "reprocess"
-    assert meta["incremental_metadata"] == {"reprocess_request_id": "rp-9", "reprocess_table": "rides",
-                                            "reprocess_from": "2026-10-15"}
+    assert meta["incremental_metadata"] == {
+        "reprocess_request_id": "rp-9",
+        "reprocess_table": "rides",
+        "reprocess_from": "2026-10-15",
+    }
 
 
 def test_manual_run_with_the_same_window_counts_towards_the_request(setup):
@@ -348,8 +388,15 @@ def test_manual_run_with_another_window_is_not_recorded_against_a_request(setup)
 def test_plan_lists_requests_and_table_order_without_running():
     from lakelogic.core.reprocess_requests import describe
 
-    req = parse({"id": "rp-p", "from": "2026-10-15", "to": "2026-10-20", "reason": "new column",
-                 "tables": ["a", "b", {"contract": "c", "after": ["a"]}]})
+    req = parse(
+        {
+            "id": "rp-p",
+            "from": "2026-10-15",
+            "to": "2026-10-20",
+            "reason": "new column",
+            "tables": ["a", "b", {"contract": "c", "after": ["a"]}],
+        }
+    )
     out = describe([req])
     assert "rp-p: from 2026-10-15 to 2026-10-20 (next scheduled run). new column" in out
     assert "  2. b  after a" in out and "  3. c  after a" in out
@@ -398,8 +445,14 @@ def test_targeted_column_must_exist_unless_the_table_names_its_own(setup):
     proc = DataProcessor(engine="duckdb", contract=c)
     assert "not in this table" in unsafe_targeted(proc.contract, "house_id")
     assert unsafe_targeted(proc.contract, "ride_id") is None
-    req = parse({"id": "rp-c", "from": "2026-10-15", "only": {"column": "house_id", "values": [1]},
-                 "tables": [{"contract": "rides", "column": "ride_id"}]})
+    req = parse(
+        {
+            "id": "rp-c",
+            "from": "2026-10-15",
+            "only": {"column": "house_id", "values": [1]},
+            "tables": [{"contract": "rides", "column": "ride_id"}],
+        }
+    )
     assert requests_for(proc.contract, requests=[req])[0].column == "ride_id"
 
 
@@ -407,8 +460,9 @@ def test_delete_removes_only_the_named_records_in_the_window(tmp_path):
     from lakelogic.core.reprocess_requests import delete_targeted
 
     target = tmp_path / "t.parquet"
-    pl.DataFrame({"id": [1, 1, 2, 3], "day": ["2026-10-01", "2026-10-20", "2026-10-20", "2026-10-20"]}) \
-        .write_parquet(target)
+    pl.DataFrame({"id": [1, 1, 2, 3], "day": ["2026-10-01", "2026-10-20", "2026-10-20", "2026-10-20"]}).write_parquet(
+        target
+    )
 
     class Mat:
         strategy = "merge"
@@ -419,6 +473,7 @@ def test_delete_removes_only_the_named_records_in_the_window(tmp_path):
         materialization = Mat()
 
     import lakelogic.core.materialization as m
+
     orig = m._resolve_target
     m._resolve_target = lambda contract, override_path=None: (str(target), "parquet")
     try:
@@ -445,9 +500,11 @@ def test_delete_on_delta_removes_only_the_named_records_in_the_window(tmp_path):
     from lakelogic.core.reprocess_requests import delete_targeted
 
     target = tmp_path / "t"
-    pl.DataFrame({"id": [1, 1, 2, 3], "day": ["2026-10-01", "2026-10-20", "2026-10-20", "2026-10-20"]}) \
-        .write_delta(str(target))
+    pl.DataFrame({"id": [1, 1, 2, 3], "day": ["2026-10-01", "2026-10-20", "2026-10-20", "2026-10-20"]}).write_delta(
+        str(target)
+    )
     import lakelogic.core.materialization as m
+
     orig = m._resolve_target
     m._resolve_target = lambda contract, override_path=None: (str(target), "delta")
     try:
@@ -504,11 +561,15 @@ def _iceberg(c, tmp_path):
     wh = tmp_path / "warehouse"
     wh.mkdir()
     c["materialization"].update({"target_path": "table:local.rides_ns.rides", "format": "iceberg"})
-    c["metadata"].update({"iceberg_catalog_type": "sql",
-                          "iceberg_catalog_uri": f"sqlite:///{(tmp_path / 'cat.db').as_posix()}",
-                          "iceberg_catalog_warehouse": wh.as_uri(),
-                          # pyarrow's file IO misreads Windows file URIs; fsspec does not.
-                          "iceberg_catalog_properties": {"py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"}})
+    c["metadata"].update(
+        {
+            "iceberg_catalog_type": "sql",
+            "iceberg_catalog_uri": f"sqlite:///{(tmp_path / 'cat.db').as_posix()}",
+            "iceberg_catalog_warehouse": wh.as_uri(),
+            # pyarrow's file IO misreads Windows file URIs; fsspec does not.
+            "iceberg_catalog_properties": {"py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"},
+        }
+    )
     return c
 
 
@@ -539,6 +600,7 @@ def test_path_iceberg_table_is_refused_for_a_targeted_delete(tmp_path):
     from lakelogic.core.reprocess_requests import delete_targeted
 
     import lakelogic.core.materialization as m
+
     target = tmp_path / "ice"
     target.mkdir()
     orig = m._resolve_target
@@ -557,13 +619,19 @@ def test_date_filter_uses_the_date_column_when_records_are_named():
 
     from lakelogic import DataProcessor
 
-    c = {"version": "1.0.0", "dataset": "t", "info": {"title": "t"}, "primary_key": ["order_id"],
-         "model": {"fields": [{"name": "order_id", "type": "long"}, {"name": "order_date", "type": "date"}]},
-         "materialization": {"strategy": "merge", "reprocess_date_column": "order_date"}}
+    c = {
+        "version": "1.0.0",
+        "dataset": "t",
+        "info": {"title": "t"},
+        "primary_key": ["order_id"],
+        "model": {"fields": [{"name": "order_id", "type": "long"}, {"name": "order_date", "type": "date"}]},
+        "materialization": {"strategy": "merge", "reprocess_date_column": "order_date"},
+    }
     proc = DataProcessor(engine="polars", contract=c)
     proc._reprocess_column = "order_id"
     df = pl.DataFrame({"order_id": [1, 2], "order_date": ["2026-12-22", "2026-11-01"]}).with_columns(
-        pl.col("order_date").str.to_date())
+        pl.col("order_date").str.to_date()
+    )
     out = proc._apply_reprocess_date_filter(df, "2026-12-18", None)
     assert out["order_id"].to_list() == [1]
 
@@ -579,9 +647,14 @@ def test_nothing_is_deleted_when_the_rewrite_read_no_rows(tmp_path):
     assert _frame_is_empty(pl.DataFrame({"a": [1]})) is False
     target = tmp_path / "t.parquet"
     pl.DataFrame({"order_id": [1, 2]}).write_parquet(target)
-    c = {"version": "1.0.0", "dataset": "t", "info": {"title": "t"}, "primary_key": ["order_id"],
-         "model": {"fields": [{"name": "order_id", "type": "long"}]},
-         "materialization": {"strategy": "merge", "format": "parquet", "target_path": str(target)}}
+    c = {
+        "version": "1.0.0",
+        "dataset": "t",
+        "info": {"title": "t"},
+        "primary_key": ["order_id"],
+        "model": {"fields": [{"name": "order_id", "type": "long"}]},
+        "materialization": {"strategy": "merge", "format": "parquet", "target_path": str(target)},
+    }
     proc = DataProcessor(engine="polars", contract=c)
     proc._reprocess_request = SimpleNamespace(id="rp-x", only={"column": "order_id", "values": [1]})
     proc._reprocess_column = "order_id"
@@ -599,13 +672,32 @@ def test_a_table_waiting_on_another_domain_looks_in_that_domains_run_log(monkeyp
     from lakelogic.core import telemetry_replay
 
     contract = SimpleNamespace(
-        dataset="gold_ledger", materialization=SimpleNamespace(strategy="merge"), _contract_path=None,
-        metadata={"run_log_table": "`lake_finance`.lakelogic.lakelogic_run_log", "run_log_backend": "spark"})
-    req = parse({"id": "rp-1", "from": "2026-12-20", "to": "2026-12-22", "tables": [
-        "payments/stripe/silver_payment",
-        {"contract": "finance/ledger/gold_ledger", "after": ["payments/stripe/silver_payment"]}]})
-    done = {"stage": "reprocess", "status": "success", "report_json": {"incremental_metadata": {
-        "reprocess_request_id": "rp-1", "reprocess_table": "payments/stripe/silver_payment"}}}
+        dataset="gold_ledger",
+        materialization=SimpleNamespace(strategy="merge"),
+        _contract_path=None,
+        metadata={"run_log_table": "`lake_finance`.lakelogic.lakelogic_run_log", "run_log_backend": "spark"},
+    )
+    req = parse(
+        {
+            "id": "rp-1",
+            "from": "2026-12-20",
+            "to": "2026-12-22",
+            "tables": [
+                "payments/stripe/silver_payment",
+                {"contract": "finance/ledger/gold_ledger", "after": ["payments/stripe/silver_payment"]},
+            ],
+        }
+    )
+    done = {
+        "stage": "reprocess",
+        "status": "success",
+        "report_json": {
+            "incremental_metadata": {
+                "reprocess_request_id": "rp-1",
+                "reprocess_table": "payments/stripe/silver_payment",
+            }
+        },
+    }
     logs, asked = {}, []
 
     def read(backend, table, env, **kw):
@@ -617,8 +709,13 @@ def test_a_table_waiting_on_another_domain_looks_in_that_domains_run_log(monkeyp
     monkeypatch.setattr(telemetry_replay, "read_rows", read)
 
     def ask():
-        return pending(contract, engine_name="spark", environment="dev", requests=[req],
-                       contract_path="/x/finance/ledger/gold_ledger.yaml")
+        return pending(
+            contract,
+            engine_name="spark",
+            environment="dev",
+            requests=[req],
+            contract_path="/x/finance/ledger/gold_ledger.yaml",
+        )
 
     finance, payments = (f"`lake_{d}`.lakelogic.lakelogic_run_log" for d in ("finance", "payments"))
     asked_names = lambda: {a.replace("`", "") for a in asked}  # noqa: E731

@@ -47,8 +47,15 @@ def _text(column: str, dialect: str) -> str:
 
 def _literal(value: Any, dialect: str) -> str:
     text = str(value)
-    return "'" + (text.replace("\\", "\\\\").replace("'", "\\'") if dialect == "bigquery"
-                  else text.replace("\\", "\\\\").replace("'", "''")) + "'"
+    return (
+        "'"
+        + (
+            text.replace("\\", "\\\\").replace("'", "\\'")
+            if dialect == "bigquery"
+            else text.replace("\\", "\\\\").replace("'", "''")
+        )
+        + "'"
+    )
 
 
 def _read_log(table: str, environment: Optional[str], dialect: str, query: Query) -> List[Dict[str, Any]]:
@@ -91,18 +98,28 @@ class WarehouseReprocess:
         table, where = _table(self.target, self.dialect), self.predicate
         day = f"SUBSTR({_text(self.date_column, self.dialect)}, 1, 10)"
         try:
-            per_day = {str(d): int(n) for d, n in
-                       self.query(f"SELECT {day}, COUNT(*) FROM {table} WHERE {where} GROUP BY 1") if d is not None}
+            per_day = {
+                str(d): int(n)
+                for d, n in self.query(f"SELECT {day}, COUNT(*) FROM {table} WHERE {where} GROUP BY 1")
+                if d is not None
+            }
         except Exception as exc:  # noqa: BLE001 - not counted is "not measured", never a failure
             logger.debug(f"Reprocess counts not measured on {self.target}: {exc}")
             return None
-        out: Dict[str, Any] = {"rows": sum(per_day.values()), "rows_per_day": dict(sorted(per_day.items())),
-                               "nulls": {}, "duplicate_keys": None}
+        out: Dict[str, Any] = {
+            "rows": sum(per_day.values()),
+            "rows_per_day": dict(sorted(per_day.items())),
+            "nulls": {},
+            "duplicate_keys": None,
+        }
         try:
             keys = ", ".join(_ident(k, self.dialect) for k in self.keys)
-            out["duplicate_keys"] = int(self.query(
-                f"SELECT COUNT(*) FROM (SELECT {keys} FROM {table} WHERE {where} "
-                f"GROUP BY {keys} HAVING COUNT(*) > 1) d")[0][0])
+            out["duplicate_keys"] = int(
+                self.query(
+                    f"SELECT COUNT(*) FROM (SELECT {keys} FROM {table} WHERE {where} "
+                    f"GROUP BY {keys} HAVING COUNT(*) > 1) d"
+                )[0][0]
+            )
             if self.fields:
                 cols = ", ".join(f"COUNT(*) - COUNT({_ident(f, self.dialect)})" for f in self.fields)
                 row = self.query(f"SELECT {cols} FROM {table} WHERE {where}")[0]
@@ -116,15 +133,20 @@ class WarehouseReprocess:
         report = getattr(proc, "last_report", None)
         if not isinstance(report, dict):
             return
-        checks: Dict[str, Any] = {"date_column": self.date_column, "keys": self.keys,
-                                  "before": self.before, "after": self.profile()}
+        checks: Dict[str, Any] = {
+            "date_column": self.date_column,
+            "keys": self.keys,
+            "before": self.before,
+            "after": self.profile(),
+        }
         if self.request.only:
             checks["only"] = {"column": self.request.column, "values": list(self.request.only["values"])}
         report["incremental_metadata"] = {**(report.get("incremental_metadata") or {}), "reprocess_checks": checks}
 
 
-def _why_not(contract: Any, source: Any, date_column: Optional[str], dialect: str,
-             query: Query) -> Tuple[Optional[str], bool]:
+def _why_not(
+    contract: Any, source: Any, date_column: Optional[str], dialect: str, query: Query
+) -> Tuple[Optional[str], bool]:
     """``(why this table cannot be carried out here, whether it loads only new rows)``."""
     from lakelogic.core.late_members import period_of
 
@@ -132,8 +154,9 @@ def _why_not(contract: Any, source: Any, date_column: Optional[str], dialect: st
     incremental = str(getattr(src, "load_mode", None) or "full").lower() in ("incremental", "cdc")
     strategy = str(getattr(mat, "strategy", None) or "append").lower()
     if strategy != "merge" or not (getattr(contract, "primary_key", None) or []):
-        return (f"on this platform only a merge table with a primary key can be repaired in place; "
-                f"this one is '{strategy}'"), incremental
+        return (
+            f"on this platform only a merge table with a primary key can be repaired in place; this one is '{strategy}'"
+        ), incremental
     if not isinstance(source, str) or not (source.startswith("table:") or getattr(src, "type", None) == "table"):
         return "it reads landing files, not a table; load those files again instead", incremental
     if not incremental:
@@ -149,8 +172,9 @@ def _why_not(contract: Any, source: Any, date_column: Optional[str], dialect: st
     return None, True
 
 
-def begin(proc: Any, *, dialect: str, query: Query, target: str, source: Any,
-          contract_path: Optional[Any] = None) -> Optional[WarehouseReprocess]:
+def begin(
+    proc: Any, *, dialect: str, query: Query, target: str, source: Any, contract_path: Optional[Any] = None
+) -> Optional[WarehouseReprocess]:
     """The request this run carries out, with ``proc`` set to report it; None to run as normal.
     Raises only when a person named a request this table cannot carry out."""
     from lakelogic.core import reprocess_requests as rr
@@ -176,8 +200,15 @@ def begin(proc: Any, *, dialect: str, query: Query, target: str, source: Any,
             rows = read(log[1])
         except Exception as exc:  # noqa: BLE001 - pending() then says why the request waits
             logger.warning(f"The run log {log[1]} could not be read: {exc}")
-    req = rr.pending(contract, engine_name=proc.engine_name, environment=environment, named=named,
-                     contract_path=contract_path, rows=rows, read_log=read)
+    req = rr.pending(
+        contract,
+        engine_name=proc.engine_name,
+        environment=environment,
+        named=named,
+        contract_path=contract_path,
+        rows=rows,
+        read_log=read,
+    )
     if req is None:
         return None
     try:
@@ -192,8 +223,9 @@ def begin(proc: Any, *, dialect: str, query: Query, target: str, source: Any,
         return None
 
     names = [getattr(f, "name", None) for f in (getattr(getattr(contract, "model", None), "fields", None) or [])]
-    out = WarehouseReprocess(req, date_column, list(contract.primary_key), target, dialect, query,
-                             fields=[n for n in names if n])
+    out = WarehouseReprocess(
+        req, date_column, list(contract.primary_key), target, dialect, query, fields=[n for n in names if n]
+    )
     out.before = out.profile()
     # What ``run`` writes in the run log: stage ``reprocess``, the request, its table and window.
     proc._is_reprocess, proc._reprocess_request = True, req

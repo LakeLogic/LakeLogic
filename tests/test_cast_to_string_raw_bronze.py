@@ -1,5 +1,6 @@
 """`server.cast_to_string` lands raw Bronze as text: nested values become JSON, and the
 table's text columns are not a type change the next load must migrate (2026-12-23)."""
+
 import json
 
 import polars as pl

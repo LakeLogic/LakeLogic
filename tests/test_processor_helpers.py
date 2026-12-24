@@ -1582,7 +1582,8 @@ def test_processor_reprocess_spark_filter_and_unsupported_frame(monkeypatch):
     filtered = processor._apply_reprocess_date_filter(spark_df, "2026-01-01", "2026-01-02")
     assert filtered is spark_df
     assert [f.text for f in spark_df.filters] == [
-        "True AND event_date >= 2026-01-01 AND event_date <= 2026-01-02T23:59:59"]
+        "True AND event_date >= 2026-01-01 AND event_date <= 2026-01-02T23:59:59"
+    ]
 
     unsupported = object()
     assert processor._apply_reprocess_date_filter(unsupported, "2026-01-01", None) is unsupported
