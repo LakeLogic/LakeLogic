@@ -266,6 +266,36 @@ def target_of(contract: Any) -> Optional[str]:
     return _norm(path) if path is not None else None
 
 
+def source_domains(contract: Any, own: Optional[str], log_name: Optional[str]) -> List[str]:
+    """The other domains this table reads from, where each domain keeps its own run log. A run log
+    named after its domain shows where the domain sits in a name (``lakehouse_finance.lakelogic.log``),
+    so the same place in each source (``lakehouse_claims.gold.fact``) is that source's domain. Empty
+    when one log serves every domain: it already holds their repairs."""
+    import re
+
+    def parts(name: Any) -> List[str]:
+        text = _norm(name).replace("`", "").replace('"', "").removeprefix("table:")
+        return re.split(r"[/.]" if "/" not in text else "/", text)
+
+    if not own or not log_name:
+        return []
+    own, log, out = own.lower(), parts(log_name), []
+    spots = [i for i, p in enumerate(log) if re.search(rf"(?<![a-z0-9]){re.escape(own)}(?![a-z0-9])", p)]
+    if not spots:
+        return []
+    at = spots[-1]
+    hit = list(re.finditer(rf"(?<![a-z0-9]){re.escape(own)}(?![a-z0-9])", log[at]))[-1]
+    before, after = log[at][: hit.start()], log[at][hit.end():]
+    for read in reads_from(contract):
+        p = parts(read)
+        if len(p) <= at or p[:at] != log[:at] or not p[at].startswith(before) or not p[at].endswith(after):
+            continue
+        other = p[at][len(before): len(p[at]) - len(after)]
+        if other and other != own and other not in out:
+            out.append(other)
+    return out
+
+
 def upstream_repair(contract: Any, rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """A late-member repair upstream of this table that it has not carried on yet:
     ``{"id", "from", "to"}``, read from the shared run log. An upstream table's repair, or its own

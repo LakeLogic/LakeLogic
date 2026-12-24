@@ -336,6 +336,14 @@ def test_an_incremental_source_reads_only_rows_newer_than_the_target(sf_shared):
     assert view in made and "FROM DB.SILVER.ORDERS WHERE TO_VARCHAR(\"_LAKELOGIC_PROCESSED_AT\") > '42'" in made
 
 
+def test_an_incremental_read_also_takes_a_reprocess_window(sf_shared):
+    a = _incremental_adapter('"DB"."GOLD"."FACTS"')
+    a.incremental_or = "SUBSTR(D, 1, 10) >= '2026-12-22'"
+    a._incremental_source(sf_shared, "DB.SILVER.ORDERS")
+    made = next(s for s in sf_shared.sql if s.startswith("CREATE OR REPLACE TEMP VIEW"))
+    assert made.endswith("> '42' OR (SUBSTR(D, 1, 10) >= '2026-12-22')")
+
+
 def test_a_full_source_or_an_unknown_target_reads_everything(sf_shared):
     assert _incremental_adapter(None)._incremental_source(sf_shared, "DB.SILVER.ORDERS") == "DB.SILVER.ORDERS"
     full = _incremental_adapter('"DB"."GOLD"."FACTS"')

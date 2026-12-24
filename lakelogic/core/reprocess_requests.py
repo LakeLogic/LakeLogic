@@ -22,7 +22,8 @@ successful ``reprocess`` run recording the request id and that table. Not done, 
 next run carries it out (a retry). Done: never again.
 
 A table waits until the tables it depends on (``after``, else every table listed before it) have
-finished the same request in the run log.
+finished the same request in the run log. Where each domain keeps its own run log, a table waiting
+on another domain's table looks in that domain's log.
 
 When the run log cannot be read, an ``auto`` request is NOT carried out: without a record it
 would run on every run. A request named explicitly still runs.
@@ -34,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
@@ -221,7 +223,8 @@ def done_tables(rows: Iterable[Dict[str, Any]], request_id: str) -> Set[str]:
     return out
 
 
-def _run_log_rows(contract: Any, engine_name: Optional[str], environment: Optional[str]) -> Optional[List[Dict[str, Any]]]:
+def _run_log_rows(contract: Any, engine_name: Optional[str],
+                  environment: Optional[str]) -> Optional[List[Dict[str, Any]]]:
     from lakelogic.core.telemetry_replay import read_rows, run_log_source
 
     source = run_log_source(contract, engine_name)
@@ -229,6 +232,47 @@ def _run_log_rows(contract: Any, engine_name: Optional[str], environment: Option
         return None
     backend, table, database = source
     return read_rows(backend, table, environment or "", since_days=HISTORY_DAYS, database=database)
+
+
+def _domain_of(entry: Optional[str]) -> Optional[str]:
+    """The domain of a ``tables`` entry written ``domain/system/contract``; None for a shorter one."""
+    parts = str(entry or "").strip("/").split("/")
+    return parts[0] if len(parts) >= 3 else None
+
+
+def _name_for_domain(name: Optional[str], own: str, other: str) -> Optional[str]:
+    """A run log named after its domain, as the other domain names its own:
+    ``lakehouse_claims.lakelogic.log`` for finance is ``lakehouse_finance.lakelogic.log``. None when
+    the name does not carry the domain (one log for every domain). The last mention is the domain;
+    an earlier one is a prefix."""
+    hits = list(re.finditer(rf"(?<![A-Za-z0-9]){re.escape(own)}(?![A-Za-z0-9])", str(name or "")))
+    if not hits:
+        return None
+    return str(name)[: hits[-1].start()] + other + str(name)[hits[-1].end():]
+
+
+def _other_domain_rows(contract: Any, engine_name: Optional[str], environment: Optional[str],
+                       own: str, other: str, read_log: Optional[Any] = None) -> List[Dict[str, Any]]:
+    """The other domain's run log, where each domain keeps its own. Empty when there is one log for
+    every domain, or it cannot be read: the table then keeps waiting, which is safe. ``read_log``
+    reads a log table by name on a platform ``read_rows`` has no reader for."""
+    from lakelogic.core.telemetry_replay import read_rows, run_log_source
+
+    source = run_log_source(contract, engine_name)
+    if source is None:
+        return []
+    backend, table, database = source
+    table2, database2 = _name_for_domain(table, own, other), _name_for_domain(database, own, other)
+    if not table2 and not database2:
+        return []
+    try:
+        if read_log is not None:
+            return read_log(table2 or table) or []
+        return read_rows(backend, table2 or table, environment or "", since_days=HISTORY_DAYS,
+                         database=database2 or database) or []
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"The run log of domain '{other}' could not be read ({table2 or database2}): {exc}")
+        return []
 
 
 #: An ``auto`` request with a longer window waits to be run by name: a person decides when a
@@ -338,7 +382,8 @@ def unsafe_targeted(contract: Any, column: Optional[str]) -> Optional[str]:
     return None
 
 
-def delete_targeted(contract: Any, column: Optional[str], values: Optional[Sequence[str]], *, date_col: Optional[str] = None,
+def delete_targeted(contract: Any, column: Optional[str], values: Optional[Sequence[str]], *,
+                    date_col: Optional[str] = None,
                     reprocess_from: Optional[str] = None, reprocess_to: Optional[str] = None,
                     spark: Any = None) -> Optional[int]:
     """Delete the named records' rows in the window from the target, so the rewrite that follows
@@ -377,8 +422,6 @@ def delete_targeted(contract: Any, column: Optional[str], values: Optional[Seque
         raise ValueError("a path Iceberg table has no catalogue to delete through; register it in a "
                          "catalogue (table:catalog.namespace.table) or use Delta")
     import os
-
-    import polars as pl
 
     pred_args = {"column": column, "values": values, "whole": whole, "date_col": date_col,
                  "reprocess_from": reprocess_from, "reprocess_to": reprocess_to}
@@ -471,12 +514,13 @@ def pending(
     contract_path: Optional[Any] = None,
     requests: Optional[List[ReprocessRequest]] = None,
     rows: Optional[List[Dict[str, Any]]] = None,
+    read_log: Optional[Any] = None,
 ) -> Optional[ReprocessRequest]:
     """The request this run carries out for this contract, or None.
 
     ``named`` is a request id a person asked for: it runs even when ``run: manual``, and even when
     the run log cannot be read. Otherwise the first ``auto`` request this table has not done,
-    whose upstream tables have. ``requests``/``rows`` are for tests."""
+    whose upstream tables have. ``rows``/``read_log``: the run log, read by the caller."""
     try:
         mine = requests_for(contract, contract_path, requests)
     except Exception as exc:  # noqa: BLE001
@@ -535,11 +579,18 @@ def pending(
             "could not be recorded as done. Set metadata.run_log_table, or run it by name."
         )
         return None
+    elsewhere: Dict[str, List[Dict[str, Any]]] = {}
     for req in auto:
         done = done_tables(rows, req.id)
         if req.table in done:
             continue
         waiting = [a for a in req.after if a not in done]
+        own = _domain_of(req.table)
+        for other in sorted({d for d in map(_domain_of, waiting) if d and own and d != own}):
+            if other not in elsewhere:
+                elsewhere[other] = _other_domain_rows(contract, engine_name, environment, own, other, read_log)
+            done |= done_tables(elsewhere[other], req.id)
+        waiting = [a for a in waiting if a not in done]
         if waiting:
             logger.info(f"Reprocess request '{req.id}': {req.table} waits for {', '.join(waiting)}.")
             continue

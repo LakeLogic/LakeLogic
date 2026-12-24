@@ -263,6 +263,10 @@ class SnowflakeAdapter(EngineAdapter):
     #: ``append`` fact re-appended all of silver each time (400 rows for 100, 2026-11-02).
     incremental_target: Optional[str] = None
 
+    #: Rows an incremental read takes as well as the new ones, as SQL over the source: the window
+    #: of a reprocess request (``core/warehouse_reprocess.py``).
+    incremental_or: Optional[str] = None
+
     def _incremental_source(self, conn, table_name: str) -> str:
         """``table_name``, or a view of its rows newer than the target's latest watermark."""
         src = getattr(self.contract, "source", None)
@@ -295,7 +299,8 @@ class SnowflakeAdapter(EngineAdapter):
         literal = str(latest).replace("'", "''")
         self._execute(
             conn,
-            f"CREATE OR REPLACE TEMP VIEW {view} AS SELECT * FROM {table_name} WHERE TO_VARCHAR({col}) > '{literal}'",
+            f"CREATE OR REPLACE TEMP VIEW {view} AS SELECT * FROM {table_name} WHERE TO_VARCHAR({col}) > '{literal}'"
+            + (f" OR ({self.incremental_or})" if self.incremental_or else ""),
         )
         logger.info(f"Incremental: {field} > {latest!r} (latest in {self.incremental_target}).")
         return view

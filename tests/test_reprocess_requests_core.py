@@ -589,3 +589,53 @@ def test_nothing_is_deleted_when_the_rewrite_read_no_rows(tmp_path):
     proc._delete_targeted_records(True)
     assert pl.read_parquet(target)["order_id"].to_list() == [1, 2]
     assert proc.last_report["incremental_metadata"]["reprocess_delete_skipped"]
+
+
+def test_a_table_waiting_on_another_domain_looks_in_that_domains_run_log(monkeypatch):
+    """Each domain can keep its own run log. A finance table waiting on a payments table looked
+    only in finance's log, so it waited for ever."""
+    from types import SimpleNamespace
+
+    from lakelogic.core import telemetry_replay
+
+    contract = SimpleNamespace(
+        dataset="gold_ledger", materialization=SimpleNamespace(strategy="merge"), _contract_path=None,
+        metadata={"run_log_table": "`lake_finance`.lakelogic.lakelogic_run_log", "run_log_backend": "spark"})
+    req = parse({"id": "rp-1", "from": "2026-12-20", "to": "2026-12-22", "tables": [
+        "payments/stripe/silver_payment",
+        {"contract": "finance/ledger/gold_ledger", "after": ["payments/stripe/silver_payment"]}]})
+    done = {"stage": "reprocess", "status": "success", "report_json": {"incremental_metadata": {
+        "reprocess_request_id": "rp-1", "reprocess_table": "payments/stripe/silver_payment"}}}
+    logs, asked = {}, []
+
+    def read(backend, table, env, **kw):
+        asked.append(table)
+        if table not in logs:
+            raise RuntimeError("no such table")
+        return logs[table]
+
+    monkeypatch.setattr(telemetry_replay, "read_rows", read)
+
+    def ask():
+        return pending(contract, engine_name="spark", environment="dev", requests=[req],
+                       contract_path="/x/finance/ledger/gold_ledger.yaml")
+
+    finance, payments = (f"`lake_{d}`.lakelogic.lakelogic_run_log" for d in ("finance", "payments"))
+    asked_names = lambda: {a.replace("`", "") for a in asked}  # noqa: E731
+    logs[finance] = logs[finance.replace("`", "")] = []
+    assert ask() is None  # the other log cannot be read: it waits
+    assert any("lake_payments" in a for a in asked_names())
+    logs[payments] = logs[payments.replace("`", "")] = []
+    assert ask() is None  # not done there yet
+    logs[payments] = logs[payments.replace("`", "")] = [done]
+    assert ask().id == "rp-1"
+
+
+def test_the_other_domains_log_name():
+    from lakelogic.core.reprocess_requests import _name_for_domain
+
+    assert _name_for_domain("`lake_claims`.lakelogic.log", "claims", "finance") == "`lake_finance`.lakelogic.log"
+    assert _name_for_domain("main.claims.log", "claims", "finance") == "main.finance.log"
+    assert _name_for_domain("claims_co_claims.x.log", "claims", "finance") == "claims_co_finance.x.log"
+    assert _name_for_domain("lake.lakelogic.log", "claims", "finance") is None  # one log for all
+    assert _name_for_domain(None, "claims", "finance") is None

@@ -237,3 +237,66 @@ def test_monthly_totals_recompute_whole_months_after_a_repair(tmp_path, fmt):
     assert (month_of_b, "102", 20.0) in after
     assert sum(a for *_, a in after) == sum(a for *_, a in before)
     assert len({(m, sk) for m, sk, _ in after}) == len(after)
+
+
+def test_a_table_in_another_domain_follows_the_repair(tmp_path):
+    """Each domain keeps its own run log. A finance table reading a payments fact looked only in
+    finance's log, so it never carried the repair on."""
+    from lakelogic.core.run_log import write_run_log
+
+    pay, fin = tmp_path / "lake_payments", tmp_path / "lake_finance"
+    pay.mkdir()
+    fin.mkdir()
+    dim = _setup(tmp_path)
+
+    def log(folder, domain):
+        return {"run_log_table": "run_log", "run_log_backend": "duckdb",
+                "run_log_database": str(folder / "log.duckdb"), "data_layer": "gold", "domain": domain}
+
+    fact = _contract(tmp_path, dim)
+    fact["materialization"]["target_path"] = str(pay / "fact")
+    fact["metadata"] = log(pay, "payments")
+    ledger = {
+        "version": "1.0.0", "dataset": "gold_ledger", "info": {"title": "ledger"}, "primary_key": ["order_id"],
+        "source": {"type": "landing", "path": str(pay / "fact" / "**" / "*.parquet"), "format": "parquet"},
+        "model": {"fields": [{"name": "order_id", "type": "long", "required": True},
+                             {"name": "order_date", "type": "date"}, {"name": "customer_sk", "type": "string"}]},
+        "materialization": {"strategy": "merge", "format": "parquet", "target_path": str(fin / "ledger"),
+                            "reprocess_date_column": "order_date", "late_members": False},
+        "metadata": log(fin, "finance"),
+    }
+
+    def run(c, new_rows=True):
+        proc = DataProcessor(engine="duckdb", contract=c)
+        good = proc.run_source()[0]
+        if not new_rows and not getattr(proc, "_is_reprocess", False):
+            good = good.limit(0) if hasattr(good, "limit") else good.head(0)
+        proc.materialize(good, None)
+        write_run_log(proc.last_report, proc.contract, engine_name="duckdb")
+        return proc
+
+    run(fact)
+    run(ledger)
+    pl.DataFrame({"customer_id": ["A", "B", "C"], "customer_sk": ["101", "102", "103"]}).write_parquet(dim)
+    run(fact, new_rows=False)
+    p = run(ledger, new_rows=False)
+    assert p._reprocess_request is not None and p._reprocess_request.id.startswith("late-gold_fact_orders-")
+    got = {r["order_id"]: r["customer_sk"] for r in pl.read_parquet(fin / "ledger" / "**" / "*.parquet").to_dicts()}
+    assert got[2] == "102"
+    again = DataProcessor(engine="duckdb", contract=ledger)
+    again.run_source()
+    assert again._reprocess_request is None  # its own log says it is done
+
+
+@pytest.mark.parametrize("path,log,out", [
+    ("table:`proof_payments`.silver.silver_payouts", "`proof_finance`.lakelogic.log", ["payments"]),
+    ("table:main.payments.silver_payouts", "main.finance.lakelogic_run_log", ["payments"]),
+    ("table:other.payments.silver_payouts", "main.finance.lakelogic_run_log", []),
+    ("table:`proof_finance`.silver.silver_payouts", "`proof_finance`.lakelogic.log", []),
+    ("table:`proof_payments`.silver.silver_payouts", "ops.lakelogic.log", []),  # one log for all
+])
+def test_source_domains(path, log, out):
+    from types import SimpleNamespace
+
+    c = SimpleNamespace(source=SimpleNamespace(path=path), links=[])
+    assert lm.source_domains(c, "finance", log) == out

@@ -1546,10 +1546,20 @@ def test_processor_reprocess_spark_filter_and_unsupported_frame(monkeypatch):
     )
     processor._reprocess_column = None
 
-    fake_functions = types.SimpleNamespace(
-        col=lambda name: ("col", name),
-        lit=lambda value: ("lit", value),
-    )
+    class Expr:
+        def __init__(self, text):
+            self.text = text
+
+        def __ge__(self, other):
+            return Expr(f"{self.text} >= {other.text}")
+
+        def __le__(self, other):
+            return Expr(f"{self.text} <= {other.text}")
+
+        def __and__(self, other):
+            return Expr(f"{self.text} AND {other.text}")
+
+    fake_functions = types.SimpleNamespace(col=Expr, lit=lambda value: Expr(str(value)))
     fake_sql_module = types.ModuleType("pyspark.sql")
     fake_sql_module.functions = fake_functions
     monkeypatch.setitem(sys.modules, "pyspark", types.ModuleType("pyspark"))
@@ -1571,7 +1581,8 @@ def test_processor_reprocess_spark_filter_and_unsupported_frame(monkeypatch):
     spark_df = FakeSparkDf()
     filtered = processor._apply_reprocess_date_filter(spark_df, "2026-01-01", "2026-01-02")
     assert filtered is spark_df
-    assert len(spark_df.filters) == 2
+    assert [f.text for f in spark_df.filters] == [
+        "True AND event_date >= 2026-01-01 AND event_date <= 2026-01-02T23:59:59"]
 
     unsupported = object()
     assert processor._apply_reprocess_date_filter(unsupported, "2026-01-01", None) is unsupported
