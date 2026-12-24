@@ -64,6 +64,7 @@ products with its own reader and checks them against ``appears_in``-style column
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 __all__ = ["derive_business_map"]
@@ -88,6 +89,9 @@ _PROPOSING_LAYERS = ("silver", "gold", "")
 _LAYER_ORDER = {"silver": 0, "gold": 1, "": 2, "bronze": 3}
 #: The verb when no contract or person names one. Never "has": that claims ownership nobody stated.
 _NO_VERB = "relates to"
+#: More concepts than this keyed on exactly the same columns, and the key is a load convention
+#: (source_record_id + snapshot_date on every landed table), not a business key.
+_MAX_KEY_OWNERS = 4
 #: How many questions the map returns; ``coverage.questions_total`` counts them all.
 QUESTION_LIMIT = 25
 
@@ -896,9 +900,15 @@ def derive_business_map(
     #                   column such as flight_number is never enough).
     #   sql_join      — a Gold fact's transformation SQL reads another concept's contract.
     #   reads         — a Gold fact's declared source or links[] name another concept's contract.
+    # A load key (_MAX_KEY_OWNERS) identifies none of its concepts, so holding it links nothing.
+    key_owners = Counter(
+        frozenset(e["identifier_columns"]) for e in entities.values() if len(e.get("identifier_columns") or []) > 1
+    )
+    load_keys = {key for key, owners in key_owners.items() if owners > _MAX_KEY_OWNERS}
+    load_columns = {c for key in load_keys for c in key}
     for ent in sorted(entities.values(), key=lambda e: e["name"]):
         cols = ent.get("identifier_columns") or []
-        if len(cols) < 2:
+        if len(cols) < 2 or frozenset(cols) in load_keys:
             continue
         for pc in sorted(parsed, key=lambda p: p.name):
             if pc.entity and pc.entity != ent["name"] and all(c in pc.by_col for c in cols):
@@ -989,6 +999,7 @@ def derive_business_map(
             low in _GENERIC_COLUMNS
             or low in _META_COLUMNS
             or col in owned_single
+            or col in load_columns
             or col.startswith("_")
             or col.endswith("_sk")
         ):
@@ -1004,6 +1015,7 @@ def derive_business_map(
                 c
                 for c in all_cols
                 if c != col
+                and c not in load_columns
                 and c.lower() not in _GENERIC_COLUMNS
                 and (c.lower().endswith("_date") or c in lookup_codes)
                 and sum(1 for pc in held_by if c in pc.by_col) >= need
@@ -1277,8 +1289,10 @@ def derive_business_map(
         if ref and own_names:
             key_cols = [ref]
         ent["measured_by"] = key_cols
+        # Every table holds a load key: such a concept is measured on its own contracts only.
+        candidates = [p for p in parsed if p.name in own_names] if frozenset(key_cols) in load_keys else parsed
         if key_cols:
-            for pc in parsed:
+            for pc in candidates:
                 has = all(k in pc.by_col for k in key_cols) or (ref == key_cols[0] and pc.name in own_names)
                 if pc.layer == "silver" and has:
                     appears.append(pc.name)
@@ -1288,7 +1302,7 @@ def derive_business_map(
                     facts.append(pc.name)
         held = [
             pc
-            for pc in parsed
+            for pc in candidates
             if key_cols and (all(k in pc.by_col for k in key_cols) or (ref == key_cols[0] and pc.name in own_names))
         ]
         mapped_here = members.get(_norm(ent["name"]), [])

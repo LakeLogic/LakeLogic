@@ -69,6 +69,7 @@ the most-used ones are described in detail below.
 | | `scaffold` | Scaffold a runnable medallion project (registry + contracts + entrypoint). |
 | | `import-dbt` | Import dbt `schema.yml` / `sources.yml` as LakeLogic contract YAML. |
 | | `export-odcs` | Export a contract as an Open Data Contract Standard (ODCS v3.x) document. |
+| | `catalogue` | Write a data catalogue from your contracts: website, Markdown and JSON. |
 | Governance | `lint` | Review data contracts for governance gaps ([rules](contracts/lint_rules.md)). |
 | | `registry` | Validate and inspect the mesh registry (`_domain.yaml` / `_system.yaml`). |
 | | `diagnose` | Read-only diagnostics on already-written data (e.g. cross-layer double-hashed masking). |
@@ -295,6 +296,32 @@ lakelogic import-dbt \
   --model customers \
   --dry-run
 ```
+
+#### `lakelogic catalogue`
+
+A data catalogue built from your contracts: what every metric, business term, data product, dataset
+and field means, who answers for it and where it comes from.
+
+```bash
+lakelogic catalogue contracts/
+lakelogic catalogue contracts/ --out docs/catalogue --format md --title "Acme data catalogue"
+```
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--out`, `-o` | `catalogue` | Output folder |
+| `--format`, `-f` | `all` | `html`, `md`, `json` or `all` |
+| `--title` | `Data catalogue` | Name shown at the top |
+
+- `index.html` is the website. It opens without a server and loads nothing from the internet.
+- The Markdown files are one page per item. `catalogue.json` holds the same content for AI agents
+  and other tools.
+- Owners, retention, data products and business terms come from `_domain.yaml`. Anything missing is
+  listed under "Gaps to close", never filled in.
+- Run it again after a change. Pages whose item is gone are removed, and files you wrote yourself are
+  left alone.
+- It shows what was agreed, not the latest run results.
+- It lists field names and marks personal data, so think before publishing it.
 
 ---
 

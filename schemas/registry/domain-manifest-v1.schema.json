@@ -450,6 +450,18 @@
       "title": "Cost",
       "type": "object"
     },
+    "description": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Description"
+    },
     "domain": {
       "title": "Domain",
       "type": "string"

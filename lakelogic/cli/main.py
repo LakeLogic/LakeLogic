@@ -1676,6 +1676,49 @@ def ontology(
     typer.echo(f"Wrote {dark}")
 
 
+@app.command("catalogue", rich_help_panel="Data Tooling")
+def catalogue(
+    contracts: Path = typer.Argument(..., help="Folder of contract YAML files."),
+    out: Path = typer.Option(Path("catalogue"), "--out", "-o", help="Output folder."),
+    fmt: str = typer.Option("all", "--format", "-f", help="html, md, json (for tools and AI agents) or all."),
+    title: str = typer.Option("Data catalogue", "--title", help="Name shown at the top."),
+):
+    """
+    A data catalogue from your contracts: datasets, metrics, business terms, data products, owners.
+
+    Writes a website (open index.html, no server needed), a Markdown page per item, and one JSON file
+    for tools and AI agents. Run it again after a change. Pages whose item is gone are removed;
+    files you wrote yourself are left alone.
+    It lists field names and marks personal data, so think before publishing it.
+
+    Examples
+    --------
+    lakelogic catalogue contracts/
+    lakelogic catalogue contracts/ --out docs/catalogue --format md --title "Acme data catalogue"
+    """
+    from lakelogic.core.catalogue import CatalogueError, build_catalogue, load_folder, write_catalogue
+
+    chosen = {"all": ("html", "md", "json"), "html": ("html",), "md": ("md",), "json": ("json",)}.get(fmt.lower())
+    if not chosen:
+        typer.echo(f"Unknown format: {fmt} (use html, md, json or all)", err=True)
+        raise typer.Exit(code=1)
+    if not contracts.is_dir():
+        typer.echo(f"Not a folder: {contracts}", err=True)
+        raise typer.Exit(code=1)
+    try:
+        loaded = load_folder(str(contracts))
+        if not loaded["contracts"]:
+            raise CatalogueError(f"No contracts found in {contracts}")
+        built = build_catalogue(**loaded, title=title)
+        done = write_catalogue(built, str(out), chosen)
+    except CatalogueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"{len(loaded['contracts'])} contracts, {len(built['items'])} catalogue entries")
+    typer.echo(f"{done['written']} files written, {done['unchanged']} unchanged, {done['removed']} removed")
+    typer.echo(f"Open {out / {'html': 'index.html', 'md': 'README.md', 'json': 'catalogue.json'}[chosen[0]]}")
+
+
 @app.command("export-odcs", rich_help_panel="Data Tooling")
 def export_odcs(
     contract: Path = typer.Option(..., "--contract", "-c", help="Path to the LakeLogic contract YAML file."),

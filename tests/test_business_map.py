@@ -663,3 +663,20 @@ def test_a_metric_whose_of_names_no_concept_lands_on_its_contracts_concept_flagg
     ent = next(e for e in derive_business_map([trip, fact])["entities"] if e["name"] == "Trip")
     m = next(x for x in ent["metrics"] if x["name"] == "Fares")
     assert m["of_unresolved"] == "Ride"
+
+
+def test_a_key_every_table_is_keyed_on_links_nothing_and_sizes_nothing() -> None:
+    """source_record_id + snapshot_date on every landed table drew 166,032 false links (2026-12-23)."""
+    key = ["source_record_id", "snapshot_date"]
+    names = ["absence", "loan", "card", "branch", "complaint", "trade"]
+    m = derive_business_map([_contract(f"silver_{n}", key, key + [f"{n}_note"], system=n) for n in names])
+    assert m["relationships"] == []
+    assert not any(e["shared_key"] for e in m["entities"])
+    for e in m["entities"]:
+        assert len(e["appears_in"]) == len(e["held_in"]) == 1
+
+
+def test_a_key_shared_by_a_few_concepts_still_links_them() -> None:
+    key = ["carrier", "flight_number", "flight_date"]
+    m = derive_business_map([_contract(f"silver_{n}", key, key) for n in ("flight", "delay")])
+    assert "composite_key" in {r["kind"] for r in m["relationships"]}

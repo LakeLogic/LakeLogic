@@ -5246,7 +5246,7 @@ def _write_iceberg_via_catalog(df, table_identifier: str, contract, mat, strateg
     merge/scd2 → upsert on the primary key (pyiceberg), else append.
     """
     try:
-        from pyiceberg.catalog import load_catalog
+        from pyiceberg.catalog import load_catalog  # noqa: F401 - only checks the extra is installed
     except ImportError:
         raise ValueError("Catalog-registered Iceberg writes need the iceberg extra: pip install 'lakelogic[iceberg]'")
     if strategy in ("merge", "scd2", "upsert"):

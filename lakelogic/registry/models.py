@@ -94,6 +94,8 @@ class DomainManifestV1(_StrictManifest):
 
     # ── identity ─────────────────────────────────────────────────────────────
     domain: str
+    #: One plain sentence saying what the domain is for (shown in the catalogue).
+    description: Optional[str] = None
     # Layer aliases + the global notifications switch — "identity scalars": under merge
     # the domain value is authoritative for consistency across the whole domain.
     bronze_layer: str = "bronze"

@@ -130,6 +130,14 @@ def stated_links(rels: Sequence[Dict[str, Any]], names: set) -> List[Dict[str, A
     ]
 
 
+def layout_budget(circles: int, lines: int, iterations: int = 360):
+    """Passes to run and whether to move circles off lines: the page's ``layoutBudget``, so a very dense map
+    draws in seconds. Smaller maps draw exactly as before."""
+    avoid_lines = lines * circles <= 1_000_000
+    per_pass = circles * circles / 2 + lines * (circles if avoid_lines else 1)
+    return max(30, min(iterations, int(30_000_000 // max(1, per_pass)))), avoid_lines
+
+
 def layout(entities: Sequence[Dict[str, Any]], links: Sequence[Dict[str, Any]], iterations: int = 360):
     """The page's layout (``pages/business-ontology/ontology.ts``), step for step."""
     nodes = []
@@ -148,8 +156,9 @@ def layout(entities: Sequence[Dict[str, Any]], links: Sequence[Dict[str, Any]], 
         )
     index = {n["name"]: i for i, n in enumerate(nodes)}
     edges = [(index[lk["from"]], index[lk["to"]]) for lk in links if lk["from"] in index and lk["to"] in index]
-    for it in range(iterations):
-        cool = 1 - it / iterations
+    passes, avoid_lines = layout_budget(len(nodes), len(edges), iterations)
+    for it in range(passes):
+        cool = 1 - it / passes
         for i in range(len(nodes)):
             for j in range(i + 1, len(nodes)):
                 a, b = nodes[i], nodes[j]
@@ -175,7 +184,7 @@ def layout(entities: Sequence[Dict[str, Any]], links: Sequence[Dict[str, Any]], 
             b["vx"] -= dx / d * f
             b["vy"] -= dy / d * f  # noqa: E702
         # Keep circles off lines they are not part of (a line through a circle reads as a link).
-        for i, j in edges:
+        for i, j in edges if avoid_lines else ():
             a, b = nodes[i], nodes[j]
             for k, c in enumerate(nodes):
                 if k in (i, j):
