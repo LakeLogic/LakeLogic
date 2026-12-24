@@ -464,7 +464,7 @@ dev = [
 # ---------------------------------------------------------------------------
 [tool.commitizen]
 name            = "cz_conventional_commits"
-version         = "2.16.0"
+version         = "2.17.1"
 version_scheme  = "pep440"
 tag_format      = "v$version"
 update_changelog_on_bump = false
