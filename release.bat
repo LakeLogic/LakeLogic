@@ -7,7 +7,7 @@ REM          release.bat major     (force major bump)
 REM          release.bat --with-spark  (optionally with minor or major as well)
 REM                                (also run the real-Spark tests, Spark conformance and LakeConform on Spark)
 REM
-REM Spark is OFF by default. A change that touches Spark is proven on Spark BEFORE it gets
+REM The load stories always run on Spark (step 0b2b). The rest of Spark is OFF by default. A change that touches Spark is proven on Spark BEFORE it gets
 REM here (RUN_SPARK_TESTS=1 pytest tests/, and the OLC conformance suite with
 REM OLC_CONFORMANCE_ENGINES=polars,duckdb,spark); the release re-runs Polars and DuckDB, which
 REM take minutes. --with-spark adds Spark for a release that wants the full proof again
@@ -222,6 +222,22 @@ if %CONF_RC% EQU 1 (
     if errorlevel 1 (
         echo.
         echo ERROR: OLC conformance failed twice. An engine disagrees with the contract.
+        exit /b 1
+    )
+)
+
+REM Step 0b2b: load stories on real Spark, in EVERY release
+REM Several loads in a row on one table (old history, a new day, the same run again, a late row, a
+REM day run again, a new column), with the rows expected after each. With Spark left out of the
+REM release, Core shipped a daily load that lost or doubled rows on it (found 2026-12-25).
+if not defined WITH_SPARK (
+    echo.
+    echo [0b2b/6] Running the load stories on Spark...
+    set "OLC_CONFORMANCE_ENGINES=spark"
+    "%PY%" -m pytest "%OLC_REPO%\conformance\test_load_stories.py" -q --tb=short
+    if errorlevel 1 (
+        echo.
+        echo ERROR: a load story failed on Spark. Not releasing.
         exit /b 1
     )
 )
