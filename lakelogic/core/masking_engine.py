@@ -456,14 +456,22 @@ class MaskingEngine:
             logger.info("No PII fields with explicit masking strategy — skipping masking.")
             return df
 
-        VALID_STRATEGIES = {"nullify", "hash", "redact", "partial", "encrypt"}
         field_strategies = {}
         for f in fields_with_masking:
-            strategy = strategy_override or f.masking
-            if strategy and strategy.lower() not in VALID_STRATEGIES:
-                logger.warning(
-                    f"Invalid masking strategy '{strategy}' for field '{f.name}'. "
-                    f"Valid options are: nullify, hash, redact, partial, encrypt."
+            strategy = str(strategy_override or f.masking).strip().lower()
+            strategy = _DEPRECATED_STRATEGIES.get(strategy, strategy)
+            if strategy not in VALID_MASKING_STRATEGIES:
+                # Refused, not warned: an unknown strategy masked nothing and the real values were
+                # written (2026-12-26). The caller fails closed on any masking error.
+                raise ValueError(
+                    f"field '{f.name}' has masking '{strategy}', which is not a masking strategy. "
+                    f"Use one of: nullify, hash, redact, partial, encrypt."
+                )
+            if strategy == "encrypt" and not self.encryption_key:
+                # An empty key encrypted with a fixed one anybody can work out from this source.
+                raise ValueError(
+                    f"field '{f.name}' is masked with 'encrypt' but no encryption key is set. "
+                    "Set LAKELOGIC_PII_KEY, or use another masking strategy."
                 )
             field_strategies[f.name] = (strategy, getattr(f, "masking_format", None))
 
