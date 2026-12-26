@@ -348,10 +348,10 @@ non-zero = at least one error (or a warning under `--strict`) — drop it straig
 
 ```bash
 # Validate one domain's systems…
-lakelogic registry validate domains_rideflow/marketplace
+lakelogic registry validate domains_lakeride/marketplace
 
 # …or the entire mesh, failing the build on warnings too
-lakelogic registry validate domains_rideflow --strict
+lakelogic registry validate domains_lakeride --strict
 ```
 
 Checks: unknown/misplaced keys, wrong types, missing identity, duplicate contract
@@ -364,14 +364,14 @@ Show where each governance/identity key on a system comes from — the resolved-
 view of the inheritance chain, backed by the real domain → system merge.
 
 ```bash
-lakelogic registry explain domains_rideflow/marketplace/rideflow/_system.yaml
-lakelogic registry explain .../rideflow/_system.yaml --deep          # per-leaf origins
-lakelogic registry explain .../rideflow/_system.yaml --key slo.freshness   # trace one path
-lakelogic registry explain .../rideflow/_system.yaml --env dev       # what varies per environment
+lakelogic registry explain domains_lakeride/marketplace/lakeride/_system.yaml
+lakelogic registry explain .../lakeride/_system.yaml --deep          # per-leaf origins
+lakelogic registry explain .../lakeride/_system.yaml --key slo.freshness   # trace one path
+lakelogic registry explain .../lakeride/_system.yaml --env dev       # what varies per environment
 ```
 
 ```
-  marketplace / rideflow
+  marketplace / lakeride
   KEY                  ORIGIN           WHY
   ──────────────────────────────────────────────
   slo                  domain           inherited

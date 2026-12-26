@@ -39,7 +39,7 @@ def create_app():
     )
 
     template = pn.template.FastListTemplate(
-        title="RideFlow Data Mesh",
+        title="LakeRide Data Mesh",
         sidebar=[
             pn.pane.Markdown("### Navigation"),
             pn.pane.Markdown(

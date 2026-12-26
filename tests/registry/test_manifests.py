@@ -1,8 +1,8 @@
 """Strict registry manifest models — DomainManifestV1 / SystemManifestV1.
 
 Two kinds of guard:
-  * **Real-file smoke** — every in-repo RideFlow ``_domain.yaml`` / ``_system.yaml``
-    (``examples/colab/assets/domains_rideflow``) must validate, so the strict schema
+  * **Real-file smoke** — every in-repo LakeRide ``_domain.yaml`` / ``_system.yaml``
+    (``examples/colab/assets/domains_lakeride``) must validate, so the strict schema
     tracks the shape actually authored across the mesh (not an idealised guess).
   * **Behavioural** — the strictness rules from ``docs/contracts/inheritance.md``:
     unknown top-level keys rejected, ``x-*`` anchors allowed, ``key: null`` treated as
@@ -32,7 +32,7 @@ except Exception:  # pragma: no cover
         return yaml.safe_load(text)
 
 
-_ASSETS = Path(__file__).resolve().parents[2] / "examples" / "colab" / "assets" / "domains_rideflow"
+_ASSETS = Path(__file__).resolve().parents[2] / "examples" / "colab" / "assets" / "domains_lakeride"
 
 
 def _read(p: Path) -> dict:

@@ -7,7 +7,7 @@ pn.extension("tabulator")
 
 
 def create_trip_operations_view():
-    trips_path = r"C:\_Personal\_SaaS\lakelogic-ra-rideflow\lakehouse\marketplace\silver\silver_rideflow_trips"
+    trips_path = r"C:\_Personal\_SaaS\lakelogic-ra-lakeride\lakehouse\marketplace\silver\silver_lakeride_trips"
 
     if os.path.exists(trips_path):
         try:
@@ -45,4 +45,4 @@ def create_trip_operations_view():
         except Exception as e:
             return pn.pane.Markdown(f"### Error reading trips delta lake: {e}")
 
-    return pn.pane.Markdown("### `marketplace.silver_rideflow_trips` table has not been generated.")
+    return pn.pane.Markdown("### `marketplace.silver_lakeride_trips` table has not been generated.")

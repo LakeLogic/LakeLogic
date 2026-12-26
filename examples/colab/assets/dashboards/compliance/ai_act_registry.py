@@ -45,7 +45,7 @@ def load_ai_act_contracts(base_path):
 
 
 def create_ai_registry_view():
-    contract_base = r"C:\_Personal\_SaaS\lakelogic-ra-rideflow\domains_rideflow"
+    contract_base = r"C:\_Personal\_SaaS\lakelogic-ra-lakeride\domains_lakeride"
     registry_data = load_ai_act_contracts(contract_base)
 
     if not registry_data:

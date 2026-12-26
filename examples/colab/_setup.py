@@ -309,16 +309,16 @@ print(f"lakelogic v{VERSION} | {'Colab' if IN_COLAB else 'Local'} | {WORKDIR}")
 
 
 # ---------------------------------------------------------------------------
-# 9. RideFlow series: fetch the contracts and dashboards, and build the lakehouse
+# 9. LakeRide series: fetch the contracts and dashboards, and build the lakehouse
 #
-# Each Colab notebook opens in its OWN empty runtime, so the RideFlow notebooks cannot rely on
+# Each Colab notebook opens in its OWN empty runtime, so the LakeRide notebooks cannot rely on
 # files another notebook left behind. They call these two helpers first instead.
 # ---------------------------------------------------------------------------
 _REPO = "https://github.com/LakeLogic/LakeLogic.git"
 
 
 def fetch_assets(dest: str = "assets", ref: str = "main") -> Path:
-    """Make ``./assets`` (RideFlow contracts and dashboards) exist, fetching it from GitHub if needed.
+    """Make ``./assets`` (LakeRide contracts and dashboards) exist, fetching it from GitHub if needed.
 
     Set ``LAKELOGIC_EXAMPLES_DIR`` to a local ``examples/colab`` folder to copy from it instead
     (used to test a change before it is pushed).
@@ -328,7 +328,7 @@ def fetch_assets(dest: str = "assets", ref: str = "main") -> Path:
     import tempfile
 
     target = Path(dest)
-    if (target / "domains_rideflow").is_dir():
+    if (target / "domains_lakeride").is_dir():
         return target
 
     local = os.environ.get("LAKELOGIC_EXAMPLES_DIR")
@@ -343,7 +343,7 @@ def fetch_assets(dest: str = "assets", ref: str = "main") -> Path:
         )
         subprocess.check_call(["git", "-C", str(clone), "sparse-checkout", "set", "examples/colab/assets"])
         shutil.copytree(clone / "examples" / "colab" / "assets", target, dirs_exist_ok=True)
-    print(f"Fetched RideFlow contracts and dashboards into ./{dest}")
+    print(f"Fetched LakeRide contracts and dashboards into ./{dest}")
     return target
 
 
@@ -354,7 +354,7 @@ def ensure_marketplace(engine: str = "duckdb") -> Path:
     all read it. It takes about 3 minutes the first time.
     """
     fetch_assets()
-    trips = Path("lakehouse") / "marketplace" / "silver" / "silver_rideflow_trips"
+    trips = Path("lakehouse") / "marketplace" / "silver" / "silver_lakeride_trips"
     if trips.exists():
         print("Marketplace lakehouse already built, reusing it.")
         return Path("lakehouse")
@@ -364,7 +364,7 @@ def ensure_marketplace(engine: str = "duckdb") -> Path:
     import contextlib
     import io
 
-    from assets.rideflow_build import build_marketplace
+    from assets.lakeride_build import build_marketplace
     from loguru import logger
 
     # Quiet while it builds (the full log is what notebook 08b is for); show it only if it fails.
@@ -381,7 +381,7 @@ def ensure_marketplace(engine: str = "duckdb") -> Path:
 
     from lakelogic import read_delta
 
-    trips = read_delta(str(Path("lakehouse") / "marketplace" / "silver" / "silver_rideflow_trips"))
+    trips = read_delta(str(Path("lakehouse") / "marketplace" / "silver" / "silver_lakeride_trips"))
     print(f"Marketplace lakehouse ready: {trips.height:,} Silver trips.")
     return Path("lakehouse")
 
@@ -389,7 +389,7 @@ def ensure_marketplace(engine: str = "duckdb") -> Path:
 def run_notebook(name: str, quiet: bool = True) -> None:
     """Run another notebook's code cells in this session, so its tables exist here.
 
-    Used by the notebooks that join data from several RideFlow domains (for example
+    Used by the notebooks that join data from several LakeRide domains (for example
     ``08f``). The notebook's own install cell is skipped, and its output is hidden unless it fails.
     """
     import contextlib

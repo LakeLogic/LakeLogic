@@ -73,10 +73,10 @@ The environment-only connection enables rule-failure details by default. Use an 
 
 Domain configuration is recommended when telemetry settings should be explicit, reviewed, and inherited by every contract in a domain.
 
-The RideFlow Marketplace domain currently uses:
+The LakeRide Marketplace domain currently uses:
 
 ```yaml
-# domains_rideflow/marketplace/_domain.yaml
+# domains_lakeride/marketplace/_domain.yaml
 observatory:
   enabled: false
   environments: [dev, prod, staging, local, local_polars]

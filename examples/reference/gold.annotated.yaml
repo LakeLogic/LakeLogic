@@ -23,7 +23,7 @@ info:
   owner: analytics@company.com
   target_layer: gold
   domain: marketplace          # data-mesh domain
-  system: rideflow             # data-mesh source system
+  system: lakeride             # data-mesh source system
 
 # - SOURCE: Gold reads the conformed Silver table(s) it aggregates. -
 # Production form (reads a Silver Delta table):

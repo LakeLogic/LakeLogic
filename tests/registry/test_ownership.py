@@ -39,7 +39,7 @@ def test_party_accepts_name_user_group():
     p = Party.parse(
         {
             "name": "Lena Ubeda",
-            "user": "lena.ubeda@rideflow.com",
+            "user": "lena.ubeda@lakeride.com",
             "group": "marketplace-leads",
             "accountable_for": ["blocking_questions", "pii_signoff"],
             "notify": ["work_queue", "slack"],
@@ -98,7 +98,7 @@ def test_legacy_domain_manifest_still_validates():
 
 
 def test_legacy_system_manifest_still_validates():
-    m = SystemManifestV1.model_validate({"system": "rideflow", "ownership": LEGACY_OWNERSHIP})
+    m = SystemManifestV1.model_validate({"system": "lakeride", "ownership": LEGACY_OWNERSHIP})
     assert m.ownership["team"] == "data_engineering"
 
 
@@ -122,7 +122,7 @@ def test_bad_role_block_is_rejected_at_manifest_parse():
 DOMAIN_OWNERSHIP = {
     "business_owner": {
         "name": "Lena Ubeda",
-        "user": "lena.ubeda@rideflow.com",
+        "user": "lena.ubeda@lakeride.com",
         "group": "marketplace-leads",
         "accountable_for": ["blocking_questions", "pii_signoff", "business_semantics", "cost"],
         "may_waive_questions": True,
@@ -133,7 +133,7 @@ DOMAIN_OWNERSHIP = {
 
 def test_system_inherits_domain_ownership_wholesale():
     """AC-4 — a system that declares nothing gets the domain's owner."""
-    merged, prov = merge_domain_system({"system": "rideflow"}, {"ownership": DOMAIN_OWNERSHIP})
+    merged, prov = merge_domain_system({"system": "lakeride"}, {"ownership": DOMAIN_OWNERSHIP})
     assert merged["ownership"]["business_owner"]["name"] == "Lena Ubeda"
     assert prov["ownership"].origin is Origin.DOMAIN
     assert prov["ownership"].reason is Reason.INHERITED
@@ -283,7 +283,7 @@ def test_route_serialises_for_the_api():
     payload = resolve_route("pii_signoff", domain=DOMAIN_OWNERSHIP).to_dict()
     assert payload["scope"] == "domain"
     assert payload["routable"] is True
-    assert payload["party"]["user"] == "lena.ubeda@rideflow.com"
+    assert payload["party"]["user"] == "lena.ubeda@lakeride.com"
 
 
 # ── AC-9: lint ───────────────────────────────────────────────────────────────
@@ -333,7 +333,7 @@ domain: marketplace
 ownership:
   business_owner:
     name: Lena Ubeda
-    user: lena.ubeda@rideflow.com
+    user: lena.ubeda@lakeride.com
     group: marketplace-leads
     accountable_for: [blocking_questions, business_semantics]
   technical_owner:
@@ -341,7 +341,7 @@ ownership:
 """
 
 _SYSTEM_YAML = """
-system: rideflow
+system: lakeride
 domain: marketplace
 contracts:
   - layer: gold

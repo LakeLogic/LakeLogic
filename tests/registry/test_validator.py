@@ -11,7 +11,7 @@ from lakelogic.registry.validator import (
     validate_tree,
 )
 
-_ASSETS = Path(__file__).resolve().parents[2] / "examples" / "colab" / "assets" / "domains_rideflow"
+_ASSETS = Path(__file__).resolve().parents[2] / "examples" / "colab" / "assets" / "domains_lakeride"
 
 
 def _write(p: Path, text: str) -> Path:

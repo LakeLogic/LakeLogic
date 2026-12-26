@@ -72,7 +72,7 @@ jobs:
       # GDPR -> backfill -- sharing one lakehouse, because the mesh story is the
       # point. -p no:randomly keeps them in filename order; a random order would
       # fail the later ones for reasons that are not defects.
-      # --nbmake-timeout is per CELL and defaults to 300s. Three of the RideFlow
+      # --nbmake-timeout is per CELL and defaults to 300s. Three of the LakeRide
       # notebooks legitimately need longer: 08d measured 337s and 08c 294s, i.e.
       # 08d "failed" by 12% and 08c was passing with six seconds to spare. Both
       # were healthy; the limit was simply too tight, and 08c would have started

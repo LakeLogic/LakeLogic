@@ -7,7 +7,7 @@ pn.extension("tabulator")
 
 
 def create_observatory_view():
-    log_base = r"C:\_Personal\_SaaS\lakelogic-ra-rideflow\lakehouse"
+    log_base = r"C:\_Personal\_SaaS\lakelogic-ra-lakeride\lakehouse"
 
     # Try reading the actual delta logs from the platform
     all_logs = []

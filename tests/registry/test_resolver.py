@@ -10,7 +10,7 @@ from pathlib import Path
 
 from lakelogic.registry import Origin, Reason, resolve_system
 
-_ASSETS = Path(__file__).resolve().parents[2] / "examples" / "colab" / "assets" / "domains_rideflow"
+_ASSETS = Path(__file__).resolve().parents[2] / "examples" / "colab" / "assets" / "domains_lakeride"
 
 
 def _mesh(tmp_path: Path, domain_yaml: str, system_yaml: str) -> Path:
@@ -122,7 +122,7 @@ def test_environment_bindings_and_substitution(tmp_path):
             "  domain_catalog: '{catalog}.{domain}'\n"  # references an env var → substituted
             "  static_root: /fixed/path\n"  # no env var → not annotated
             "environments:\n"
-            "  dev: {catalog: rideflow_dev, storage_account: acct}\n"
+            "  dev: {catalog: lakeride_dev, storage_account: acct}\n"
         ),
     )
     r = resolve_system(sp, environment="dev")
@@ -152,7 +152,7 @@ def test_unknown_environment_is_safe(tmp_path):
 
 
 def test_real_system_resolves_with_provenance():
-    r = resolve_system(_ASSETS / "marketplace" / "rideflow" / "_system.yaml")
+    r = resolve_system(_ASSETS / "marketplace" / "lakeride" / "_system.yaml")
     assert r.domain and r.system
     # Layer aliases come from the domain; the contract index is the system's own.
     assert r.provenance["silver_layer"].origin == Origin.DOMAIN

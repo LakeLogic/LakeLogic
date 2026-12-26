@@ -171,7 +171,7 @@ incremental:
   dedup_keys: [event_id]      # identify duplicates on replay (see §8)
 
 materialization:
-  target: rideflow.silver.trips
+  target: lakeride.silver.trips
   layer: silver               # bronze | silver | gold
   mode: merge                 # append | overwrite | merge | scd2
   merge_keys: [trip_id]       # required for merge/upsert

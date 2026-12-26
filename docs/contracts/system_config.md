@@ -230,7 +230,7 @@ LakeLogic pipelines execute sequentially by layer by default (**Landing → Bron
 
 **Rule of Thumb:**
 * **Cross-layer edges are always inferred automatically.** The DAG generator reads each contract's `source.path` and `links:` block to draw the Bronze→Silver and Silver→Gold data-flow lines. You never need to manually declare these.
-* **`depends_on` is for intra-layer ordering only.** Use it to ensure dimensional tables (e.g., `silver_rideflow_driver_profiles`) are processed before fact tables (e.g., `silver_rideflow_trips`) within the same Silver layer. The DAG will draw these as blue dependency arrows alongside the automatically inferred cross-layer edges.
+* **`depends_on` is for intra-layer ordering only.** Use it to ensure dimensional tables (e.g., `silver_lakeride_driver_profiles`) are processed before fact tables (e.g., `silver_lakeride_trips`) within the same Silver layer. The DAG will draw these as blue dependency arrows alongside the automatically inferred cross-layer edges.
 
 Therefore, `depends_on` should primarily be reserved for orchestrating dependencies *within* a specific layer. You do not need to list upstream Bronze tables in a Silver contract's `depends_on` array — LakeLogic handles inter-layer sequencing and DAG visualization automatically.
 
@@ -287,7 +287,7 @@ LakeLogic automatically merges them at runtime: inheriting the broad infrastruct
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `domain` | `string` | **Yes** | Domain name (inherited from `_domain.yaml` if not set) |
-| `system` | `string` | **Yes** | Source system identifier (e.g. `"google_analytics"`, `"rideflow"`) |
+| `system` | `string` | **Yes** | Source system identifier (e.g. `"google_analytics"`, `"lakeride"`) |
 
 ---
 
@@ -575,8 +575,8 @@ All string fields inside `environments.<env_name>` are resolved, including:
 
 | Field | Example |
 | --- | --- |
-| `catalog` | `"${RIDEFLOW_DEV_CATALOG}"` |
-| `storage_account` | `"${RIDEFLOW_DEV_STORAGE_ACCOUNT}"` |
+| `catalog` | `"${LAKERIDE_DEV_CATALOG}"` |
+| `storage_account` | `"${LAKERIDE_DEV_STORAGE_ACCOUNT}"` |
 | `region` | `"${DEPLOY_REGION}"` |
 | Any extra field | Custom fields added via `ConfigDict(extra="allow")` |
 
@@ -599,8 +599,8 @@ All string fields inside `environments.<env_name>` are resolved, including:
     ```yaml
     environments:
       prod:
-        catalog: "rideflow-lakehouse-prod-001"
-        storage_account: "sarideflowprodadls001"
+        catalog: "lakeride-lakehouse-prod-001"
+        storage_account: "salakerideprodadls001"
     ```
 
 === "✅ Environment Variables (secrets externalized)"
@@ -608,8 +608,8 @@ All string fields inside `environments.<env_name>` are resolved, including:
     ```yaml
     environments:
       prod:
-        catalog: "${RIDEFLOW_PROD_CATALOG}"
-        storage_account: "${RIDEFLOW_PROD_STORAGE_ACCOUNT}"
+        catalog: "${LAKERIDE_PROD_CATALOG}"
+        storage_account: "${LAKERIDE_PROD_STORAGE_ACCOUNT}"
     ```
 
 ### Missing Variables

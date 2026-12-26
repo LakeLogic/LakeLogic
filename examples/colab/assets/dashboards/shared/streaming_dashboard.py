@@ -1,5 +1,5 @@
 """
-RideFlow Streaming Dashboard — Panel (HoloViz) real-time dashboard.
+LakeRide Streaming Dashboard — Panel (HoloViz) real-time dashboard.
 
 Reads from local lakehouse Delta tables and provides a live-updating
 dashboard with trip volume, revenue, cancellations, surge, and pipeline
@@ -57,7 +57,7 @@ def create_streaming_dashboard_inline(
         pn.state._extensions_loaded = True
 
     domain = kwargs.get("domain", "marketplace")
-    system = kwargs.get("system", "rideflow")
+    system = kwargs.get("system", "lakeride")
     refresh_ms = kwargs.get("refresh_ms", 3000)
 
     base = Path(lakehouse_root) / domain / "silver"
@@ -274,7 +274,7 @@ def create_streaming_dashboard_inline(
 
     header = pn.Row(
         pn.pane.Markdown(
-            "# 🚓 RideFlow Observatory",
+            "# 🚓 LakeRide Observatory",
             styles={"margin-top": "15px", "white-space": "nowrap", "min-width": "max-content"},
         ),
         pn.layout.HSpacer(),

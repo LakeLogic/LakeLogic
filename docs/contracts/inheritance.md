@@ -67,7 +67,7 @@ Resolution is anchored on a `_system.yaml`. Given its path:
   globbing; the index is the authority.
 
 ```
-domains_rideflow/
+domains_lakeride/
 ├── marketplace/
 │   ├── _domain.yaml                      ← domain defaults (base)
 │   └── google_analytics/
@@ -335,7 +335,7 @@ The behaviours to rely on:
 
 ## 10. Worked example
 
-Given the RideFlow mesh — `marketplace/_domain.yaml` (Slack + email notifications,
+Given the LakeRide mesh — `marketplace/_domain.yaml` (Slack + email notifications,
 per-layer SLOs, GBP budget, GDPR compliance) and `marketing/google_analytics/_system.yaml`
 (per-layer `server.schema_policy`, per-layer `materialization`, two bronze + one silver
 contract), resolving the `silver_google_analytics_sessions` contract for `environment:

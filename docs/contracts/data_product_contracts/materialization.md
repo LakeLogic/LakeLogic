@@ -127,7 +127,7 @@ data, with snapshots and time travel. It runs on plain DuckDB — no cloud servi
     materialization:
       strategy: merge                 # append | merge | overwrite
       format: "ducklake"
-      target_path: "table:rideflow_lake.marketplace.silver_trips"  # catalog.schema.table
+      target_path: "table:lakeride_lake.marketplace.silver_trips"  # catalog.schema.table
     ```
 
 - **Target:** `table:<catalog>.<schema>.<table>`; the first part is the DuckLake catalog's name.
