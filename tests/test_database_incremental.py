@@ -100,7 +100,11 @@ def test_a_bare_mssql_uri_gets_an_odbc_driver_for_sqlalchemy():
     out = _sqlalchemy_db_uri("mssql://u:p%21@h.database.windows.net:1433/db?encrypt=true")
     assert out.startswith("mssql+pyodbc://u:p%21@h.database.windows.net:1433/db?")
     assert "driver=ODBC+Driver" in out and "Encrypt=yes" in out and "encrypt=true" not in out
-    assert _sqlalchemy_db_uri("postgresql://u:p@h/db") == "postgresql://u:p@h/db"
+    # Our extras install psycopg2 and PyMySQL; SQLAlchemy's own defaults are other drivers.
+    assert _sqlalchemy_db_uri("postgresql://u:p@h/db") == "postgresql+psycopg2://u:p@h/db"
+    assert _sqlalchemy_db_uri("postgres://u:p@h/db") == "postgresql+psycopg2://u:p@h/db"
+    assert _sqlalchemy_db_uri("postgresql+psycopg://u:p@h/db") == "postgresql+psycopg://u:p@h/db"
+    assert _sqlalchemy_db_uri("mysql://u:p@h/db") == "mysql+pymysql://u:p@h/db"
 
 
 # ── Native SQL Server CDC (found against Azure SQL S3, 2026-10-07) ─────────────
@@ -197,3 +201,103 @@ def test_a_missing_import_in_batched_reads_names_the_real_module(tmp_path, monke
     with pytest.raises(ImportError, match="could not import greenlet") as exc:
         proc.run_source()
     assert "requires SQLAlchemy" not in str(exc.value)
+
+
+class _NoExtension:
+    """A DuckDB connection on a machine that cannot load downloaded extensions."""
+
+    def execute(self, statement):
+        import duckdb
+
+        raise duckdb.IOException("Extension could not be loaded: blocked by policy")
+
+    def close(self):
+        pass
+
+
+def test_a_blocked_duckdb_extension_still_reads_the_database(tmp_path, monkeypatch):
+    """Incremental filter and projection included: the same query runs in the database."""
+    import duckdb
+
+    db = tmp_path / "src.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE rides (ride_id INTEGER PRIMARY KEY, status TEXT, updated_at TEXT)")
+    con.executemany("INSERT INTO rides VALUES (?, ?, ?)", [(i, "completed", "2026-10-01 09:00:00") for i in range(4)])
+    con.commit()
+    con.close()
+    real = duckdb.connect
+    monkeypatch.setattr(duckdb, "connect", lambda *a, **k: real(*a, **k) if a or k else _NoExtension())
+    from lakelogic.core.processor import _duckdb_with_extension
+
+    assert _duckdb_with_extension("sqlite") is None
+    monkeypatch.setattr("lakelogic.core.processor._duckdb_with_extension", lambda ext: None)
+    monkeypatch.setattr(duckdb, "connect", real)
+    c = _contract(db, tmp_path / "log.duckdb", load_mode="incremental", watermark_field="updated_at")
+    assert _run(c) == 4
+    assert _run(c) == 0
+
+
+def test_a_missing_table_is_still_an_error(tmp_path):
+    """Only the extension falls back; a real problem with the source is reported."""
+    db = tmp_path / "empty.db"
+    sqlite3.connect(db).close()
+    c = _contract(db, tmp_path / "log.duckdb", load_mode="incremental", watermark_field="updated_at")
+    with pytest.raises(RuntimeError, match="database extraction failed"):
+        _run(c)
+
+
+@pytest.mark.parametrize("scheme, quote", [("mysql", "`"), ("mariadb", "`"), ("postgresql", '"')])
+def test_columns_are_quoted_the_way_the_database_reads_them(tmp_path, monkeypatch, scheme, quote):
+    """MySQL reads "id" as text, so every MySQL read failed (found on a real server, 2026-12-25)."""
+    seen = []
+
+    def read(query, uri):
+        seen.append(query)
+        return pl.DataFrame({"ride_id": [1], "status": ["a"], "updated_at": ["2026-10-01 09:00:00"]})
+
+    monkeypatch.setattr("lakelogic.core.processor._read_database", read)
+    c = _contract(tmp_path / "x.db", tmp_path / "log.duckdb")
+    c["source"]["path"] = f"{scheme}://u:p@h/db"
+    DataProcessor(engine="polars", contract=c).run_source()
+    q = quote
+    assert seen[0].startswith(f"SELECT {q}ride_id{q}, {q}status{q}, {q}updated_at{q} FROM {q}rides{q}")
+
+
+def test_a_database_read_needs_no_connectorx(tmp_path, monkeypatch):
+    """ConnectorX is in none of our extras; without it the installed Python driver reads."""
+
+    def missing(*a, **k):
+        raise ModuleNotFoundError("required package 'connectorx' not found")
+
+    monkeypatch.setattr(pl, "read_database_uri", missing)
+    from lakelogic.core.processor import _read_database
+
+    with pytest.raises(ImportError, match=r"lakelogic\[sql\]"):
+        monkeypatch.setitem(__import__("sys").modules, "sqlalchemy", None)
+        _read_database("SELECT 1", "oracle://u:p@h/db")
+
+
+def test_an_extension_that_cannot_load_says_which_and_what_to_do():
+    from lakelogic.engines.duckdb_version import ExtensionUnavailable, load_extension
+
+    class Blocked:
+        def execute(self, statement):
+            import duckdb
+
+            raise duckdb.IOException("blocked by policy")
+
+    with pytest.raises(ExtensionUnavailable, match="'ducklake' extension.*INSTALL ducklake"):
+        load_extension(Blocked(), "ducklake")
+
+
+def test_extensions_load_from_the_folder_and_mirror_the_company_set(monkeypatch, tmp_path):
+    from lakelogic.engines.duckdb_version import load_extension
+
+    ran = []
+    con = type("Con", (), {"execute": lambda self, statement: ran.append(statement)})()
+    monkeypatch.setenv("LAKELOGIC_DUCKDB_EXTENSION_DIR", str(tmp_path / "it's approved"))
+    monkeypatch.setenv("LAKELOGIC_DUCKDB_EXTENSION_REPOSITORY", "https://mirror.internal/duckdb")
+    load_extension(con, "ducklake")
+    assert ran[0].startswith("SET extension_directory = '") and "it''s approved" in ran[0]
+    assert ran[1] == "SET custom_extension_repository = 'https://mirror.internal/duckdb'"
+    assert ran[2:] == ["LOAD ducklake"]  # already there: nothing is downloaded

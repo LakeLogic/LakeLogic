@@ -20,10 +20,16 @@ from typing import Any, List, Optional, Tuple
 from loguru import logger
 
 from lakelogic.core.markers import CARRIED_MARKERS
-from lakelogic.engines.base import EngineAdapter, TransformationFailed, struct_drift_errors, null_means_no_rows
+from lakelogic.engines.base import (
+    EngineAdapter,
+    TransformationFailed,
+    struct_drift_errors,
+    dataset_rule_verdict,
+    null_means_no_rows,
+)
 from lakelogic.core.models import runtime_category
 from lakelogic.core.plain_values import plain_text
-from lakelogic.engines.duckdb_version import each, first_row
+from lakelogic.engines.duckdb_version import each, first_row, load_extension
 from ..core import types as _types
 
 
@@ -42,12 +48,12 @@ def _read_ducklake_table_arrow(fq_table: str, columns=None):
     catalog = fq_table.split(".")[0]
     if str(meta).startswith("md:"):
         con = duckdb.connect("md:")
-        con.execute("INSTALL ducklake; LOAD ducklake;")
+        load_extension(con, "ducklake")
         con.execute(f'CREATE DATABASE IF NOT EXISTS "{catalog}" (TYPE DUCKLAKE)')
     else:
         data = os.environ.get("DUCKLAKE_DATA_PATH", "")
         con = duckdb.connect()
-        con.execute("INSTALL ducklake; LOAD ducklake;")
+        load_extension(con, "ducklake")
         con.execute(f"ATTACH 'ducklake:{meta}' AS \"{catalog}\" (DATA_PATH '{data}')")
     try:
         cols = "*"
@@ -211,7 +217,7 @@ class DuckDBAdapter(EngineAdapter):
                 if link_type == "delta":
                     # Use DuckDB's delta extension or fall back to deltalake + pandas
                     try:
-                        self.con.execute("INSTALL delta; LOAD delta;")
+                        load_extension(self.con, "delta")
                         self.con.execute(
                             f"CREATE OR REPLACE VIEW {link.name} AS "
                             f"SELECT {col_clause} FROM delta_scan('{path.as_posix()}')"
@@ -728,7 +734,7 @@ class DuckDBAdapter(EngineAdapter):
                     "",
                 )
                 lst = f'"{ex.field}"'
-                if col_type == "VARCHAR":
+                if col_type in ("VARCHAR", "JSON"):
                     # A JSON-text array (nested JSON/XML/Avro after flatten_nested): one row per
                     # element, scalars as plain text and objects as JSON text — as the Polars engine.
                     as_text = (
@@ -770,6 +776,10 @@ class DuckDBAdapter(EngineAdapter):
                     f'CREATE OR REPLACE VIEW {view_name} AS SELECT *{exclude}, {case_sql} AS "{output}" FROM {current}'
                 )
                 current = view_name
+                continue
+
+            if trans_phase == "pre" and (trans.rollup or trans.pivot or trans.unpivot):
+                current = self._reshaped(current, trans, "Pre")
                 continue
 
             if trans.sql and trans_phase == "pre":
@@ -912,12 +922,38 @@ class DuckDBAdapter(EngineAdapter):
 
         return current
 
+    #: Steps that add columns from elsewhere: after validation whatever their ``phase``, as on
+    #: Polars and Spark. DuckDB skipped them when ``phase: pre`` was written (2026-12-26).
+    _ALWAYS_POST_STEPS = ("lookup", "join", "bucket", "date_range_explode", "date_diff")
+
+    def _reshaped(self, current: str, trans: Any, phase: str) -> str:
+        """A ``rollup``, ``pivot`` or ``unpivot`` step, in the phase the contract names."""
+        if trans.rollup:
+            kind = "Rollup"
+            sql = self._build_rollup_sql(
+                trans.rollup,
+                source_table=current,
+                source_columns=self.con.sql(f"SELECT * FROM {current} LIMIT 0").columns,
+            )
+        elif trans.pivot:
+            kind, sql = "Pivot", self._build_pivot_sql(trans.pivot, source_table=current)
+        else:
+            kind, sql = "Unpivot", self._build_unpivot_sql(trans.unpivot, source_table=current)
+        if not sql:
+            return current
+        view_name = f"_{phase.lower()}_{kind.lower()}_{id(trans) & 0xFFFFFF:06x}"
+        try:
+            self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS {sql}")
+        except Exception as e:
+            raise TransformationFailed(f"{phase}-Transform [{kind}] failed: {e}") from e
+        return view_name
+
     def _apply_post_transformations(self, table_name: str) -> str:
         """Apply post-schema transformations (derives, SQL, rollups)."""
         current = table_name
         for trans in self.contract.transformations:
             trans_phase = (trans.phase or "post").lower()
-            if trans_phase != "post":
+            if trans_phase != "post" and not any(getattr(trans, k, None) for k in self._ALWAYS_POST_STEPS):
                 continue
 
             if trans.sql:
@@ -945,7 +981,8 @@ class DuckDBAdapter(EngineAdapter):
                     self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS {expr}")
                     current = view_name
                 except Exception as e:
-                    logger.warning(f"Post-Transform [Derive] '{field_name}' failed: {e}")
+                    # A warning left the column empty and the run successful; Polars and Spark stop.
+                    raise TransformationFailed(f"Post-Transform [Derive] '{field_name}' failed: {e}") from e
                 continue
 
             if trans.filter:
@@ -959,44 +996,8 @@ class DuckDBAdapter(EngineAdapter):
                     raise TransformationFailed(f"Post-Transform [Filter] failed: {e}") from e
                 continue
 
-            # Rollup
-            if trans.rollup:
-                rollup_sql = self._build_rollup_sql(
-                    trans.rollup,
-                    source_table=current,
-                    source_columns=self.con.sql(f"SELECT * FROM {current} LIMIT 0").columns,
-                )
-                if rollup_sql:
-                    view_name = f"_post_rollup_{id(rollup_sql) & 0xFFFFFF:06x}"
-                    try:
-                        self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS {rollup_sql}")
-                        current = view_name
-                    except Exception as e:
-                        raise TransformationFailed(f"Post-Transform [Rollup] failed: {e}") from e
-                continue
-
-            # Pivot
-            if trans.pivot:
-                pivot_sql = self._build_pivot_sql(trans.pivot, source_table=current)
-                if pivot_sql:
-                    view_name = f"_post_pivot_{id(pivot_sql) & 0xFFFFFF:06x}"
-                    try:
-                        self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS {pivot_sql}")
-                        current = view_name
-                    except Exception as e:
-                        raise TransformationFailed(f"Post-Transform [Pivot] failed: {e}") from e
-                continue
-
-            # Unpivot
-            if trans.unpivot:
-                unpivot_sql = self._build_unpivot_sql(trans.unpivot, source_table=current)
-                if unpivot_sql:
-                    view_name = f"_post_unpivot_{id(unpivot_sql) & 0xFFFFFF:06x}"
-                    try:
-                        self.con.sql(f"CREATE OR REPLACE VIEW {view_name} AS {unpivot_sql}")
-                        current = view_name
-                    except Exception as e:
-                        raise TransformationFailed(f"Post-Transform [Unpivot] failed: {e}") from e
+            if trans.rollup or trans.pivot or trans.unpivot:
+                current = self._reshaped(current, trans, "Post")
                 continue
 
             # Date diff — tolerant of ISO (YYYY-MM-DD) and compact (YYYYMMDD, e.g. GA4)
@@ -1032,9 +1033,12 @@ class DuckDBAdapter(EngineAdapter):
                 # collide with the joined value.
                 src_star = f'src.* EXCLUDE ("{lu.field}")' if lu.field in cols else "src.*"
                 view_name = f"_post_lookup_{id(lu) & 0xFFFFFF:06x}"
+                value = f'ref."{lu.value}"'
+                if getattr(lu, "default_value", None) is not None:
+                    value = f"COALESCE({value}, {self._format_literal(lu.default_value)})"
                 self.con.sql(
                     f"CREATE OR REPLACE VIEW {view_name} AS "
-                    f'SELECT {src_star}, ref."{lu.value}" AS "{lu.field}" '
+                    f'SELECT {src_star}, {value} AS "{lu.field}" '
                     f'FROM {current} src LEFT JOIN "{lu.reference}" ref '
                     f'ON src."{lu.on}" = ref."{lu.key}"'
                 )
@@ -1505,19 +1509,9 @@ class DuckDBAdapter(EngineAdapter):
                             raise
                 val = res[0] if res else None
 
-                passed = True
-                expected = ""
-                if val is None:
-                    passed = null_means_no_rows(sql, lambda q: first_row(self.con.execute(q))[0])
-                elif rule.must_be_between:
-                    passed = rule.must_be_between[0] <= val <= rule.must_be_between[1]
-                    expected = f"(expected {rule.must_be_between[0]} to {rule.must_be_between[1]})"
-                elif rule.must_be_less_than is not None:
-                    passed = val < rule.must_be_less_than
-                    expected = f"(expected < {rule.must_be_less_than})"
-                elif rule.must_be_greater_than is not None:
-                    passed = val > rule.must_be_greater_than
-                    expected = f"(expected > {rule.must_be_greater_than})"
+                passed, expected = dataset_rule_verdict(
+                    rule, val, lambda: null_means_no_rows(sql, lambda q: first_row(self.con.execute(q))[0])
+                )
 
                 status = "PASS" if passed else "FAIL"
                 logger.info(f"Quality Check: {rule.name} | Result: {val} {expected} | Status: {status}")

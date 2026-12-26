@@ -7,6 +7,7 @@ one unread even when there was only one row. Read DuckDB rows through these inst
 
 from __future__ import annotations
 
+import os
 import re
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -60,3 +61,40 @@ def open_file(path: Any) -> Any:
     if IS_DUCKDB_2 and is_file and not Path(name).exists():
         duckdb.connect(name, config={"storage_compatibility_version": "v1.0.0"}).close()
     return duckdb.connect(database=name)
+
+
+class ExtensionUnavailable(RuntimeError):
+    """DuckDB could not download or load one of its extensions on this machine."""
+
+
+def load_extension(con: Any, *names: str) -> None:
+    """Load DuckDB extensions, or say in plain words which one is missing and how to get it.
+
+    DuckDB downloads them on first use, so a machine with no internet, or one whose policy blocks
+    unsigned files, cannot load them. ``LAKELOGIC_DUCKDB_EXTENSION_DIR`` names a folder to load them
+    from instead (set on a machine with internet, it is filled there), and
+    ``LAKELOGIC_DUCKDB_EXTENSION_REPOSITORY`` an internal mirror to download them from."""
+    import duckdb
+
+    folder = os.getenv("LAKELOGIC_DUCKDB_EXTENSION_DIR", "").strip()
+    mirror = os.getenv("LAKELOGIC_DUCKDB_EXTENSION_REPOSITORY", "").strip()
+    text = lambda value: value.replace("'", "''")  # noqa: E731
+    for name in names:
+        try:
+            if folder:
+                con.execute(f"SET extension_directory = '{text(Path(folder).expanduser().as_posix())}'")
+            if mirror:  # what an extension loads by itself (avro, for iceberg) comes from the mirror too
+                con.execute(f"SET custom_extension_repository = '{text(mirror)}'")
+            try:
+                con.execute(f"LOAD {name}")
+            except duckdb.Error:
+                con.execute(f"INSTALL {name}")
+                con.execute(f"LOAD {name}")
+        except duckdb.Error as exc:
+            raise ExtensionUnavailable(
+                f"DuckDB could not load its '{name}' extension from {folder or '~/.duckdb/extensions'}. DuckDB "
+                "downloads it on first use, so this machine may have no internet access, or a security policy "
+                f"may block the file. No internet: run INSTALL {name} where downloads work (same DuckDB version "
+                "and operating system), copy the extensions folder here and set LAKELOGIC_DUCKDB_EXTENSION_DIR "
+                f"to it. Blocked file: ask IT to allow it. DuckDB said: {str(exc).splitlines()[0]}"
+            ) from exc
