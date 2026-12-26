@@ -175,7 +175,7 @@ def test_quality_helper_expansion():
     unique_rule = next(rule for rule in dataset_rules if rule.name == "id_unique")
     assert 'COUNT(DISTINCT "id")' in unique_rule.sql
     null_ratio_rule = next(rule for rule in dataset_rules if rule.name == "email_null_ratio")
-    assert null_ratio_rule.must_be_less_than == 0.1
+    assert null_ratio_rule.must_be_between == [0, 0.1]
     row_count_rule = next(rule for rule in dataset_rules if rule.name == "row_count_between")
     assert row_count_rule.must_be_between == [1, 100]
 

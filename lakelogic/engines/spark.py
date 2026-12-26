@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from typing import Any, List, Tuple
 
@@ -7,7 +8,7 @@ from lakelogic.core.markers import CARRIED_MARKERS
 from lakelogic.core.models import runtime_category
 from lakelogic.core.plain_values import plain_text
 from lakelogic.core.sql_source import replace_source_table
-from lakelogic.engines.base import EngineAdapter, null_means_no_rows
+from lakelogic.engines.base import EngineAdapter, dataset_rule_verdict, null_means_no_rows
 
 from ..core import types as _types
 
@@ -288,19 +289,11 @@ class SparkAdapter(EngineAdapter):
                 res = spark.sql(sql_str).collect()
                 val = res[0][0]
 
-                passed = True
-                expected = ""
-                if val is None:
-                    passed = null_means_no_rows(sql_str, lambda q: spark.sql(q).collect()[0][0], dialect="spark")
-                elif rule.must_be_between:
-                    passed = rule.must_be_between[0] <= val <= rule.must_be_between[1]
-                    expected = f"(expected {rule.must_be_between[0]} to {rule.must_be_between[1]})"
-                elif rule.must_be_less_than is not None:
-                    passed = val < rule.must_be_less_than
-                    expected = f"(expected < {rule.must_be_less_than})"
-                elif rule.must_be_greater_than is not None:
-                    passed = val > rule.must_be_greater_than
-                    expected = f"(expected > {rule.must_be_greater_than})"
+                passed, expected = dataset_rule_verdict(
+                    rule,
+                    val,
+                    lambda: null_means_no_rows(sql_str, lambda q: spark.sql(q).collect()[0][0], dialect="spark"),
+                )
 
                 status = "PASS" if passed else "FAIL"
                 logger.info(f"Quality Check (Spark): {rule.name} | Result: {val} {expected} | Status: {status}")
@@ -464,6 +457,15 @@ class SparkAdapter(EngineAdapter):
                     existing = set(current_df.columns)
                 continue
 
+            if getattr(trans, "rollup", None) and trans_phase == "pre":
+                rollup_sql = self._build_rollup_sql(
+                    trans.rollup, source_table=self._step_view(current_df), source_columns=current_df.columns
+                )
+                logger.debug(f"Pre-Transform [Rollup]: {rollup_sql}")
+                current_df = current_df.sparkSession.sql(rollup_sql)
+                existing = set(current_df.columns)
+                continue
+
             if trans.unpivot and trans_phase == "pre":
                 unpivot_sql = self._build_unpivot_sql(trans.unpivot, source_table=self._step_view(current_df))
                 if unpivot_sql:
@@ -559,7 +561,7 @@ class SparkAdapter(EngineAdapter):
                     # to_json gives a compact JSON array string, matching the DuckDB
                     # (to_json) and Polars (compact json.dumps) engines.
                     current_df = current_df.withColumn(
-                        output, F.to_json(F.split(F.col(trans.split.field), trans.split.delimiter))
+                        output, F.to_json(F.split(F.col(trans.split.field), re.escape(trans.split.delimiter)))
                     )
                     existing = set(current_df.columns)
             elif trans.explode:
@@ -818,7 +820,7 @@ class SparkAdapter(EngineAdapter):
                     ref_df, F.col(f"src.{trans.lookup.on}") == F.col(f"ref.{trans.lookup.key}"), "left"
                 )
 
-                if trans.lookup.default_value is not None:
+                if getattr(trans.lookup, "default_value", None) is not None:
                     value_col = F.coalesce(F.col(f"ref.{trans.lookup.value}"), F.lit(trans.lookup.default_value))
                 else:
                     value_col = F.col(f"ref.{trans.lookup.value}")
