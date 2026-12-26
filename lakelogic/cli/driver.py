@@ -1331,6 +1331,25 @@ def main() -> None:
             entity_filter=entity_filter,
             contract_filter=contract_filter,
         )
+    _exit_when_nothing_ran(driver, Path(args.registry))
+
+
+def _exit_when_nothing_ran(driver: Any, registry: Path) -> None:
+    """Exit 1 when a contract failed, and when no contract was found: "0 contracts, success" hid a registry this command
+    cannot read, such as the one ``lakelogic scaffold`` writes (2026-12-26)."""
+    metrics = driver.summary["metrics"]
+    if metrics.get("failed"):
+        raise SystemExit(f"{metrics['failed']} contract(s) failed. See the errors above.")
+    if metrics.get("total_contracts"):
+        return
+    listed = (yaml.safe_load(registry.read_text(encoding="utf-8")) or {}).get("contracts")
+    why = (
+        "It lists `contracts:`, which LakehousePipeline runs (run_pipeline.py in a scaffolded project); "
+        "this command reads `entries:`."
+        if listed
+        else "Check `entries:`, --layers, --entities and --contracts."
+    )
+    raise SystemExit(f"No contract was run from {registry}. {why}")
 
 
 if __name__ == "__main__":

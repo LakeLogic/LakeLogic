@@ -228,12 +228,13 @@ def test_help_generate_and_assert_commands(monkeypatch, tmp_path):
         encoding="utf-8",
     )
     outputs.clear()
-    cli_main.assert_report(
-        report=report_path,
-        quarantine_log=None,
-        expect_all_invalid_quarantined=True,
-        min_coverage=0.9,
-    )
+    quarantined = tmp_path / "quarantine.csv"
+    quarantined.write_text("status\nx\ny\n", encoding="utf-8")
+    checks = {"report": report_path, "expect_all_invalid_quarantined": True, "min_coverage": 0.9}
+    with pytest.raises(cli_main.typer.Exit):  # nothing to check against is not a pass
+        cli_main.assert_report(quarantine_log=None, **checks)
+    outputs.clear()
+    cli_main.assert_report(quarantine_log=quarantined, **checks)
     assert any("All assertions passed" in str(message) for message in outputs)
 
 

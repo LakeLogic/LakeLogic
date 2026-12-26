@@ -211,6 +211,10 @@ class PipelineRunSummary:
     def _failed(self) -> list:
         return [r for r in self.results if r.get("status") in ("failed", *self.QUARANTINE_FAILURES)]
 
+    def failures(self) -> list:
+        """The results of the contracts that failed, or whose data went to quarantine."""
+        return self._failed()
+
     def has_failures(self) -> bool:
         """True if any contract failed, or kept less than it rejected (see QUARANTINE_FAILURES)."""
         return bool(self._failed())

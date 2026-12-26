@@ -455,8 +455,10 @@ def validate(
             typer.secho(f"❌ Contract schema validation failed:\n{e}", fg=typer.colors.RED)
             raise typer.Exit(1)
 
-        # Check required fields
-        errors = []
+        # Settings a run would ignore (a wrong rule key, an unknown strategy), each with its fix.
+        from lakelogic.core.contract_mistakes import contract_mistakes
+
+        errors = contract_mistakes(contract_data)
         warnings = []
 
         if not dc.info or not dc.info.title:
@@ -1379,7 +1381,7 @@ def assert_report(
 
     Examples:
 
-        lakelogic assert --report ./test_data/report.json --expect-all-invalid-quarantined
+        lakelogic assert --report ./test_data/report.json -q logs/run.json --expect-all-invalid-quarantined
 
         lakelogic assert --report ./test_data/report.json --min-coverage 0.95
     """
@@ -1420,14 +1422,25 @@ def assert_report(
     typer.echo("")
 
     # ── Quarantine cross-reference (if provided) ──────────────────────
-    if quarantine_log and quarantine_log.exists():
-        typer.echo(  # pragma: no cover
-            typer.style(  # pragma: no cover
-                "  ℹ  Quarantine cross-reference is available. Full assertion logic requires the run log integration.",  # pragma: no cover # noqa: E501
-                dim=True,  # pragma: no cover
-            )  # pragma: no cover
-        )  # pragma: no cover
-        typer.echo("")  # pragma: no cover
+    quarantined: Optional[int] = None
+    if quarantine_log:
+        try:
+            quarantined = _quarantined_rows(quarantine_log)
+        except (OSError, ValueError) as exc:
+            typer.echo(typer.style(f"  ✗  Cannot read {quarantine_log}: {exc}", fg=typer.colors.RED))
+            raise typer.Exit(code=1) from exc
+        typer.echo(f"  Quarantined : {quarantined:,}")
+        typer.echo("")
+    elif expect_all_invalid_quarantined or min_coverage > 0:
+        # Both used to print "passed" without looking at anything (2026-12-26).
+        typer.echo(
+            typer.style(
+                "  ✗  Give --quarantine-log (the run log JSON, or the quarantined rows as CSV, JSON or Parquet): "
+                "without it nothing says which rows were caught.",
+                fg=typer.colors.RED,
+            )
+        )
+        raise typer.Exit(code=1)
 
     # ── Assertions ────────────────────────────────────────────────────
     passed = True
@@ -1439,23 +1452,25 @@ def assert_report(
                 bold=True,
             )
         )
-        # Without quarantine log cross-reference, we can only validate
-        # the generation report structure is complete
-        if not test_cases:
-            typer.echo(typer.style("  ✗  No test cases in report!", fg=typer.colors.RED))  # pragma: no cover
-            passed = False  # pragma: no cover
-        else:
+        if quarantined < total_invalid:
             typer.echo(
-                typer.style(
-                    f"  ✔  {len(test_cases)} test case categories generated",
-                    fg=typer.colors.GREEN,
-                )
+                typer.style(f"  ✗  Only {quarantined:,} of {total_invalid:,} were quarantined", fg=typer.colors.RED)
             )
+            passed = False
+        else:
+            typer.echo(typer.style(f"  ✔  {quarantined:,} rows were quarantined", fg=typer.colors.GREEN))
 
     if min_coverage > 0:
         typer.echo(typer.style(f"  Assertion: min coverage ≥ {min_coverage:.1%}", bold=True))
-        # This will be fully implemented when quarantine log cross-reference is added
-        typer.echo(typer.style("  ℹ  Coverage assertion requires quarantine log input.", dim=True))
+        coverage = min(quarantined / total_invalid, 1.0) if total_invalid else 1.0
+        met = coverage >= min_coverage
+        passed = passed and met
+        typer.echo(
+            typer.style(
+                f"  {'✔' if met else '✗'}  Coverage {coverage:.1%}",
+                fg=typer.colors.GREEN if met else typer.colors.RED,
+            )
+        )
 
     typer.echo("")
     if passed:
@@ -1463,6 +1478,25 @@ def assert_report(
     else:
         typer.echo(typer.style("  ✗  Assertions failed.", fg=typer.colors.RED, bold=True))  # pragma: no cover
         raise typer.Exit(code=1)  # pragma: no cover
+
+
+def _quarantined_rows(path: Path) -> int:
+    """Rows set aside: the count in a run log, or the rows of a quarantine file."""
+    import json
+
+    import polars as pl
+
+    if path.suffix.lower() == ".parquet":
+        return pl.read_parquet(path).height
+    if path.suffix.lower() == ".csv":
+        return pl.read_csv(path, infer_schema_length=0).height
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, list):
+        return len(data)
+    counts = data.get("counts") if isinstance(data, dict) else None
+    if not isinstance(counts, dict) or counts.get("quarantined") is None:
+        raise ValueError("it is not a run log (no counts.quarantined) or a list of quarantined rows")
+    return int(counts["quarantined"])
 
 
 @app.command("import-dbt", rich_help_panel="Data Tooling")
