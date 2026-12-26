@@ -30,8 +30,20 @@ Watermark strategies control **how LakeLogic tracks incremental progress** — w
 ### Cross-Validation Rules (enforced at runtime)
 
 - `delta_version` on a file source → **raises ValueError** (no Delta transaction log)
-- `pipeline_log` on a `type: table` source → **raises ValueError** (use `type: delta` for table-backed Bronze sources)
-- For cross-layer incremental (Bronze → Silver), use `watermark_strategy: pipeline_log` with `type: delta`
+- `pipeline_log` works on files, on Delta folders and on tables
+
+### What counts as new
+
+Every engine (Polars, DuckDB, Spark) follows the same rule:
+
+- **Strictly past the bookmark.** A row is new when its watermark is greater than the newest value already loaded,
+  compared as a time, a date or a number, to the microsecond. Running again with nothing new adds nothing.
+- **First run reads everything.** When the target holds nothing yet, all of the source is loaded, however old.
+- **A late row is not new.** A row with the same watermark as the bookmark, or an older one, is left alone. Use
+  `lookback` with `strategy: merge` to pick up late rows, or reprocess the days they belong to.
+- **Rows dated in the future wait.** A row more than 14 hours ahead is loaded once its time comes. Loaded early, it
+  would become the bookmark and hide every later row.
+- **A time with no time zone is read as UTC.**
 
 ---
 
@@ -48,6 +60,10 @@ source:
   watermark_field: "_lakelogic_processed_at"
   target_path: "abfss://silver@acct.dfs.core.windows.net/events"
 ```
+
+When the target does not keep the watermark column, such as a summary by day, or keeps only its day, the run log says
+how far the source was read. Set `metadata.run_log_table` or `run_log_dir` for these tables: without a log, an `append`
+loads everything again on each run.
 
 ---
 
@@ -91,8 +107,6 @@ source:
   watermark_strategy: pipeline_log
 ```
 
-> **Why not `type: table`?** The `type: table` source type triggers a Spark-native `spark.table()` read, which is not compatible with `pipeline_log`. Use `type: delta` for cross-layer reads — LakeLogic reads the Delta directory directly and applies the watermark filter at the storage layer.
-
 ### State
 
 State is stored in the run log table (configured via `metadata.run_log_table`).
@@ -126,6 +140,8 @@ source:
   lookback: "1 month"
 ```
 
+The window is read again on every run, so pair it with `strategy: merge`: an `append` would add the same rows each time.
+
 Supported durations: `"N days"`, `"N hours"`, `"N mins"`, `"N month(s)"`.
 
 ---
@@ -144,6 +160,8 @@ source:
   to_date: "2024-12-31"
   watermark_field: "event_date"
 ```
+
+Both days are included in full.
 
 Tip: `from_date`/`to_date` can be overridden at runtime via pipeline params.
 

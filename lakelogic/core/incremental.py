@@ -116,6 +116,127 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
+# Watermark values, compared in the column's own type
+# ---------------------------------------------------------------------------
+# As text, "10" comes before "9" and "09:30:00.000000" after "09:30:00": rows were lost and loaded
+# twice (2026-12-25). A value from the run log is a number: seconds since 1970 for a time.
+
+
+def _utc(value: datetime) -> datetime:
+    """A time without a zone is UTC, never the zone of the machine."""
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _parse_time(value: Any) -> Optional[datetime]:
+    try:
+        return _utc(datetime.fromisoformat(str(value).strip().replace("Z", "+00:00")))
+    except ValueError:
+        return None
+
+
+def _kind(dtype: str) -> str:
+    """``instant`` | ``local`` | ``date`` | ``number`` | ``text`` for a Spark or Polars type name."""
+    t = dtype.lower()
+    if t.startswith("timestamp_ntz") or (t.startswith("datetime") and "time_zone=none" in t):
+        return "local"
+    if t.startswith(("timestamp", "datetime")):
+        return "instant"
+    if t == "date":
+        return "date"
+    if t.startswith(("int", "uint", "bigint", "long", "smallint", "tinyint", "float", "double", "decimal")):
+        return "number"
+    return "text"
+
+
+def _as_kind(value: Any, kind: str) -> Any:
+    """``value`` in the terms of a column of ``kind``; None when it says nothing about one."""
+    if value is None:
+        return None
+    if kind == "number":
+        if isinstance(value, (date, datetime)):
+            return None
+        if isinstance(value, str):
+            from decimal import Decimal, InvalidOperation
+
+            try:
+                value = Decimal(value)
+            except InvalidOperation:
+                return None
+        return int(value) if value == int(value) else value
+    if kind == "text" and isinstance(value, str):
+        return value
+    if isinstance(value, datetime):
+        when = _utc(value)
+    elif isinstance(value, date):
+        when = datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+    elif isinstance(value, str):
+        when = _parse_time(value)
+    else:
+        when = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=round(float(value) * 1_000_000))
+    if when is None or kind in ("instant", "text"):
+        return when
+    return when.date() if kind == "date" else when.replace(tzinfo=None)
+
+
+def _sql_text(value: str) -> str:
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _sql_value(value: Any, kind: str) -> str:
+    if isinstance(value, datetime):
+        micros = (_utc(value) - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+        # An instant as a number, so neither the session's zone nor this machine's can shift it.
+        return f"TIMESTAMP_MICROS({micros})" if kind == "instant" else f"TIMESTAMP_NTZ '{value.isoformat(sep=' ')}'"
+    if isinstance(value, date):
+        return f"DATE '{value.isoformat()}'"
+    return _sql_text(value) if isinstance(value, str) else str(value)
+
+
+#: The day a row belongs to, worked out from ``watermark_date_parts``; never written.
+DATE_PARTS_COLUMN = "_lakelogic_parts_day"
+
+
+def date_parts_of(source_config: Any) -> Optional[List[str]]:
+    """``[year, month, day]`` columns from ``source.watermark_date_parts`` (day may be left out)."""
+    parts = getattr(source_config, "watermark_date_parts", None)
+    if not parts:
+        return None
+    return [parts[k] for k in ("year", "month", "day") if parts.get(k)] if isinstance(parts, dict) else list(parts)
+
+
+def parts_day_sql(parts: List[str]) -> str:
+    day = f"CAST(`{parts[2]}` AS INT)" if len(parts) > 2 else "1"
+    return f"make_date(CAST(`{parts[0]}` AS INT), CAST(`{parts[1]}` AS INT), {day})"
+
+
+def parts_day_polars(parts: List[str]) -> Any:
+    import polars as pl
+
+    ints = [pl.col(c).cast(pl.Int32) for c in parts[:3]]
+    return pl.date(ints[0], ints[1], ints[2] if len(ints) > 2 else 1).alias(DATE_PARTS_COLUMN)
+
+
+def spark_newest(df: Any, field: str) -> Any:
+    """The largest value of a Spark column, exactly: a timestamp as UTC, whatever the zones."""
+    from pyspark.sql import functions as F
+
+    if dict(df.dtypes)[field] == "timestamp":
+        micros = df.select(F.expr(f"unix_micros(max(`{field}`))")).collect()[0][0]
+        return None if micros is None else datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=micros)
+    return df.agg(F.max(field)).collect()[0][0]
+
+
+def as_log_number(value: Any) -> Optional[float]:
+    """A watermark as the run log keeps it (``max_source_mtime``); text that is no time: None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (date, str)):
+        value = _as_kind(value, "instant")
+        return None if value is None else value.timestamp()
+    return float(value)
+
+
+# ---------------------------------------------------------------------------
 # Boundary dataclass â€” unified output of all strategies
 # ---------------------------------------------------------------------------
 
@@ -145,6 +266,61 @@ class Boundary:
     strategy: str
     partition_filters: Dict[str, Any] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
+    #: The newest watermark value already loaded, exactly as stored. New rows are strictly past it:
+    #: see :meth:`new_rows_sql`. ``from_dt`` is a rounded, readable copy.
+    after: Any = None
+
+    # ------------------------------------------------------------------
+    # What is new: one rule for every engine
+    # ------------------------------------------------------------------
+
+    @property
+    def is_window(self) -> bool:
+        """The contract or the caller names the window (``lookback``, ``date_range``)."""
+        return self.strategy in ("lookback", "date_range")
+
+    def _latest(self) -> datetime:
+        """The newest time a row may carry. A row dated years ahead would become the watermark and
+        hide every later row, so it waits. 14 hours covers local times ahead of UTC."""
+        return self.to_dt if self.is_window else _utc(self.to_dt) + timedelta(hours=14)
+
+    def new_rows_sql(self, field: str, kind: str) -> str:
+        """Spark SQL for the rows not loaded yet. ``kind``: the source column's Spark type."""
+        col, k = f"`{field}`", _kind(kind)
+        parts = [f"{c} = {_sql_text(v) if isinstance(v, str) else v}" for c, v in self.partition_filters.items()]
+        after = _as_kind(self.after, k)
+        if k == "text" and not isinstance(after, str):
+            col, k = f"CAST({col} AS TIMESTAMP)", "instant"
+        if self.is_window or (after is None and not self.metadata.get("first_load")):
+            parts.append(f"{col} >= {_sql_value(_as_kind(self.from_dt, k), k)}")
+        elif after is not None:
+            parts.append(f"{col} > {_sql_value(after, k)}")
+        if k in ("instant", "local", "date"):
+            upper = f"{col} <= {_sql_value(_as_kind(self._latest(), k), k)}"
+            parts.append(upper if self.is_window or after is not None else f"({col} IS NULL OR {upper})")
+        return " AND ".join(parts) or "TRUE"
+
+    def new_rows_polars(self, df: Any, field: str) -> Any:
+        """``df`` (Polars) without the rows already loaded. The same rule as :meth:`new_rows_sql`."""
+        import polars as pl
+
+        for c, v in self.partition_filters.items():
+            df = df.filter(pl.col(c) == v)
+        dtype = df.schema[field]
+        k = _kind(str(dtype))
+        col, after = pl.col(field), _as_kind(self.after, k)
+        if k == "text" and not isinstance(after, str):
+            col = pl.col(field).map_elements(_parse_time, return_dtype=pl.Datetime("us", "UTC"))
+            k = "instant"
+            after = _as_kind(self.after, k)
+        if self.is_window or (after is None and not self.metadata.get("first_load")):
+            df = df.filter(col >= _as_kind(self.from_dt, k))
+        elif after is not None:
+            df = df.filter(col > after)
+        if k in ("instant", "local", "date"):
+            upper = col <= _as_kind(self._latest(), k)
+            df = df.filter(upper if self.is_window or after is not None else upper | col.is_null())
+        return df
 
     # Convenience properties
     @property
@@ -373,12 +549,15 @@ _LOOKBACK_UNITS = {
     "minutes": 60,
     "min": 60,
     "mins": 60,
+    "h": 3600,
     "hour": 3600,
     "hours": 3600,
     "hr": 3600,
     "hrs": 3600,
+    "d": 86400,
     "day": 86400,
     "days": 86400,
+    "w": 604800,
     "week": 604800,
     "weeks": 604800,
     # Months and years are approximate
@@ -477,6 +656,7 @@ class IncrementalBoundary:
         *,
         to_dt: Optional[datetime] = None,
         default_from: Optional[Union[datetime, str]] = None,
+        date_parts: Optional[List[str]] = None,
     ) -> Boundary:
         """
         Strategy: query ``MAX(watermark_field)`` from the target Delta table.
@@ -529,7 +709,18 @@ class IncrementalBoundary:
                 df = spark.table(target_path[6:])
             else:
                 df = spark.read.format("delta").load(target_path)
-            max_val = df.agg(F.max(watermark_field)).collect()[0][0]
+            columns = getattr(df, "columns", None)
+            if date_parts and columns is not None and set(date_parts) <= set(columns):
+                df = df.withColumn(DATE_PARTS_COLUMN, F.expr(parts_day_sql(date_parts)))
+                watermark_field, columns = DATE_PARTS_COLUMN, df.columns
+            if columns is not None and watermark_field not in columns:
+                if not df.limit(1).count():
+                    raise _TargetNotReady("target table is empty")
+                raise _NoWatermarkColumn(f"the target has no column '{watermark_field}'")
+            if columns is None:
+                max_val = df.agg(F.max(watermark_field)).collect()[0][0]
+            else:
+                max_val = spark_newest(df, watermark_field)
 
             if max_val is None:
                 raise _TargetNotReady("target table is empty")
@@ -539,7 +730,7 @@ class IncrementalBoundary:
                 from_dt = max_val + timedelta(seconds=1)
             elif isinstance(max_val, date):
                 from_dt = datetime(max_val.year, max_val.month, max_val.day) + timedelta(days=1)
-            else:
+            elif isinstance(max_val, str) and _parse_time(max_val) is not None:
                 # A string watermark (e.g. `_lakelogic_processed_at` stored as ISO text) that
                 # carries a time is a TIMESTAMP: step one second, as for datetime above. Only a
                 # bare date steps a day - stepping a day on a timestamp skipped up to 24h of data.
@@ -550,15 +741,19 @@ class IncrementalBoundary:
                 else:
                     from_dt = datetime(_parsed.year, _parsed.month, _parsed.day) + timedelta(days=1)
 
+            else:
+                from_dt = datetime(1970, 1, 1)
+            after = max_val
             meta = {"watermark_value": str(max_val), "target_path": target_path}
 
         except Exception as exc:
+            after = None
             # Target missing / empty â€” use default_from
             if default_from is not None:
                 from_dt = datetime.fromisoformat(default_from) if isinstance(default_from, str) else default_from
             else:
                 from_dt = datetime.now(timezone.utc) - timedelta(days=90)
-            if isinstance(exc, _TargetNotReady):
+            if isinstance(exc, (_TargetNotReady, _NoWatermarkColumn)):
                 # Expected (first run / after a reset): one plain line, no stack trace.
                 logger.info(f"max_target: {exc} at {target_path!r}; reading from {from_dt.isoformat()}")
             else:
@@ -571,9 +766,15 @@ class IncrementalBoundary:
                     f"reading from {from_dt.isoformat()} instead"
                 )
             meta = {"fallback_reason": str(exc), "target_path": target_path}
+            if isinstance(exc, _TargetNotReady) and default_from is None:
+                # Nothing is loaded yet, so the caller reads ALL of the source: by a business date
+                # the 90-day window dropped every older row, for good, with no error.
+                meta["first_load"] = True
+            elif isinstance(exc, _NoWatermarkColumn):
+                meta["use_run_log"] = True  # the run log knows how far the source was read
 
         _to = to_dt or datetime.now(timezone.utc)
-        return Boundary(from_dt=from_dt, to_dt=_to, strategy="max_target", metadata=meta)
+        return Boundary(from_dt=from_dt, to_dt=_to, strategy="max_target", metadata=meta, after=after)
 
     # â”€â”€ Strategy 1b: Delta Table Version (Snapshot) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -816,9 +1017,13 @@ class IncrementalBoundary:
 
             if dataset:
                 # â”€â”€ Modern path: query _run_logs by dataset column â”€â”€â”€â”€â”€â”€â”€â”€
+                log_df = spark.table(log_table := _resolve_log_table(spark, log_table))
                 filt = (
                     (F.col("dataset") == dataset) & (F.col("stage") != "no_new_data") & (F.col("stage") != "reprocess")
                 )
+                if "status" in (getattr(log_df, "columns", None) or []):
+                    # A failed run wrote nothing: starting after it lost its rows.
+                    filt = filt & (F.coalesce(F.col("status"), F.lit("")) != "failed")
                 if data_layer:
                     filt = filt & (F.col("data_layer") == data_layer)
                 if domain:
@@ -827,8 +1032,7 @@ class IncrementalBoundary:
                     filt = filt & (F.col("system") == system)
 
                 row = (
-                    spark.table(log_table := _resolve_log_table(spark, log_table))
-                    .filter(filt)
+                    log_df.filter(filt)
                     .agg(
                         F.max("max_source_mtime").alias("last_source_mtime"),
                         F.max("max_watermark_value").alias("last_watermark"),
@@ -861,6 +1065,7 @@ class IncrementalBoundary:
                         last_success = datetime.fromisoformat(str(last_success_str))
 
                 from_dt = last_success + timedelta(seconds=1)
+                after = float(_src_mtime) if _src_mtime is not None else last_success
                 meta = {
                     "last_success": str(last_success),
                     "source": "max_source_mtime" if _src_mtime is not None else "max_watermark_value",
@@ -887,20 +1092,24 @@ class IncrementalBoundary:
                     if isinstance(last_success, datetime)
                     else datetime(last_success.year, last_success.month, last_success.day) + timedelta(days=1)
                 )
+                after = last_success
                 meta = {
                     "last_success": str(last_success),
                     "pipeline_name": pipeline_name,
                 }
 
         except Exception as exc:
+            after = None
             if default_from is not None:
                 from_dt = datetime.fromisoformat(default_from) if isinstance(default_from, str) else default_from
             else:
                 from_dt = datetime.now(timezone.utc) - timedelta(days=90)
             meta = {"fallback_reason": str(exc), "pipeline_name": pipeline_name}
+            if default_from is None:
+                meta["first_load"] = True  # no run recorded yet: all of the source, not a guessed window
 
         _to = to_dt or datetime.now(timezone.utc)
-        return Boundary(from_dt=from_dt, to_dt=_to, strategy="pipeline_log", metadata=meta)
+        return Boundary(from_dt=from_dt, to_dt=_to, strategy="pipeline_log", metadata=meta, after=after)
 
     # â”€â”€ Strategy 3: Manifest file â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -975,6 +1184,7 @@ class IncrementalBoundary:
                 else datetime.strptime(last_partition, "%Y-%m-%d")
             )
             from_dt = last_dt + timedelta(days=1)
+            after = last_dt + timedelta(days=1) - timedelta(microseconds=1)  # the whole day is done
             meta = {
                 "manifest_path": manifest_path,
                 "last_partition": last_partition,
@@ -982,14 +1192,17 @@ class IncrementalBoundary:
             }
 
         except Exception as exc:
+            after = None
             if default_from is not None:
                 from_dt = datetime.fromisoformat(default_from) if isinstance(default_from, str) else default_from
             else:
                 from_dt = datetime.now(timezone.utc) - timedelta(days=90)
             meta = {"fallback_reason": str(exc), "manifest_path": manifest_path}
+            if default_from is None:
+                meta["first_load"] = True
 
         _to = to_dt or datetime.now(timezone.utc)
-        return Boundary(from_dt=from_dt, to_dt=_to, strategy="manifest", metadata=meta)
+        return Boundary(from_dt=from_dt, to_dt=_to, strategy="manifest", metadata=meta, after=after)
 
     @classmethod
     def update_manifest(
@@ -1079,6 +1292,9 @@ class IncrementalBoundary:
 
         from_dt = _to_dt(from_date)
         to_dt = _to_dt(to_date) if to_date is not None else datetime.now(timezone.utc)
+        if to_date is not None and not isinstance(to_date, datetime) and len(str(to_date).strip()) == 10:
+            # A bare date means the whole day: midnight left out all but its first instant.
+            to_dt += timedelta(days=1) - timedelta(microseconds=1)
         return Boundary(
             from_dt=from_dt,
             to_dt=to_dt,
@@ -1320,7 +1536,7 @@ class IncrementalBoundary:
         from_date = cfg.get("from_date")
         to_date = cfg.get("to_date")
         strategy = cfg.get("watermark_strategy", "max_target")
-        wm_field = cfg.get("watermark_field", "_snapshot_date")
+        wm_field = cfg.get("target_watermark_field") or cfg.get("watermark_field") or "_snapshot_date"
 
         if lookback:
             return cls.from_lookback(lookback, partition_filters=merged_pf or None)
@@ -1362,9 +1578,14 @@ class IncrementalBoundary:
                 system=cfg.get("system"),
                 log_table=cfg.get("pipeline_log_table"),
             )
-        b = cls.from_max_target(cfg.get("target_path", ""), watermark_field=wm_field)
+        parts = date_parts_of(source_config) if not cfg.get("watermark_field") else None
+        b = cls.from_max_target(cfg.get("target_path", ""), watermark_field=wm_field, date_parts=parts)
         b.partition_filters = merged_pf
         return b
+
+
+class _NoWatermarkColumn(Exception):
+    """The target does not keep the column that says what is new (a summary by day, for example)."""
 
 
 class _TargetNotReady(Exception):

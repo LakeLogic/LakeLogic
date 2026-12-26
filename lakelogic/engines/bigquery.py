@@ -10,7 +10,7 @@ from loguru import logger
 from lakelogic.core.markers import CARRIED_MARKERS
 from lakelogic.core.models import runtime_category
 from lakelogic.core.plain_values import plain_text
-from lakelogic.engines.base import EngineAdapter, null_means_no_rows
+from lakelogic.engines.base import EngineAdapter, dataset_rule_verdict, null_means_no_rows
 from ..core import types as _types
 
 
@@ -1183,23 +1183,15 @@ class BigQueryAdapter(EngineAdapter):
             result = job.result()
             val = list(result)[0][0] if result.total_rows else None
 
-            passed = True
-            expected = ""
-            if val is None:
-                passed = null_means_no_rows(
+            passed, expected = dataset_rule_verdict(
+                rule,
+                val,
+                lambda: null_means_no_rows(
                     sql,
                     lambda q: list(client.query(q, job_config=self._job_config()).result())[0][0],
                     dialect="bigquery",
-                )
-            elif rule.must_be_between:
-                passed = rule.must_be_between[0] <= val <= rule.must_be_between[1]
-                expected = f"(expected {rule.must_be_between[0]} to {rule.must_be_between[1]})"
-            elif rule.must_be_less_than is not None:
-                passed = val < rule.must_be_less_than
-                expected = f"(expected < {rule.must_be_less_than})"
-            elif rule.must_be_greater_than is not None:
-                passed = val > rule.must_be_greater_than
-                expected = f"(expected > {rule.must_be_greater_than})"
+                ),
+            )
 
             self.dataset_rule_results.append(
                 {

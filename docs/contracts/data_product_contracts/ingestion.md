@@ -133,8 +133,8 @@ The contract is identical across engines, but each reaches the database through 
 
 | Engine | Connector | Driver needed | `fetch_size` | Large-table strategy |
 | --- | --- | --- | --- | --- |
-| **polars** | ConnectorX / ADBC (`pl.read_database`) | `pip install connectorx` | rows per chunk | driver-side chunk loop (SQLAlchemy iterator) |
-| **duckdb** | native `postgres_scan` / `mysql_scan` / `sqlite_scan` | bundled extension | no-op | native vectorised streaming scan |
+| **polars** | ConnectorX if installed, else the Python driver | `pip install "lakelogic[postgresql]"`, `[mysql]` or `[azuresql]`; none for SQLite | rows per chunk | driver-side chunk loop (SQLAlchemy iterator) |
+| **duckdb** | native `postgres_scan` / `mysql_scan` / `sqlite_scan` | an extension DuckDB downloads on first use; if it cannot load, the same driver as polars | no-op | native vectorised streaming scan |
 | **spark** | JDBC (`spark.read.format("jdbc")`) | **dialect driver jar** on the classpath | → JDBC `fetchsize` | partitions streamed across executors; `partition_column` + bounds → parallel read |
 
 !!! warning "Spark needs a JDBC driver jar"

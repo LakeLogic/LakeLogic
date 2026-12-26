@@ -493,6 +493,8 @@ def _prepare_table_name(name: str, backend: str) -> str:
 #: * ``execution_context``     — diagnostic runtime facts (engine_version,
 #:   python_version, os_platform, peak_memory_mb, error_type/stage, engine
 #:   sub-block); ``engine`` and ``wall_clock_seconds`` duplicate columns.
+#: * ``reprocess_files``       - engine: files a reprocess read before any ordinary run did, with its
+#:   window, so the next ordinary run does not append those rows again.
 #: * ``contract_file_name``, ``pre_transform_filter``, ``all_rows_quarantined``,
 #:   ``no_source_rows`` — diagnostic, no column.
 #:
@@ -517,6 +519,8 @@ REPORT_JSON_KEYS: tuple = (
     "all_rows_quarantined",
     "no_source_rows",
     "documents",
+    "reprocess_files",
+    "contract_warnings",
 )
 
 # Count keys that already have a run-log column (see ``_flatten_report``).
@@ -630,6 +634,7 @@ def _flatten_report(report: Dict[str, Any]) -> Dict[str, Any]:
     """
     counts = report.get("counts") or {}
     slos = report.get("slos") or {}
+    row_count = (slos.get("row_count") or {}) if isinstance(slos, dict) else {}
     freshness = slos.get("freshness") or {}
     availability = slos.get("availability") or {}
 
@@ -671,8 +676,10 @@ def _flatten_report(report: Dict[str, Any]) -> Dict[str, Any]:
             "threshold": _num(availability.get("threshold")),
         },
         "row_count": {
-            "min": _int(report.get("slo_row_count_min")),
-            "max": _int(report.get("slo_row_count_max")),
+            "min": _int(report.get("slo_row_count_min") or row_count.get("min_rows")),
+            "max": _int(report.get("slo_row_count_max") or row_count.get("max_rows")),
+            "rows": _int(row_count.get("rows")),
+            "pass": row_count.get("passed"),
             "anomaly_pass": report.get("slo_row_count_anomaly_pass"),
             "anomaly_ratio": _num(report.get("slo_row_count_anomaly_ratio")),
         },
@@ -3114,16 +3121,103 @@ def recent_document_counts(
     run-log TABLE to read (a folder of JSON logs is not searched) or it cannot be read: the caller
     then judges its own batch alone.
     """
+    found = []
+    where = "stage NOT IN ('no_new_data', 'reprocess')"
+    for report in _recent_reports(metadata, datasets, data_layer, limit, engine_name, "documents", where):
+        counted = report.get("documents") or {}
+        if counted.get("read"):
+            found.append((int(counted["read"]), int(counted.get("rejected") or 0)))
+    return found
+
+
+def recent_reprocess_files(
+    contract: Any, dataset: Optional[str], data_layer: Optional[str], engine_name: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """What the latest reprocess runs of a dataset loaded from files no ordinary run had read
+    (``report_json.reprocess_files``), from a run-log table or a folder of JSON logs."""
+    metadata = dict(getattr(contract, "metadata", None) or {})
+    if not dataset:
+        return []
+    if metadata.get("run_log_table"):
+        reports = _recent_reports(
+            metadata, [dataset], data_layer, 50, engine_name, "reprocess_files", "stage = 'reprocess'", contract
+        )
+    else:
+        reports = [
+            r
+            for r in _json_logs(metadata)
+            if r.get("stage") == "reprocess" and r.get("status") != "failed" and r.get("dataset") == dataset
+        ]
+    return [r["reprocess_files"] for r in reports if r.get("reprocess_files")]
+
+
+def _json_logs(metadata: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every readable JSON run log in ``run_log_dir``."""
+    raw = str(metadata.get("run_log_dir") or "")
+    if not raw:
+        return []
+    out = []
+    try:
+        if _is_cloud_path(raw):
+            return [d for d in (_cloud_read_json(p) for p in _cloud_list_json(raw, "run_*.json")) if d]
+        for path in _resolve_path(raw, None).glob("run_*.json"):
+            try:
+                out.append(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                continue
+    except Exception as exc:  # noqa: BLE001 - no history is not a failure
+        logger.debug(f"Run logs in {raw} could not be listed: {exc}")
+    return out
+
+
+def _log_connection(contract: Any, metadata: Dict[str, Any]) -> Any:
+    """Where a ``run_log_backend: database`` log is kept: its own connection, else the output's."""
+    from lakelogic.core.db_writer import database_config
+
+    return metadata.get("run_log_connection") or database_config(getattr(contract, "materialization", None)).get(
+        "connection"
+    )
+
+
+def _query_database_log(connection: Any, table: str, columns: str, where: str) -> List[tuple]:
+    """Rows of a run-log table in a database (PostgreSQL, MySQL, SQL Server, DuckDB, SQLite)."""
+    from lakelogic.core.db_writer import _split_table, dialect_of, writer_for
+    from lakelogic.core.dlt_sink import resolve_credentials
+
+    url = str(resolve_credentials(connection))
+    dialect = dialect_of(url)
+    left, right = {"mysql": ("`", "`"), "mssql": ("[", "]")}.get(dialect, ('"', '"'))
+    ref = ".".join(f"{left}{p}{right}" for p in _split_table(table) if p)
+    sql = f"SELECT {columns} FROM {ref} WHERE {where}"
+    if dialect in ("duckdb", "sqlite"):
+        return writer_for(connection)._exec(sql).fetchall()
+    from lakelogic.core.processor import _read_database
+
+    return _read_database(sql, url).rows()
+
+
+def _sql_text(value: Any) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _recent_reports(
+    metadata: Dict[str, Any],
+    datasets: Sequence[str],
+    data_layer: Optional[str],
+    limit: int,
+    engine_name: Optional[str],
+    key: str,
+    stages: str,
+    contract: Any = None,
+) -> List[Dict[str, Any]]:
+    """``report_json`` of the newest ``limit`` runs whose report has ``key``, on every log backend."""
     table = (metadata or {}).get("run_log_table")
     if not table or not datasets or limit < 1:
         return []
     backend = (metadata.get("run_log_backend") or ("spark" if engine_name == "spark" else "delta")).lower()
     marks = ", ".join(["{mark}"] * len(datasets))
     # LIKE keeps runs of other kinds out of the LIMIT.
-    where = (
-        f"dataset IN ({marks}) AND report_json LIKE '%\"documents\"%' "
-        "AND stage NOT IN ('no_new_data', 'reprocess') AND COALESCE(status, '') != 'failed'"
-    )
+    where = f"dataset IN ({marks}) AND report_json LIKE '%\"{key}\"%' AND {stages} AND COALESCE(status, '') != 'failed'"
     params: List[Any] = [str(d) for d in datasets]
     if data_layer:
         where += " AND data_layer = {mark}"
@@ -3182,13 +3276,22 @@ def recent_document_counts(
                 sql = (
                     query(str(table))
                     if style in ("qmark", "numeric")
-                    else query(str(table), "%s").replace("'%\"documents\"%'", "'%%\"documents\"%%'")
+                    else query(str(table), "%s").replace(f"'%\"{key}\"%'", f"'%%\"{key}\"%%'")
                 )
                 cur = conn.cursor()
                 try:
                     rows = [r[0] for r in cur.execute(sql, params).fetchall()]
                 finally:
                     cur.close()
+        elif backend == "database":
+            quoted = iter(_sql_text(p) for p in params)
+            found = _query_database_log(
+                _log_connection(contract, metadata),
+                str(table),
+                "report_json, end_time",
+                re.sub(r"\{mark\}", lambda _m: next(quoted), where),
+            )
+            rows = [r[0] for r in sorted(found, key=lambda r: str(r[1]), reverse=True)[:limit]]
         elif backend == "delta":
             from deltalake import DeltaTable
 
@@ -3205,20 +3308,29 @@ def recent_document_counts(
             log = [
                 r
                 for r in log
-                if '"documents"' in str(r["report_json"])
+                if f'"{key}"' in str(r["report_json"])
                 and r["status"] != "failed"
-                and r["stage"] not in ("no_new_data", "reprocess")
+                and (r["stage"] == "reprocess") == (stages == "stage = 'reprocess'")
+                and r["stage"] != "no_new_data"
             ]
             rows = [r["report_json"] for r in sorted(log, key=lambda r: str(r["timestamp"]), reverse=True)[:limit]]
     except Exception as exc:  # noqa: BLE001 - no history (a first run has no table) is not a failure
-        logger.debug(f"No earlier document counts for {datasets[0]}: {exc}")
+        logger.debug(f"No earlier '{key}' reports for {datasets[0]}: {exc}")
         return []
-    found = []
-    for raw in rows:
-        counted = (json.loads(raw) if isinstance(raw, str) else raw or {}).get("documents") or {}
-        if counted.get("read"):
-            found.append((int(counted["read"]), int(counted.get("rejected") or 0)))
-    return found
+    return [(json.loads(raw) if isinstance(raw, str) else raw) or {} for raw in rows]
+
+
+def _read_something(data: Any, contract_title: str, stage: str) -> bool:
+    """A JSON run log this contract's next run may start from: a run that worked and read something.
+    A quiet run logs no watermark, and taken as the last one it made the next run load every file
+    again (2026-12-25)."""
+    return bool(
+        data
+        and data.get("contract") == contract_title
+        and data.get("stage") == stage
+        and data.get("status") != "failed"
+        and (data.get("max_source_mtime") or 0) > 0
+    )
 
 
 def get_last_run_watermark(
@@ -3374,6 +3486,28 @@ def get_last_run_watermark(
         except Exception:
             return None
 
+    if table_value and backend == "database":
+        # Written by the native writer and never read back, so every run read everything again.
+        connection = _log_connection(contract, metadata)
+        key_col, key = ("dataset", dataset) if _use_precise else ("contract", contract_title)
+        where = (
+            f"{key_col} = {_sql_text(key)} AND stage NOT IN ('no_new_data', 'reprocess') "
+            "AND COALESCE(status, '') <> 'failed' AND max_source_mtime IS NOT NULL"
+        )
+        if data_layer:
+            where += f" AND data_layer = {_sql_text(data_layer)}"
+        try:
+            rows = _query_database_log(connection, str(table_value), "max_source_mtime", where)
+        except Exception as exc:  # noqa: BLE001
+            # A first run has no table. Anything else must be seen: the run then reads everything.
+            text = str(exc).lower()
+            if not any(t in text for t in ("not exist", "no such table", "doesn't exist", "invalid object")):
+                logger.warning(f"The run log '{table_value}' could not be read, so every file is loaded: {text[:200]}")
+            return None
+        # A column first written empty is text, so compare numbers here and not in SQL.
+        times = [float(r[0]) for r in rows if r[0] not in (None, "")]
+        return max((t for t in times if t > 0), default=None)
+
     if table_value and backend == "bigquery":
         try:
             from lakelogic.core import bigquery_tables as bqt
@@ -3487,7 +3621,7 @@ def get_last_run_watermark(
                 candidates = _cloud_list_json(raw_dir, "run_*.json")
                 for cloud_path in candidates:
                     data = _cloud_read_json(cloud_path)
-                    if data and data.get("contract") == contract_title and data.get("stage") == stage:
+                    if _read_something(data, contract_title, stage):
                         return data.get("max_source_mtime")
             except Exception:
                 return None
@@ -3509,7 +3643,7 @@ def get_last_run_watermark(
                     try:
                         with open(path, "r", encoding="utf-8") as handle:
                             data = json.load(handle)
-                        if data.get("contract") == contract_title and data.get("stage") == stage:
+                        if _read_something(data, contract_title, stage):
                             return data.get("max_source_mtime")
                     except Exception:
                         continue
@@ -3522,7 +3656,7 @@ def get_last_run_watermark(
         if _is_cloud_path(raw_path):
             # ── Cloud single file ──
             data = _cloud_read_json(raw_path)
-            if data and data.get("contract") == contract_title and data.get("stage") == stage:
+            if _read_something(data, contract_title, stage):
                 return data.get("max_source_mtime")
         else:
             # ── Local single file ──
@@ -3534,7 +3668,7 @@ def get_last_run_watermark(
                 try:
                     with open(log_path, "r", encoding="utf-8") as handle:
                         data = json.load(handle)
-                    if data.get("contract") == contract_title and data.get("stage") == stage:
+                    if _read_something(data, contract_title, stage):
                         return data.get("max_source_mtime")
                 except Exception:
                     return None

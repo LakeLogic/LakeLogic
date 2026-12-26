@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -1147,25 +1148,10 @@ def _write_frame(
         else:
             raise ValueError("Unsupported dataframe type for Parquet materialization.")
     elif output_format == "iceberg":
-        try:
-            import duckdb
-
-            # Create a localized connection or use existing if it's a relation
-            if hasattr(df, "connection") and hasattr(df, "sql_query"):
-                con = df.connection
-                con.execute("INSTALL iceberg; LOAD iceberg;")
-                con.execute("INSTALL httpfs; LOAD httpfs;")
-                con.execute(f"COPY ({df.sql_query()}) TO '{path}' (FORMAT ICEBERG)")
-            else:
-                con = duckdb.connect()
-                con.execute("INSTALL iceberg; LOAD iceberg;")
-                con.execute("INSTALL httpfs; LOAD httpfs;")
-                con.register("incoming_df", df)
-                con.execute(f"COPY incoming_df TO '{path}' (FORMAT ICEBERG)")
-        except ImportError:
-            raise ValueError("Iceberg materialization requires 'duckdb' installed.")
-        except Exception as e:
-            raise ValueError(f"Iceberg materialization failed: {e}")
+        raise IcebergNeedsCatalog(
+            f"Iceberg target '{path}' is a path. Iceberg tables are written through a catalog: set the "
+            "target to `table:<catalog>.<namespace>.<table>`."
+        )
     elif output_format == "delta":
         try:
             import deltalake  # noqa: F401  # availability probe — raises ImportError if not installed
@@ -1449,9 +1435,23 @@ def _read_frame(path: Path, output_format: str):
     if output_format == "iceberg":
         import duckdb
 
+        from lakelogic.engines.duckdb_version import ExtensionUnavailable, load_extension
+
         con = duckdb.connect()
-        con.execute("INSTALL iceberg; LOAD iceberg; INSTALL httpfs; LOAD httpfs;")
-        return con.execute(f"SELECT * FROM iceberg_scan('{path}')").to_df()
+        try:
+            load_extension(con, "iceberg", "httpfs")
+            return con.execute(f"SELECT * FROM iceberg_scan('{path}')").to_df()
+        except (ExtensionUnavailable, duckdb.Error) as exc:
+            # No extension, or a table without a version-hint file (pyiceberg writes none), which
+            # DuckDB refuses to read by path.
+            from lakelogic.core.processor import _read_iceberg_table_dir
+
+            try:
+                return _to_pandas(_read_iceberg_table_dir(str(path)))
+            except ImportError:
+                raise RuntimeError(f'{exc} Or read it without DuckDB: pip install "lakelogic[iceberg]"') from exc
+        finally:
+            con.close()
     if output_format == "duckdb":
         import duckdb
         import re
@@ -1690,6 +1690,12 @@ def _merge_frames(
         deletes = incoming[delete_mask].copy()
         incoming = incoming[~delete_mask].copy()
 
+    # A record that arrives is live, as Spark's merge writes it: a new one was left with no flag (a
+    # filter for live records skipped it) and a deleted one that came back stayed deleted.
+    revive = bool(soft_delete_col) and soft_delete_val is True and soft_delete_col not in incoming.columns
+    if revive:
+        incoming[soft_delete_col] = False
+
     all_cols = list(dict.fromkeys(list(existing.columns) + list(incoming.columns)))
 
     # Ensure metadata columns exist in schema
@@ -1734,6 +1740,10 @@ def _merge_frames(
             elif held.dtype == bool:
                 held = held.astype(object)
             existing[col] = held.mask(cleared)
+    if revive:
+        for col in (soft_delete_time_col, soft_delete_reason_col):
+            if col:
+                existing[col] = existing[col].mask(existing.index.isin(incoming.index))
     new_rows = incoming.loc[~incoming.index.isin(existing.index)]
 
     # 3. Apply Soft Deletes
@@ -2356,6 +2366,26 @@ def _scd2_as_datetime(value):
     return ts
 
 
+def _scd2_dates_as_stored(column):
+    """Plain dates in an interval column, in the form its other values have.
+
+    A ``timestamp_field`` of type date starts a new version with a ``date``, while stored versions
+    come back as timestamps (or text). The two do not sort together, so the second load failed."""
+    from datetime import date, datetime
+
+    import pandas as pd
+
+    if not pd.api.types.is_object_dtype(column):
+        return column
+    kinds = {type(v) for v in column if not _scd2_is_null(v)}
+    if date not in kinds or len(kinds) == 1:
+        return column
+    text = str in kinds
+    return column.map(
+        lambda v: v if type(v) is not date else v.isoformat() if text else datetime(v.year, v.month, v.day)
+    )
+
+
 def _scd2_is_null(value) -> bool:
     """True when ``value`` is a genuine null (open-ended interval end)."""
     import pandas as pd
@@ -2574,8 +2604,10 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
 
     # Initial load – no existing data
     if existing.empty:
-        # For initial load, all incoming records are new and start from effective_from_default
-        incoming[effective_from] = effective_from_default
+        # For initial load, all incoming records are new and start from effective_from_default.
+        # An explicit null means "start on the row's own change date", as on Spark (this wrote null).
+        if effective_from_default is not None:
+            incoming[effective_from] = effective_from_default
         import pandas as pd
 
         incoming[effective_to] = effective_to_default if effective_to_default is not None else pd.NaT
@@ -2812,8 +2844,12 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
                     # Real change event — use the source change-event date
                     new_version_row[effective_from] = change_date
                 else:
-                    # Brand-new key — first appearance → use origin sentinel
-                    new_version_row[effective_from] = effective_from_default
+                    # Brand-new key — first appearance → use origin sentinel. Set to null, the
+                    # row keeps its own change date (stamped on `incoming` above).
+                    if effective_from_default is not None:
+                        new_version_row[effective_from] = effective_from_default
+                    elif change_date is not None:
+                        new_version_row[effective_from] = change_date
                 new_version_row[effective_to] = effective_to_default
                 new_version_row[current_flag] = True
 
@@ -2847,6 +2883,9 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
         merged[sk_column] = _keys_kept(merged, sk_column, [*primary_key, effective_from], sk_strategy, len(existing))
 
     # ── Version number injection ─────────────────────────────────
+    for _ts_col in (effective_from, effective_to):
+        merged[_ts_col] = _scd2_dates_as_stored(merged[_ts_col])
+
     version_column = scd2_cfg.get("version_column", "_version")
     if version_column:
         merged = merged.sort_values(primary_key + [effective_from])
@@ -2910,6 +2949,49 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
             merged[_ts_col] = _col.map(lambda v: v.isoformat() if isinstance(v, pd.Timestamp) else v)
 
     return merged
+
+
+@contextmanager
+def _spark_partition_overwrite(spark, window_only: bool):
+    """Dynamic partition overwrite for one write, then the session's own setting again. Left on, a
+    later full overwrite in the same session kept partitions it should have replaced."""
+    key = "spark.sql.sources.partitionOverwriteMode"
+    if not window_only:
+        yield
+        return
+    before = spark.conf.get(key, None)
+    spark.conf.set(key, "dynamic")
+    try:
+        yield
+    finally:
+        spark.conf.unset(key) if before is None else spark.conf.set(key, before)
+
+
+def _partitions_held(arrow_data, partition_by: List[str]) -> str:
+    """A delta-rs predicate for exactly the partitions ``arrow_data`` has rows for."""
+    from datetime import date, datetime
+
+    def match(column: str, value: Any) -> str:
+        name = '"' + column.replace('"', '""') + '"'
+        if value is None:
+            return f"{name} IS NULL"
+        if isinstance(value, bool):
+            return f"{name} = {str(value).lower()}"
+        if isinstance(value, datetime):
+            return f"{name} = arrow_cast('{value.isoformat()}', '{_ts_type(column)}')"
+        if isinstance(value, date):
+            return f"{name} = DATE '{value.isoformat()}'"
+        if isinstance(value, (int, float)):
+            return f"{name} = {value}"
+        text = str(value).replace("'", "''")
+        return f"{name} = '{text}'"
+
+    def _ts_type(column: str) -> str:
+        zone = getattr(arrow_data.schema.field(column).type, "tz", None)
+        return f'Timestamp(Microsecond, Some("{zone}"))' if zone else "Timestamp(Microsecond, None)"
+
+    held = arrow_data.select(partition_by).group_by(partition_by).aggregate([]).to_pylist()
+    return " OR ".join("(" + " AND ".join(match(c, row[c]) for c in partition_by) + ")" for row in held)
 
 
 def _date_partition_columns(contract, partition_by: List[str]) -> frozenset:
@@ -3182,35 +3264,17 @@ def _spark_merge_dataframe(  # pragma: no cover
         is_hard_delete = bool(cdc_op_field and cdc_delete_values and not soft_delete_col)
 
         if is_soft_delete and cdc_op_field in incoming_df.columns:
-            delete_cond = F.col(cdc_op_field).isin(cdc_delete_values)
-
-            if soft_delete_col not in incoming_df.columns:
-                incoming_df = incoming_df.withColumn(soft_delete_col, F.lit(None).cast("boolean"))
-            incoming_df = incoming_df.withColumn(
-                soft_delete_col, F.when(delete_cond, F.lit(soft_delete_val)).otherwise(F.col(soft_delete_col))
+            # A live row is flagged False, never empty: `WHERE NOT deleted` skips an empty flag.
+            incoming_df = _seed_soft_delete_columns_spark(
+                incoming_df,
+                soft_delete_col,
+                soft_delete_time_col,
+                soft_delete_reason_col,
+                cdc_op_field,
+                cdc_delete_values,
+                soft_delete_val,
+                cdc_timestamp_field,
             )
-
-            if soft_delete_time_col:
-                if soft_delete_time_col not in incoming_df.columns:
-                    incoming_df = incoming_df.withColumn(soft_delete_time_col, F.lit(None).cast("string"))
-                now_str = F.current_timestamp().cast("string")
-                source_time_col = cdc_timestamp_field if cdc_timestamp_field else soft_delete_time_col
-                incoming_df = incoming_df.withColumn(
-                    soft_delete_time_col,
-                    F.when(delete_cond, F.coalesce(F.col(source_time_col), now_str)).otherwise(
-                        F.col(soft_delete_time_col)
-                    ),
-                )
-
-            if soft_delete_reason_col:
-                if soft_delete_reason_col not in incoming_df.columns:
-                    incoming_df = incoming_df.withColumn(soft_delete_reason_col, F.lit(None).cast("string"))
-                incoming_df = incoming_df.withColumn(
-                    soft_delete_reason_col,
-                    F.when(
-                        delete_cond, F.coalesce(F.col(soft_delete_reason_col), F.lit("cdc_delete_signal"))
-                    ).otherwise(F.col(soft_delete_reason_col)),
-                )
 
         # SCD1 SURROGATE KEY on the INCOMING rows, before either Delta path. The key was only
         # computed by the DataFrame fallback below, which Databricks never reaches: the first
@@ -4239,6 +4303,11 @@ def _materialize_spark_dataframe(  # pragma: no cover
     Returns:
         Metadata about the write.
     """
+    if type(df).__module__.startswith("pyspark") and not df.columns:
+        # A run that found nothing new hands over a frame with no columns. Writing it to a
+        # partitioned table failed ("Partition column not found in schema []").
+        logger.info(f"Nothing new to write to {target}")
+        return {"target": str(target), "rows_written": 0, "format": output_format}
     mat = contract.materialization
     strategy = (mat.strategy or "append").lower()
     partition_by = list(mat.partition_by or [])
@@ -4428,19 +4497,14 @@ def _materialize_spark_dataframe(  # pragma: no cover
                 logger.info(f"Added {len(_new)} column(s) to Iceberg table {_ice_name}: {_cols}")
 
     mode = "append" if strategy == "append" else "overwrite"
-    if (
-        strategy == "append"
-        and is_reprocess
-        and reprocess_policy
-        in [
-            "overwrite_partition",
-            "overwrite_partition_safe",
-        ]
-    ):
-        try:
-            spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
-        except Exception as exc:
-            logger.warning(f"Could not set partitionOverwriteMode to dynamic: {exc}")
+    # A reprocess replaces only the partitions it has rows for; every other one stays.
+    window_only = bool(
+        is_reprocess
+        and partition_by
+        and strategy in ("append", "overwrite")
+        and reprocess_policy in ("overwrite_partition", "overwrite_partition_safe")
+    )
+    if window_only:
         mode = "overwrite"
 
     if target_str.startswith("table:"):
@@ -4456,7 +4520,8 @@ def _materialize_spark_dataframe(  # pragma: no cover
         if mode == "append" and output_format != "iceberg" and not spark.catalog.tableExists(table_name):
             logger.info(f"Initialize `{table_name}` (overwrite mode)")
             mode = "overwrite"
-        _spark_save_as_table(writer, table_name, mode, location)
+        with _spark_partition_overwrite(spark, window_only):
+            _spark_save_as_table(writer, table_name, mode, location)
         _spark_apply_table_metadata(spark, table_name, contract)
         if incremental_metadata and incremental_metadata.get("strategy") == "delta_version":
             tv = incremental_metadata.get("to_version")
@@ -4469,7 +4534,8 @@ def _materialize_spark_dataframe(  # pragma: no cover
             "format": output_format,
         }
 
-    writer.mode(mode).save(target_str)
+    with _spark_partition_overwrite(spark, window_only):
+        writer.mode(mode).save(target_str)
     _spark_cluster_path_table(spark, target_str, output_format, contract)
     logger.info(f"Materialized Spark dataframe to {target_str} ({output_format})")
     return {"target": target_str, "rows_written": df.count(), "format": output_format}
@@ -5368,14 +5434,23 @@ def _configure_ducklake_cloud(con, *paths) -> None:
             schemes.add("azure")
     if not schemes:
         return
+    from lakelogic.engines.duckdb_version import load_extension
+
     if schemes & {"s3", "gcs"}:
-        con.execute("INSTALL httpfs; LOAD httpfs;")
+        load_extension(con, "httpfs")
+    if "s3" in schemes:
+        load_extension(con, "aws")  # the credential chain below lives here
     if "azure" in schemes:
-        con.execute("INSTALL azure; LOAD azure;")
+        load_extension(con, "azure")
     try:
         if "s3" in schemes:
             region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or ""
             reg = f", REGION '{region}'" if region else ""
+            # S3-compatible storage inside a company network (MinIO, Ceph…): the AWS SDK's own variable.
+            endpoint = os.getenv("AWS_ENDPOINT_URL_S3") or os.getenv("AWS_ENDPOINT_URL") or ""
+            if endpoint:
+                scheme, _, host = endpoint.rstrip("/").rpartition("://")
+                reg += f", ENDPOINT '{host}', URL_STYLE 'path', USE_SSL {'false' if scheme == 'http' else 'true'}"
             con.execute(f"CREATE OR REPLACE SECRET _ll_s3 (TYPE S3, PROVIDER credential_chain{reg})")
         if "gcs" in schemes:
             key = os.getenv("GCS_KEY_ID") or os.getenv("GOOGLE_HMAC_KEY_ID")
@@ -5468,9 +5543,11 @@ def _write_ducklake_via_catalog(df, table_identifier: str, contract, mat, strate
     #    "workspace mode".) Requires the motherduck_token env var.
     #  * Local — attach a file-backed DuckLake catalog + local/S3 data path.
     _motherduck = str(meta_path).startswith("md:") or (metadata.get("ducklake_backend") or "").lower() == "motherduck"
+    from lakelogic.engines.duckdb_version import load_extension
+
     con = duckdb.connect("md:") if _motherduck else duckdb.connect()
     try:
-        con.execute("INSTALL ducklake; LOAD ducklake;")
+        load_extension(con, "ducklake")
         if _motherduck:
             con.execute(f'CREATE DATABASE IF NOT EXISTS "{catalog}" (TYPE DUCKLAKE)')
         else:
@@ -5599,6 +5676,7 @@ def _materialize_primary(
     mat = contract.materialization
     resolved_target, resolved_format = _resolve_target(contract, target_path)
     _delta_schema_mode = None
+    _follow_contract = False  # a full rebuild with no schema policy takes the contract's columns
     if contract:
         _srv = contract.effective_server() if hasattr(contract, "effective_server") else None
         _evo = None
@@ -5612,7 +5690,12 @@ def _materialize_primary(
             if isinstance(_schema_policy, dict):
                 _evo = _schema_policy.get("evolution")
             if _evo is None:
-                _evo = _layer_defaults.get("schema_evolution", "strict")
+                _evo = _layer_defaults.get("schema_evolution")
+        _follow_contract = _evo is None and str(getattr(mat, "strategy", "") or "").lower() == "overwrite"
+        if _follow_contract:
+            # Every row is replaced, so the table takes the contract's columns. With no policy
+            # declared, a column added to the contract stopped the load for good (2026-12-25).
+            _evo = "merge" if is_reprocess else "overwrite"
         _evo = _evo or "strict"
         if _evo in ("append", "merge", "compatible", "allow"):
             _delta_schema_mode = "merge"
@@ -6212,6 +6295,27 @@ def _materialize_primary(
                     arrow_data = _scd1_seeded_arrow(pdf, primary_key, _scd1_config(mat), contract)
                     rows_written = len(arrow_data)
                 else:
+                    if getattr(mat, "soft_delete_column", None):
+                        # The flag exists from the first load, as on Spark and on a partitioned
+                        # table: it appeared only with the first delete, so a query on it failed.
+                        _src_cfg = getattr(contract, "source", None)
+                        _seeded = _seed_soft_delete_columns_pandas(
+                            _arrow_to_pandas_exact(arrow_data),
+                            mat.soft_delete_column,
+                            getattr(mat, "soft_delete_time_column", None),
+                            getattr(mat, "soft_delete_reason_column", None),
+                            getattr(_src_cfg, "cdc_op_field", None),
+                            getattr(_src_cfg, "cdc_delete_values", None),
+                            getattr(mat, "soft_delete_value", True),
+                            getattr(_src_cfg, "cdc_timestamp_field", None),
+                        )
+                        _types = arrow_data.schema
+                        arrow_data = _sanitize_arrow_nulls(pa.Table.from_pandas(_seeded, preserve_index=False))
+                        arrow_data = _coerce_declared_temporal(arrow_data, contract).cast(
+                            pa.schema(
+                                [_types.field(f.name) if f.name in _types.names else f for f in arrow_data.schema]
+                            )
+                        )
                     # The dedup guard applies to the first merge too: the later-run branch
                     # dropped repeated keys, the seeding write kept them.
                     if bool(getattr(mat, "merge_dedup_guard", False)):
@@ -6270,6 +6374,15 @@ def _materialize_primary(
             except Exception as _pre_err:
                 logger.debug(f"Could not read pre-write row count: {_pre_err}")
 
+        if table_exists and _follow_contract:
+            from deltalake import DeltaTable as _DT_now
+
+            _now = _DT_now(
+                target_str, storage_options=_build_storage_options() if _is_remote_path(target_str) else None
+            )
+            if set(arrow_data.schema.names) == {f.name for f in _now.schema().fields}:
+                _delta_schema_mode = None  # same columns: rewriting the shape loses the descriptions
+
         # Build storage_options for cloud targets
         _write_opts = _build_storage_options() if _is_remote_path(target_str) else None
         _write_kwargs = {
@@ -6279,6 +6392,18 @@ def _materialize_primary(
         }
         if _write_opts:
             _write_kwargs["storage_options"] = _write_opts
+        if (
+            is_reprocess
+            and strategy in ("append", "overwrite")
+            and table_exists
+            and delta_partition_by
+            and len(arrow_data)
+            and reprocess_policy in ("overwrite_partition", "overwrite_partition_safe")
+        ):
+            # Replace the partitions this batch holds, as Spark's dynamic overwrite does. An append
+            # doubled a reprocessed day; an overwrite deleted every other day.
+            delta_mode = _write_kwargs["mode"] = "overwrite"
+            _write_kwargs["predicate"] = _partitions_held(arrow_data, delta_partition_by)
 
         try:
             _safe_write_deltalake(

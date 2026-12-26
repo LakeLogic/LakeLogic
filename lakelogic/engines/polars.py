@@ -12,7 +12,13 @@ from lakelogic.core.pattern_sql import for_duckdb
 from lakelogic.engines.duckdb_sql import duckdb_candidates, reads_a_list_by_position, unescape_spark_literals
 from lakelogic.engines.polars_sql import SQLContext
 from lakelogic.engines.polars_version import KEEP_EMPTY
-from lakelogic.engines.base import EngineAdapter, TransformationFailed, struct_drift_errors, null_means_no_rows
+from lakelogic.engines.base import (
+    EngineAdapter,
+    TransformationFailed,
+    struct_drift_errors,
+    dataset_rule_verdict,
+    null_means_no_rows,
+)
 from lakelogic.core.models import runtime_category
 from lakelogic.core.plain_values import plain_text
 from ..core import types as _types
@@ -430,12 +436,10 @@ class PolarsAdapter(EngineAdapter):
                     if not path.exists():
                         continue
                     if path.is_dir() and (path / "_delta_log").exists():
-                        col_clause = ", ".join(link.columns) if link.columns else "*"
-                        link_sql = (
-                            f"CREATE OR REPLACE VIEW {link.name} AS"
-                            f" SELECT {col_clause} FROM read_parquet('{path.as_posix()}/**/*.parquet')"
-                        )
-                        con.execute(link_sql)
+                        # Its folder also holds the files a later write replaced, so reading every
+                        # parquet file brought old rows back. The Polars context already holds the
+                        # table's current rows and is registered below.
+                        continue
                     elif path.suffix.lower() == ".parquet":
                         col_clause = ", ".join(link.columns) if link.columns else "*"
                         link_sql = (
@@ -1430,19 +1434,9 @@ class PolarsAdapter(EngineAdapter):
                 res = ctx.execute(sql).collect()
                 val = res.row(0)[0]
 
-                passed = True
-                expected = ""
-                if val is None:
-                    passed = null_means_no_rows(sql, lambda q: ctx.execute(q).collect().row(0)[0])
-                elif rule.must_be_between:
-                    passed = rule.must_be_between[0] <= val <= rule.must_be_between[1]
-                    expected = f"(expected {rule.must_be_between[0]} to {rule.must_be_between[1]})"
-                elif rule.must_be_less_than is not None:
-                    passed = val < rule.must_be_less_than
-                    expected = f"(expected < {rule.must_be_less_than})"
-                elif rule.must_be_greater_than is not None:
-                    passed = val > rule.must_be_greater_than
-                    expected = f"(expected > {rule.must_be_greater_than})"
+                passed, expected = dataset_rule_verdict(
+                    rule, val, lambda: null_means_no_rows(sql, lambda q: ctx.execute(q).collect().row(0)[0])
+                )
 
                 status = "PASS" if passed else "FAIL"
                 logger.info(f"Quality Check: {rule.name} | Result: {val} {expected} | Status: {status}")
@@ -1588,6 +1582,14 @@ class PolarsAdapter(EngineAdapter):
                     existing = set(current_lf.collect_schema().names())
                 except Exception as e:
                     raise TransformationFailed(f"Pre-Transform [Pivot] failed: {e}") from e
+                continue
+
+            if getattr(trans, "rollup", None) and trans_phase == "pre":
+                try:
+                    current_lf = self._rolled_up(current_lf, trans.rollup, self.contract.dataset or "source")
+                except Exception as e:
+                    raise TransformationFailed(f"Pre-Transform [Rollup] failed: {e}") from e
+                existing = set(current_lf.collect_schema().names())
                 continue
 
             if trans.unpivot and trans_phase == "pre":
@@ -1784,6 +1786,19 @@ class PolarsAdapter(EngineAdapter):
                     )
         return current_lf
 
+    def _rolled_up(self, lf: pl.LazyFrame, cfg: Any, table: str) -> pl.LazyFrame:
+        """One ``rollup`` step, in either phase. ``phase: pre`` used to be skipped without a word."""
+        # Blank out the upstream lineage columns when the source does not carry them, so the
+        # generated SQL does not name columns that are not there.
+        columns = set(lf.collect_schema().names())
+        run_id = getattr(cfg, "upstream_run_id_column", None)
+        if run_id and columns and run_id not in columns:
+            logger.debug(f"rollup: source has no '{run_id}' column, so upstream run ids are not collected.")
+            cfg = cfg.model_copy(update={"upstream_run_id_column": None, "upstream_run_ids_column": None})
+        sql = self._build_rollup_sql(cfg, source_table=table)
+        logger.debug(f"Transform [Rollup]: {sql}")
+        return self._apply_sql_transformation(lf, sql)
+
     def _apply_post_transformations(self, lf: pl.LazyFrame, ctx: SQLContext) -> pl.LazyFrame:
         """
         Apply derive, lookup, and any remaining transforms.
@@ -1823,21 +1838,7 @@ class PolarsAdapter(EngineAdapter):
                 current_lf = self._apply_sql_transformation(current_lf, sql)
                 continue
             if trans.rollup and trans_phase != "pre":
-                # Defensive: blank out upstream lineage cols on the rollup config
-                # if the source doesn't carry them, so the generated SQL doesn't
-                # reference non-existent columns. Cheaper than runtime SQL repair.
-                try:
-                    source_cols = set(current_lf.collect_schema().names())
-                except Exception:
-                    source_cols = set()
-                uid = getattr(trans.rollup, "upstream_run_id_column", None)
-                if uid and source_cols and uid not in source_cols:
-                    logger.debug(f"rollup: source has no '{uid}' column — skipping upstream-run-id aggregation.")
-                    trans.rollup.upstream_run_id_column = None
-                    trans.rollup.upstream_run_ids_column = None
-                rollup_sql = self._build_rollup_sql(trans.rollup, source_table=tbl_name)
-                logger.debug(f"Post-Transform [Rollup]: {rollup_sql}")
-                current_lf = self._apply_sql_transformation(current_lf, rollup_sql)
+                current_lf = self._rolled_up(current_lf, trans.rollup, tbl_name)
                 continue
 
             if trans.pivot and trans_phase != "pre":
@@ -2092,10 +2093,13 @@ class PolarsAdapter(EngineAdapter):
                 if trans.lookup.field in existing_cols:
                     current_lf = current_lf.drop(trans.lookup.field)
                     ctx.register(tbl_name, current_lf)
+                _value = f"ref.{trans.lookup.value}"
+                if getattr(trans.lookup, "default_value", None) is not None:
+                    _value = f"COALESCE({_value}, {self._format_literal(trans.lookup.default_value)})"
                 query = f"""
                 SELECT
                     src.*,
-                    ref.{trans.lookup.value} AS {trans.lookup.field}
+                    {_value} AS {trans.lookup.field}
                 FROM {tbl_name} src
                 LEFT JOIN {trans.lookup.reference} ref ON src.{trans.lookup.on} = ref.{trans.lookup.key}
                 """

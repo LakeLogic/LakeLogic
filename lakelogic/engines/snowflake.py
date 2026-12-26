@@ -11,7 +11,7 @@ from loguru import logger
 from lakelogic.core.markers import CARRIED_MARKERS
 from lakelogic.core.models import runtime_category
 from lakelogic.core.plain_values import plain_text
-from lakelogic.engines.base import EngineAdapter, null_means_no_rows
+from lakelogic.engines.base import EngineAdapter, dataset_rule_verdict, null_means_no_rows
 from ..core import types as _types
 
 _ENV_PATTERN = re.compile(r"^\${ENV:([A-Z0-9_]+)}$")
@@ -517,7 +517,8 @@ class SnowflakeAdapter(EngineAdapter):
                 f"FROM {target} t GROUP BY {', '.join(f't.{chr(34)}{k}{chr(34)}' for k in keys)}"
             )
             on_p = " AND ".join(f'p."{k}" = s."{k}"' for k in keys)
-            ef_expr = f"IFF(p.n IS NULL, {lit_ts(from_default)}, {change})"
+            # An explicit null default means a new key starts on its own change date.
+            ef_expr = change if from_default is None else f"IFF(p.n IS NULL, {lit_ts(from_default)}, {change})"
             out_cols = cols + [ef, et, cf]
             out_vals = [f's."{c}"' for c in cols] + [ef_expr, lit_ts(to_default), "TRUE"]
             if ver:
@@ -1307,21 +1308,13 @@ class SnowflakeAdapter(EngineAdapter):
                 cursor.execute(_rule_sql)
                 val = cursor.fetchone()[0] if cursor.rowcount != 0 else None
 
-                passed = True
-                expected = ""
-                if val is None:
-                    passed = null_means_no_rows(
+                passed, expected = dataset_rule_verdict(
+                    rule,
+                    val,
+                    lambda: null_means_no_rows(
                         _rule_sql, lambda q: (cursor.execute(q), cursor.fetchone()[0])[1], dialect="snowflake"
-                    )
-                elif rule.must_be_between:
-                    passed = rule.must_be_between[0] <= val <= rule.must_be_between[1]
-                    expected = f"(expected {rule.must_be_between[0]} to {rule.must_be_between[1]})"
-                elif rule.must_be_less_than is not None:
-                    passed = val < rule.must_be_less_than
-                    expected = f"(expected < {rule.must_be_less_than})"
-                elif rule.must_be_greater_than is not None:
-                    passed = val > rule.must_be_greater_than
-                    expected = f"(expected > {rule.must_be_greater_than})"
+                    ),
+                )
 
                 self.dataset_rule_results.append(
                     {

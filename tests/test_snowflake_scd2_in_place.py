@@ -77,7 +77,7 @@ def _adapter():
     )
 
 
-def _load(conn, rows, now=NOW):
+def _load(conn, rows, now=NOW, **cfg):
     conn.con.execute("CREATE OR REPLACE TABLE SRC (CUSTOMER_ID VARCHAR, CREDIT_LIMIT DOUBLE, IS_ACTIVE BOOLEAN)")
     conn.con.executemany("INSERT INTO SRC VALUES (?, ?, ?)", rows)
     return _adapter().write_in_place(
@@ -87,7 +87,7 @@ def _load(conn, rows, now=NOW):
         "scd2",
         merge_keys=["customer_id"],
         columns=COLS,
-        scd2={**CFG, "default_effective_from": now},
+        scd2={**CFG, "default_effective_from": now, **cfg},
     )
 
 
@@ -113,6 +113,12 @@ def test_second_load_closes_the_changed_row_and_inserts_version_two():
     c004 = [r for r in rows if r[0] == "C004"]
     assert [(r[2], r[3]) for r in c004] == [(True, 1)]  # re-sent unchanged: no new version
     assert [(r[2], r[3]) for r in rows if r[0] == "C011"] == [(True, 1)]
+
+
+def test_a_null_start_default_starts_a_new_key_on_its_change_date():
+    conn = _DuckConn()
+    _load(conn, [("C003", 500.0, False)], start_date_default=None)
+    assert _dim(conn)[0][4].startswith(NOW)
 
 
 def test_rerunning_the_same_batch_writes_nothing():

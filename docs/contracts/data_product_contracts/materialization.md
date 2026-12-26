@@ -135,7 +135,13 @@ data, with snapshots and time travel. It runs on plain DuckDB — no cloud servi
   `DUCKLAKE_METADATA` / `DUCKLAKE_DATA_PATH` environment variables. Without either, a local catalog
   under `./lakehouse/` is used.
 - **MotherDuck:** a metadata path starting `md:` writes a native DuckLake database in MotherDuck.
-- **Cloud storage:** data paths on `s3://`, `gs://` or `abfss://` are supported.
+- **Cloud storage:** data paths on `s3://`, `gs://` or `abfss://` are supported. For S3-compatible
+  storage in your own network, set `AWS_ENDPOINT_URL`.
+- **No internet, or downloads are blocked:** DuckDB downloads its DuckLake extension on first use, and
+  nothing else can write DuckLake. On a machine with internet, the same operating system and the same
+  DuckDB version, set `LAKELOGIC_DUCKDB_EXTENSION_DIR` to an empty folder and run the contract once.
+  Copy that folder over and set the same variable there. `LAKELOGIC_DUCKDB_EXTENSION_REPOSITORY`
+  downloads from an internal mirror instead. If a security policy blocks the files, IT must allow them.
 - **Strategies:** `overwrite` replaces the table; `merge` and `scd2` work as on every other
   target — `scd2` keeps history rows (1.84+; earlier versions wrote it like `merge`); anything
   else appends. Each merge or scd2 write is one transaction, so one DuckLake snapshot.

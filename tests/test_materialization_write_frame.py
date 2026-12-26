@@ -249,36 +249,10 @@ class TestWriteFrameParquetFallbacks:
 
 
 class TestWriteFrameIceberg:
-    def test_iceberg_via_duckdb_relation(self, tmp_path):
-        import duckdb as real_duckdb
-
-        con = real_duckdb.connect()
-
-        class FakeRelation:
-            def __init__(self):
-                self.connection = con
-
-            def sql_query(self):
-                return "SELECT 1 AS x"
-
-        # The iceberg branch in _write_frame attempts to INSTALL/LOAD the iceberg
-        # extension. On many CI runners that succeeds but COPY ... TO 'path' (FORMAT ICEBERG)
-        # fails because Iceberg writes need extra setup. We assert that the call path
-        # raised the wrapped ValueError, which still exercises the iceberg branch code.
-        try:
-            mat._write_frame(FakeRelation(), tmp_path / "ice", "iceberg")
-        except ValueError as exc:
-            assert "Iceberg materialization" in str(exc)
-        finally:
-            con.close()
-
-    def test_iceberg_standalone_path(self, tmp_path):
-        # DataFrame without .connection/.sql_query — exercises the standalone duckdb branch.
-        df = pl.DataFrame({"x": [1]})
-        try:
-            mat._write_frame(df, tmp_path / "ice", "iceberg")
-        except ValueError as exc:
-            assert "Iceberg materialization" in str(exc)
+    def test_a_folder_path_is_refused_and_nothing_is_written(self, tmp_path):
+        with pytest.raises(mat.IcebergNeedsCatalog, match="through a catalog"):
+            mat._write_frame(pl.DataFrame({"x": [1]}), tmp_path / "ice", "iceberg")
+        assert not (tmp_path / "ice").exists()
 
 
 # ──────────────────────────────────────────────────────────────────────────────

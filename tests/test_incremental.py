@@ -345,7 +345,7 @@ def test_date_range_lookback_contract_and_source_config_dispatch(monkeypatch, tm
         "2024-03-01", date(2024, 3, 5), partition_filters={"region": "south"}
     )
     assert date_range.from_dt == datetime(2024, 3, 1)
-    assert date_range.to_dt == datetime(2024, 3, 5)
+    assert date_range.to_dt == datetime(2024, 3, 5, 23, 59, 59, 999999)  # the whole day
 
     contract_path = tmp_path / "contract.yaml"
     contract_path.write_text(

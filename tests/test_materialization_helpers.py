@@ -250,20 +250,9 @@ def test_write_frame_delta_duckdb_and_iceberg_branches(monkeypatch, tmp_path):
         if isinstance(item, str)
     )
 
-    iceberg_calls = []
-
-    class FakeIcebergConnection(FakeDuckConnection):
-        def execute(self, stmt):
-            iceberg_calls.append(stmt)
-            return self
-
-        def register(self, name, frame):
-            iceberg_calls.append((name, list(frame.columns)))
-
-    monkeypatch.setitem(sys.modules, "duckdb", types.SimpleNamespace(connect=lambda: FakeIcebergConnection()))
-    mat._write_frame(pdf, tmp_path / "table_path", "iceberg")
-    assert "INSTALL iceberg; LOAD iceberg;" in iceberg_calls
-    assert any("COPY incoming_df TO" in item for item in iceberg_calls if isinstance(item, str))
+    # Iceberg is written through a catalog, never to a path.
+    with pytest.raises(mat.IcebergNeedsCatalog):
+        mat._write_frame(pdf, tmp_path / "table_path", "iceberg")
 
 
 def test_write_frame_parquet_falls_back_to_duckdb(monkeypatch, tmp_path):
@@ -481,7 +470,11 @@ def test_materialize_spark_dataframe_merge_scd2_and_table_writes(monkeypatch, tm
 
     class FakeSpark:
         def __init__(self):
-            self.conf = types.SimpleNamespace(set=lambda key, value: config_calls.append((key, value)))
+            self.conf = types.SimpleNamespace(
+                get=lambda key, default=None: default,
+                set=lambda key, value: config_calls.append((key, value)),
+                unset=lambda key: config_calls.append(("unset", key)),
+            )
             self.table_calls = []
 
         def table(self, name):
@@ -589,7 +582,11 @@ def test_materialize_spark_dataframe_merge_scd2_and_table_writes(monkeypatch, tm
     assert append_df.write.partitioned == [("event_date",)]
     assert ("mergeSchema", "true") in append_df.write.options
     assert save_table_calls[0] == ("catalog.schema.append_orders", "overwrite", None)
-    assert config_calls == [("spark.sql.sources.partitionOverwriteMode", "dynamic")]
+    # Set for this one write only: left on, a later full overwrite kept old partitions.
+    assert config_calls == [
+        ("spark.sql.sources.partitionOverwriteMode", "dynamic"),
+        ("unset", "spark.sql.sources.partitionOverwriteMode"),
+    ]
 
     path_df = types.SimpleNamespace(sparkSession=FakeSpark(), write=FakeWriter(), columns=["id"], count=lambda: 1)
     path_result = mat._materialize_spark_dataframe(

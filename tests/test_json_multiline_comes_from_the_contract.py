@@ -112,3 +112,24 @@ def test_the_cost_of_getting_it_wrong_is_written_down():
 def test_the_sniff_explains_itself():
     doc = inspect.getdoc(DataProcessor._json_is_one_value_per_file) or ""
     assert "OLC-S-003" in doc, "point at the conformance case that reproduces it"
+
+
+@pytest.mark.parametrize("text, one_per_file", [('{"a": 1}\n{"a": 2}\n', False), ('[{"a": 1}, {"a": 2}]', True)])
+@pytest.mark.parametrize("slash", ["", "/"])
+def test_a_folder_is_judged_by_its_first_file(tmp_path, text, one_per_file, slash):
+    """A full load names the FOLDER. Opening that failed, so the sniff fell back to one value per
+    file and Fabric kept one customer of six, reporting success (2026-12-25)."""
+    from lakelogic.core.processor import DataProcessor
+
+    folder = tmp_path / "customers" / "y_2026"
+    folder.mkdir(parents=True)
+    (folder / "_SUCCESS.json").write_text("[", encoding="utf-8")
+    (folder / "customers.json").write_text(text, encoding="utf-8")
+    contract = {
+        "version": "1.0.0",
+        "info": {"title": "c", "version": "1.0.0"},
+        "source": {"type": "landing", "path": str(tmp_path / "customers"), "format": "json"},
+        "model": {"fields": [{"name": "a", "type": "long"}]},
+    }
+    proc = DataProcessor(contract=contract, engine="polars")
+    assert proc._json_is_one_value_per_file(None, str(tmp_path / "customers") + slash) is one_per_file
