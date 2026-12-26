@@ -2343,20 +2343,15 @@ def _parse_duration_seconds(value: Any) -> Optional[float]:
         return None
     if isinstance(value, (int, float)):
         return float(value) * 3600.0  # treat raw numbers as hours
-    s = str(value).strip().lower()
-    if s.endswith("h"):
-        return float(s[:-1]) * 3600.0
-    if s.endswith("m"):
-        return float(s[:-1]) * 60.0
-    if s.endswith("s"):
-        return float(s[:-1])
-    if s.endswith("d"):
-        return float(s[:-1]) * 86400.0
-    # Fallback: treat as hours
-    try:
-        return float(s) * 3600.0
-    except ValueError:
+    # "24h", "90 minutes", "2 days"; a bare number is hours. "24 hours" raised until 2026-12-26.
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([a-z]*)", str(value).strip().lower())
+    if not match:
         return None
+    unit = match.group(2)
+    seconds = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0, "w": 604800.0, "": 3600.0}
+    names = {"sec": "s", "second": "s", "min": "m", "minute": "m", "hr": "h", "hour": "h", "day": "d", "week": "w"}
+    unit = names.get(unit.rstrip("s") or unit, unit)
+    return float(match.group(1)) * seconds[unit] if unit in seconds else None
 
 
 def _coerce_datetime(value: Any) -> Optional[datetime.datetime]:
@@ -2441,7 +2436,11 @@ def _compute_freshness(good_df: Any, freshness_obj: Any, engine_name: str) -> Di
     )
 
     if not field:
-        return {}
+        if not freshness_obj:
+            return {}
+        # Said, not skipped: a freshness target with no column to measure was reported as nothing.
+        limit = threshold if threshold is not None else freshness_obj
+        return {"threshold": str(limit), "passed": None, "reason": "not measured: name the timestamp column in `field`"}
 
     max_ts = _get_max_timestamp(good_df, field, engine_name)
     threshold_secs = _parse_duration_seconds(threshold)
@@ -2545,6 +2544,20 @@ def _merge_slo_config(system_slo: Optional[Dict[str, Any]], contract_slo: Any) -
     return merged
 
 
+def _compute_row_count(counts: Dict[str, Optional[int]], cfg: Any) -> Dict[str, Any]:
+    """This run's row count against ``service_levels.row_count``. The limits are inclusive."""
+    if not isinstance(cfg, dict) or (cfg.get("min_rows") is None and cfg.get("max_rows") is None):
+        return {}
+    field = str(cfg.get("check_field") or "counts_good")
+    value = (counts or {}).get(field[len("counts_") :] if field.startswith("counts_") else field)
+    result: Dict[str, Any] = {"field": field, "min_rows": cfg.get("min_rows"), "max_rows": cfg.get("max_rows")}
+    if value is None:
+        return {**result, "passed": None, "reason": "not measured: this run did not count those rows"}
+    low, high = result["min_rows"], result["max_rows"]
+    passed = (low is None or value >= low) and (high is None or value <= high)
+    return {**result, "rows": int(value), "passed": passed}
+
+
 def compute_slos(
     contract: Any,
     good_df: Any,
@@ -2591,5 +2604,10 @@ def compute_slos(
     availability = slo_cfg.get("availability")
     if availability:
         result["availability"] = _compute_availability(good_df, counts, availability, engine_name)
+
+    # Declared and never checked until 2026-12-26.
+    row_count = _compute_row_count(counts, slo_cfg.get("row_count"))
+    if row_count:
+        result["row_count"] = row_count
 
     return result
