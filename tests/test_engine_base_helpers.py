@@ -215,7 +215,7 @@ def test_expand_dataset_rules_and_transpile_helpers(monkeypatch):
     assert unique.must_be_less_than == 1
 
     null_ratio = adapter._expand_dataset_rule(DatasetRuleNullRatio(null_ratio={"field": "email", "max": 25}))
-    assert null_ratio.must_be_less_than == 0.25
+    assert null_ratio.must_be_between == [0, 0.25]
     assert "NULLIF(COUNT(*), 0)" in null_ratio.sql
 
     row_count_between = adapter._expand_dataset_rule(
@@ -224,10 +224,10 @@ def test_expand_dataset_rules_and_transpile_helpers(monkeypatch):
     assert row_count_between.must_be_between == [10, 20]
 
     min_only = adapter._expand_dataset_rule(DatasetRuleRowCountBetween(row_count_between={"min": 10}))
-    assert min_only.must_be_greater_than == 10
+    assert min_only.must_be_greater_than == 9  # "min: 10" passes with 10 rows
 
     max_only = adapter._expand_dataset_rule(DatasetRuleRowCountBetween(row_count_between={"max": 20}))
-    assert max_only.must_be_less_than == 20
+    assert max_only.must_be_less_than == 21
 
     passthrough = QualityRule(name="raw_dataset", sql="SELECT 1")
     assert adapter._expand_dataset_rule(passthrough) is passthrough

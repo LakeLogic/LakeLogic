@@ -238,6 +238,36 @@ def null_means_no_rows(sql: str, run, dialect: str = "duckdb") -> bool:
         return False
 
 
+def dataset_rule_verdict(rule: Any, val: Any, when_null: Any = lambda: False) -> Tuple[bool, str]:
+    """``(passed, expected)`` for a dataset rule's one value: the ONE reading, on every engine.
+
+    With bounds (``must_be_*``) the value must satisfy all of them. Without bounds the rule's
+    SQL must itself answer true or false (``SELECT SUM(paid) = SUM(due) FROM source``). A number
+    with no bound has nothing to be judged against, so it FAILS and says what is missing. Until
+    2026-12-26 every value without a bound passed, FALSE included.
+    ``when_null`` decides a NULL (see ``null_means_no_rows``)."""
+    if val is None:
+        return bool(when_null()), ""
+    between = getattr(rule, "must_be_between", None)
+    less = getattr(rule, "must_be_less_than", None)
+    greater = getattr(rule, "must_be_greater_than", None)
+    if not between and less is None and greater is None:
+        if type(val).__name__ in ("bool", "bool_"):
+            return bool(val), "(expected true)"
+        return False, "(no limit to judge it by: add must_be_less_than, must_be_greater_than or must_be_between)"
+    passed, expected = True, []
+    if between:
+        passed = passed and between[0] <= val <= between[1]
+        expected.append(f"{between[0]} to {between[1]}")
+    if less is not None:
+        passed = passed and val < less
+        expected.append(f"< {less}")
+    if greater is not None:
+        passed = passed and val > greater
+        expected.append(f"> {greater}")
+    return bool(passed), f"(expected {' and '.join(expected)})"
+
+
 def _spark_lenient_parsing(sql: str) -> str:
     """Keep Spark's parse semantics after transpiling a derive to DuckDB/Polars SQL.
 
@@ -1640,7 +1670,8 @@ class EngineAdapter(ABC):
                 category=cfg.get("category", "completeness"),
                 description=cfg.get("description"),
                 severity=cfg.get("severity", "high"),
-                must_be_less_than=threshold_val,
+                # Inclusive: "at most max". Strictly-less made ``max: 0`` impossible to pass.
+                must_be_between=[0, threshold_val],
             )
 
         if isinstance(spec, DatasetRuleRowCountBetween):
@@ -1660,9 +1691,9 @@ class EngineAdapter(ABC):
             if minimum is not None and maximum is not None:
                 rule.must_be_between = [minimum, maximum]
             elif minimum is not None:
-                rule.must_be_greater_than = minimum
+                rule.must_be_greater_than = minimum - 1  # inclusive, as when both are given
             elif maximum is not None:
-                rule.must_be_less_than = maximum
+                rule.must_be_less_than = maximum + 1
             return rule
 
         return None

@@ -79,7 +79,8 @@ def _on_table(sql: str, contract: Dict[str, Any], table: str) -> str:
     """A whole-table rule's SQL on the table being checked. A written rule says ``FROM repairs``, the
     contract's own name for its table; the checked one is ``catalog.schema.repairs``, or a folder's view."""
     sql = sql.replace(_TABLE, table)
-    for own in shared_definitions.own_names(contract):
+    # ``source`` is every contract's name for the rows being checked, as in a run.
+    for own in (*shared_definitions.own_names(contract), "source"):
         sql = re.sub(
             rf"\b(FROM|JOIN)(\s+)([`\"]?){re.escape(own)}\3(?![\w.`\"])",
             lambda m: m.group(1) + m.group(2) + table,
@@ -92,15 +93,15 @@ def _on_table(sql: str, contract: Dict[str, Any], table: str) -> str:
 def _bound_passed(rule: Any, value: Any) -> Optional[bool]:
     if value is None:
         return None
-    v = float(value)
-    if rule.must_be_less_than is not None:
-        return v < float(rule.must_be_less_than)
-    if rule.must_be_greater_than is not None:
-        return v > float(rule.must_be_greater_than)
-    if getattr(rule, "must_be_between", None) is not None:
-        lo, hi = rule.must_be_between
-        return float(lo) <= v <= float(hi)
-    return None
+    from lakelogic.engines.base import dataset_rule_verdict
+
+    if not isinstance(value, (bool, int, float)):
+        value = value.item() if hasattr(value, "item") else float(value)
+    if not isinstance(value, bool) and not any(
+        getattr(rule, k, None) is not None for k in ("must_be_less_than", "must_be_greater_than", "must_be_between")
+    ):
+        return None  # a number and no limit: nothing was judged
+    return dataset_rule_verdict(rule, value)[0]
 
 
 def _check_dataset_rules(
