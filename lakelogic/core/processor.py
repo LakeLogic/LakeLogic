@@ -110,17 +110,10 @@ def _quarantine_failing_groups(
         return None
     bad_keys: Dict[Tuple[Any, ...], List[str]] = {}
 
+    from lakelogic.engines.base import dataset_rule_verdict
+
     def _ok(rule: Any, val: Any) -> bool:
-        if val is None:
-            return False
-        if getattr(rule, "must_be_between", None):
-            lo, hi = rule.must_be_between
-            return lo <= val <= hi
-        if getattr(rule, "must_be_less_than", None) is not None:
-            return val < rule.must_be_less_than
-        if getattr(rule, "must_be_greater_than", None) is not None:
-            return val > rule.must_be_greater_than
-        return True
+        return dataset_rule_verdict(rule, val)[0]
 
     # One GROUP BY query per rule where the rule is a plain aggregate (the common case): one SQL
     # call per group cost 0.76 s for 1,000 symbols (2026-11-19). Rules it cannot rewrite safely
@@ -297,6 +290,92 @@ def _format_from_extension(path: str) -> Optional[str]:
         if p.endswith(ext):
             return fmt
     return None
+
+
+def _duckdb_with_extension(ext: str):
+    """A DuckDB connection with a database extension loaded, or None when it cannot load.
+
+    The caller then reads without DuckDB. Only the extension itself falls back: a wrong password
+    or a missing table still raises.
+    """
+    import duckdb
+
+    from lakelogic.engines.duckdb_version import ExtensionUnavailable, load_extension
+
+    con = duckdb.connect()
+    try:
+        load_extension(con, ext)
+        return con
+    except ExtensionUnavailable as e:
+        con.close()
+        logger.warning(f"This source is read without DuckDB's own reader. {e}")
+        return None
+
+
+def _same_file(path: Any) -> str:
+    """One spelling per file: Spark says ``file:///C:/in/a%20b.csv`` for ``C:\\in\\a b.csv``."""
+    from urllib.parse import unquote
+
+    text = str(path or "").replace("\\", "/")
+    if text.lower().startswith("file:"):
+        text = unquote(text[5:])
+    elif "://" in text:
+        return unquote(text)
+    text = "/" + text.lstrip("/")
+    return text.lower() if re.match(r"^/[A-Za-z]:/", text) else text
+
+
+def _read_database(query: str, uri: str):
+    """Run ``query`` in the database at ``uri``: with ConnectorX when installed, else its Python driver.
+
+    ConnectorX is in none of LakeLogic's extras, so ``pip install lakelogic[postgresql]`` could read
+    in batches (``fetch_size``) but failed every ordinary read (found 2026-12-25).
+    """
+    import polars as pl
+
+    if uri.lower().startswith("sqlite:"):
+        path = uri.split("://", 1)[1]
+        return _read_sqlite(query, path[1:] if path.startswith("/") else path)
+    try:
+        return pl.read_database_uri(query, uri)
+    except ImportError:
+        pass
+    try:
+        import sqlalchemy
+
+        engine = sqlalchemy.create_engine(_sqlalchemy_db_uri(uri))
+        try:
+            with engine.connect() as conn:
+                return pl.read_database(query, connection=conn, infer_schema_length=None)
+        finally:
+            engine.dispose()
+    except ImportError as e:
+        scheme = uri.split("://", 1)[0].split("+", 1)[0].lower()
+        extra = {
+            "postgres": "postgresql",
+            "postgresql": "postgresql",
+            "mysql": "mysql",
+            "mssql": "azuresql",
+            "sqlserver": "azuresql",
+        }.get(scheme, "sql")
+        raise ImportError(
+            f"Reading this database needs {getattr(e, 'name', None) or 'a driver'}, which is not installed. "
+            f'Run: pip install "lakelogic[{extra}]"'
+        ) from e
+
+
+def _read_sqlite(query: str, path: str):
+    """Run ``query`` in a SQLite file, opened read-only, with Python's own reader."""
+    import sqlite3
+    from pathlib import Path
+
+    import polars as pl
+
+    con = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        return pl.read_database(query, con, infer_schema_length=None)
+    finally:
+        con.close()
 
 
 def _sqlite_absolute(uri: Optional[str]) -> Optional[str]:
@@ -1809,6 +1888,16 @@ def _sqlalchemy_db_uri(uri: str) -> str:
 
     parts = urlsplit(uri)
     scheme = parts.scheme.lower()
+    # SQLAlchemy no longer knows `postgres`, and reads a bare `mysql` with a driver we do not install.
+    # Its default PostgreSQL driver is psycopg 3 from SQLAlchemy 2.1; our extras install psycopg2.
+    from importlib.util import find_spec
+
+    postgres = "postgresql+psycopg2" if find_spec("psycopg2") or not find_spec("psycopg") else "postgresql+psycopg"
+    renamed = {"postgres": postgres, "postgresql": postgres, "mysql": "mysql+pymysql", "mariadb": "mysql+pymysql"}.get(
+        scheme
+    )
+    if renamed:
+        return renamed + uri[len(parts.scheme) :]
     if scheme not in ("mssql", "mssql+pyodbc", "sqlserver"):
         return uri
     params = dict(parse_qsl(parts.query, keep_blank_values=True))
@@ -2366,6 +2455,7 @@ class DataProcessor:
 
         if isinstance(contract, dict):
             self._enforce_strict(contract)
+            self._contract_as_written = contract
             loaded = DataContract(**for_run(contract, contract.get("__file__")))
             # Anchor _base_path to the contract YAML's directory so packaging
             # artefacts referenced by relative path (external_logic.path,
@@ -2398,6 +2488,7 @@ class DataProcessor:
         if isinstance(contract, str) and ("\n" in contract or "version:" in contract):
             data = _load_yaml_no_on_bool(contract)
             self._enforce_strict(data)
+            self._contract_as_written = data
             contract_obj = DataContract(**for_run(data, None))
             loaded = self._apply_stage_overrides(contract_obj)
             loaded = self._apply_fact_governance(loaded)
@@ -2412,6 +2503,7 @@ class DataProcessor:
         with open(path, "r", encoding="utf-8") as f:
             data = _load_yaml_no_on_bool(f)
             self._enforce_strict(data)
+            self._contract_as_written = data
             contract_obj = DataContract(**for_run(data, path))
             try:
                 contract_obj._base_path = path.parent
@@ -2606,6 +2698,7 @@ class DataProcessor:
         Returns:
             ValidationResult object (unpacks to good_df, bad_df).
         """
+        self._refuse_ignored_settings()
         self._validation_started = True
         if source_path is None:
             # A DataFrame handed in read no files. Keeping the previous run_source()'s file list
@@ -2840,6 +2933,12 @@ class DataProcessor:
                 status="ok",
             )
         )
+
+        # `_source_file` only carries each row's file to the lineage column. Without `lineage:` it
+        # was never dropped, so a load of two files had a column a load of one did not (2026-12-26).
+        if not getattr(self, "_unpacked_origin", None):  # an archive always reports its members
+            good_df, bad_df = (self._without_file_tag(f) for f in (good_df, bad_df))
+            self._superseded_frames = [self._without_file_tag(f) for f in self._superseded_frames]
 
         # ── PII Masking ──────────────────────────────────────────────────
         # Apply per-field masking strategies defined in the contract model.
@@ -3461,6 +3560,11 @@ class DataProcessor:
                     detail_parts = []
                     if check_result.get("field"):
                         detail_parts.append(f"field={check_result['field']}")
+                    if check_name == "row_count":
+                        low, high = check_result.get("min_rows"), check_result.get("max_rows")
+                        limits = [f"at least {low:,}"] if low is not None else []
+                        limits += [f"at most {high:,}"] if high is not None else []
+                        detail_parts = [f"{check_result.get('rows', 0):,} rows, expected {' and '.join(limits)}"]
                     if check_result.get("delay_seconds") is not None:
                         delay_min = round(check_result["delay_seconds"] / 60, 1)
                         detail_parts.append(f"delay={delay_min}min")
@@ -3847,7 +3951,10 @@ class DataProcessor:
             _unsafe = unsafe_targeted(self.contract, resolved_reprocess_column)
             if _unsafe:
                 raise ValueError(f"Reprocess not run: {_unsafe}.")
+        self._refuse_ignored_settings()
         self._is_reprocess = bool(reprocess_from or reprocess_to or (resolved_reprocess_column and reprocess_values))
+        self._reloaded_files: List[Dict[str, Any]] = []
+        self._reprocess_files: Optional[Dict[str, Any]] = None
 
         # ── a message broker declared in the contract (Kafka / Azure Event Hubs) ──
         if _stream_kind(self.contract.source) in KAFKA_STREAM_KINDS:
@@ -3903,7 +4010,7 @@ class DataProcessor:
         logger.info(f"Loading source: {path} via {self.engine_name}")
 
         # ── Guard: validate watermark_strategy vs source type ─────────────────
-        # pipeline_log  → compares file mtime → only valid for file sources
+        # pipeline_log  → the file time, or for a table the newest watermark read → any source
         # delta_version → reads Delta transaction log → only valid for table sources
         # Mismatches silently degrade to full reloads every run.
         _src_cfg = self.contract.source if self.contract.source else None
@@ -3912,15 +4019,6 @@ class DataProcessor:
         )
         _wm_strategy = getattr(_src_cfg, "watermark_strategy", None) if _src_cfg else None
         _load_mode = getattr(_src_cfg, "load_mode", "full") if _src_cfg else "full"
-        if _is_table and _wm_strategy == "pipeline_log" and getattr(_src_cfg, "type", None) == "table":
-            raise ValueError(
-                "Invalid configuration: source type 'table' cannot use "
-                "watermark_strategy 'pipeline_log' (it relies on file modification times "
-                "which don't exist for table sources). "
-                "Valid strategies for table sources: "
-                "(1) load_mode: 'cdc' with cdc_timestamp_field: '_lakelogic_processed_at', "
-                "(2) watermark_strategy: 'delta_version'."
-            )
         if not _is_table and _wm_strategy == "delta_version" and _load_mode in ("incremental",):
             raise ValueError(
                 "Invalid configuration: file-based source cannot use "
@@ -4090,10 +4188,13 @@ class DataProcessor:
                 self._write_empty_run_log("no_new_data")
                 self._run_log_already_written = True
                 return ValidationResult(self._empty_frame(), self._empty_frame(), self._empty_frame())
+        elif _is_reprocess and load_mode == "incremental" and source_files:
+            self._note_files_for_next_run(source_files, reprocess_from, reprocess_to)
         elif load_mode == "incremental" and source_files and not _is_reprocess:
             watermark = self._get_last_source_watermark()
             if watermark is not None:
                 source_files = [f for f in source_files if f.get("mtime", 0) > watermark]
+            self._reloaded_files = self._files_a_reprocess_loaded(source_files)
             if not source_files:
                 logger.info("No new files detected for incremental load; skipping run.")
                 self._write_empty_run_log("no_new_data")
@@ -4350,7 +4451,7 @@ class DataProcessor:
                             # per file is what makes it per ROW correct — one read across a
                             # multi-country glob cannot say which rows came from which folder.
                             self._path_key_fields = self._declared_path_keys(file_paths)
-                            _tag_source = _tag_source or bool(self._path_key_fields)
+                            _tag_source = _tag_source or bool(self._path_key_fields or self._reloaded_files)
 
                             def _file_cols(_p: str) -> list:
                                 """The literal columns carried by THIS file's own path."""
@@ -4583,6 +4684,11 @@ class DataProcessor:
                                                 ),
                                             )
                                         )
+                                if self._reloaded_files:
+                                    frames = [
+                                        f.with_columns(pl.lit(p).alias("_source_file"))
+                                        for f, p in zip(frames, file_paths)
+                                    ]
                                 df = pl.concat(frames, how="diagonal_relaxed")  # coerce type conflicts across files
 
                     else:
@@ -4625,92 +4731,7 @@ class DataProcessor:
                                 _is_delta_dir = True
 
                         if _is_delta_dir or source_fmt.lower() == "delta":
-                            # ── Resolve incremental watermark BEFORE reading ──
-                            # Query max(watermark_col) from the target (silver)
-                            # table once, then pass as a filter to the Delta read
-                            # so discarded rows are never loaded into memory.
-                            _wm_filter_expr = None
                             _src_cfg = getattr(self.contract, "source", None)
-                            if getattr(_src_cfg, "load_mode", None) in ("incremental", "cdc") and not os.environ.get(
-                                "LAKELOGIC_SKIP_INCREMENTAL_CHECK"
-                            ):
-                                _wm_strategy = getattr(_src_cfg, "watermark_strategy", None)
-                                _wm_field = getattr(_src_cfg, "watermark_field", None)
-                                # Default to the configured lineage timestamp when no explicit watermark is set.
-                                if not _wm_field:
-                                    _lin_cfg = getattr(self.contract, "lineage", None)
-                                    _wm_base = (
-                                        getattr(_lin_cfg, "timestamp_column_name", None) or "_lakelogic_processed_at"
-                                        if _lin_cfg
-                                        else "_lakelogic_processed_at"
-                                    )
-                                    _wm_field = getattr(_src_cfg, "cdc_timestamp_field", None) or _wm_base
-
-                                _mat = getattr(self.contract, "materialization", None)
-                                _tgt = getattr(_mat, "target_path", None) if _mat else None
-                                # A catalog target (`table:cat.schema.t`) has no folder of its own off
-                                # Spark: resolve it the way the write does (location, else the Delta
-                                # folder under LAKELOGIC_TABLE_ROOT), or max_target never finds the
-                                # target and every incremental run re-reads the whole source.
-                                if _tgt and str(_tgt).startswith("table:"):
-                                    from lakelogic.engines.catalog_resolver import local_table_path
-
-                                    _tgt = getattr(_mat, "location", None) or local_table_path(str(_tgt)) or _tgt
-                                if _wm_field:
-                                    _src_col, _tgt_col = self._resolve_watermark_columns(_wm_field)
-                                    _max_wm = None
-
-                                    if _wm_strategy == "pipeline_log":
-                                        _max_wm_val = self._get_last_source_watermark()
-                                        if _max_wm_val is not None:
-                                            try:
-                                                from datetime import datetime, timezone
-
-                                                _max_wm_dt = datetime.fromtimestamp(float(_max_wm_val), tz=timezone.utc)
-                                                # Use ISO string when the source column is String-typed
-                                                # (Polars can't compare datetime to string directly).
-                                                _max_wm = _max_wm_dt.isoformat()
-                                                logger.debug(
-                                                    f"pipeline_log watermark: float={_max_wm_val} -> iso={_max_wm}"
-                                                )
-                                            except Exception as e:
-                                                logger.debug(f"Failed to parse pipeline_log watermark: {e}")
-                                                _max_wm = None
-                                    elif _tgt:
-                                        # Watermark checking on the target table (Delta)
-                                        # Skip Path() checks for URIs to avoid OSError on Windows
-                                        _tgt_is_delta_dir = False
-                                        if not self._is_uri_path(_tgt):
-                                            _tgt_delta = Path(_tgt)
-                                            _tgt_is_delta_dir = (_tgt_delta / "_delta_log").exists()
-                                        else:
-                                            _tgt_is_delta_dir = True  # Assume URI target is accessible if it's delta
-
-                                        if _tgt_is_delta_dir:
-                                            try:
-                                                # Use DeltaTable → Arrow → Polars to avoid
-                                                # deltalake/polars Schema iteration bug
-                                                from deltalake import DeltaTable as _DT
-
-                                                _dt_opts = (
-                                                    self._get_cloud_storage_options(str(_tgt))
-                                                    if self._is_uri_path(str(_tgt))
-                                                    else None
-                                                )
-                                                _dt_tgt = _DT(str(_tgt), storage_options=_dt_opts)
-                                                _tdf = pl.from_arrow(_dt_tgt.to_pyarrow_table())
-                                                if _tgt_col in _tdf.columns:
-                                                    _max_wm = _tdf.select(pl.col(_tgt_col).max()).item()
-                                            except Exception as _wm_err:
-                                                logger.debug(f"Watermark read failed (full load): {_wm_err}")
-                                    if _max_wm is not None:
-                                        logger.info(
-                                            f"Incremental load: filtering {_src_col} > {_max_wm!r} "
-                                            f"(strategy: {_wm_strategy or 'max_target'})"
-                                        )
-                                        _wm_filter_expr = pl.col(_src_col).cast(pl.Utf8) > str(_max_wm)
-                                    else:
-                                        logger.info("Incremental load: first run or target empty — loading all rows.")
 
                             # Use DeltaTable → Arrow → Polars to avoid
                             # deltalake/polars Schema iteration bug and
@@ -4721,57 +4742,24 @@ class DataProcessor:
                             _dt_src = _DT(path, storage_options=_dt_opts)
                             df = pl.from_arrow(_dt_src.to_pyarrow_table())
 
-                            # Apply watermark filter immediately (before flatten/rename)
-                            if _wm_filter_expr is not None:
-                                if _src_col in df.columns:
-                                    df = df.filter(_wm_filter_expr)
-                                    if df.is_empty():
-                                        logger.info(
-                                            "Incremental load: no new rows since last run — "
-                                            "processing empty frame to preserve contract schema."
-                                        )
-                                    # Continue (don't return early): the empty-but-schemed df
-                                    # flows through transforms so result.good has correct dtypes.
-                                else:
-                                    logger.warning(
-                                        f"Watermark column '{_src_col}' not found in source — falling back to full load"
-                                    )
+                            # Only the new rows, before flatten/rename. A reprocess re-reads rows
+                            # already loaded, so the watermark must not drop them.
+                            if (
+                                getattr(_src_cfg, "load_mode", None) in ("incremental", "cdc")
+                                and not _is_reprocess
+                                and not os.environ.get("LAKELOGIC_SKIP_INCREMENTAL_CHECK")
+                            ):
+                                df = self._new_rows_polars(df, _src_cfg)
 
-                            # Capture actual max value from source for pipeline log
+                            # How far the source was read, for the run log
                             if self._source_max_mtime is None and not df.is_empty():
-                                _src_wm_field = getattr(_src_cfg, "watermark_field", None)
-                                if not _src_wm_field:
-                                    _lin_cfg = getattr(self.contract, "lineage", None)
-                                    _wm_base = (
-                                        getattr(_lin_cfg, "timestamp_column_name", None) or "_lakelogic_processed_at"
-                                        if _lin_cfg
-                                        else "_lakelogic_processed_at"
-                                    )
-                                    _src_wm_field = getattr(_src_cfg, "cdc_timestamp_field", None) or _wm_base
-
-                                logger.debug(
-                                    f"Watermark capture: resolved field='{_src_wm_field}', "
-                                    f"available={_src_wm_field in df.columns if _src_wm_field else False}"
-                                )
-                                if _src_wm_field and _src_wm_field in df.columns:
+                                _wm_col = self._watermark_columns(_src_cfg)[0]
+                                if _wm_col in df.columns:
                                     try:
-                                        _val = df.select(pl.col(_src_wm_field).max()).item()
-                                        if _val is not None:
-                                            from datetime import datetime
+                                        from lakelogic.core.incremental import as_log_number
 
-                                            if isinstance(_val, datetime):
-                                                self._source_max_mtime = _val.timestamp()
-                                            elif isinstance(_val, str):
-                                                self._source_max_mtime = datetime.fromisoformat(
-                                                    _val.replace("Z", "+00:00")
-                                                ).timestamp()
-                                            else:
-                                                self._source_max_mtime = float(_val)
-                                            logger.debug(
-                                                f"Captured max_source_mtime={self._source_max_mtime} "
-                                                f"from '{_src_wm_field}'"
-                                            )
-                                    except Exception as _cap_err:
+                                        self._source_max_mtime = as_log_number(df[_wm_col].max())
+                                    except Exception as _cap_err:  # noqa: BLE001 - text that is no time
                                         logger.debug(f"Watermark capture failed: {_cap_err}")
 
                         elif _is_iceberg_table_dir(
@@ -5070,6 +5058,9 @@ class DataProcessor:
                     if _log_table:
                         _src_overrides["pipeline_log_table"] = _log_table
 
+                    # The target may keep the watermark under its upstream name (lineage.preserve_upstream).
+                    _src_overrides["target_watermark_field"] = self._watermark_columns(_src_cfg)[1]
+
                     if _wm_strategy in (None, "max_target", "delta_version"):
                         if getattr(_src_cfg, "target_path", None) is None:
                             _mat = getattr(self.contract, "materialization", None)
@@ -5082,7 +5073,9 @@ class DataProcessor:
                             _tp_mat = str(getattr(_mat, "target_path", "") or "") if _mat else ""
                             if not _target and _tp_mat.startswith("table:"):
                                 _target = _tp_mat
-                            if not _target:
+                            if not _target and _wm_strategy != "delta_version" and ("/" in _tp_mat or "\\" in _tp_mat):
+                                _src_overrides["target_path"] = _tp_mat  # a Delta folder, read as one
+                            if not _target and "target_path" not in _src_overrides:
                                 _tbl = getattr(_info, "table_name", None) if _info else None
                                 if _tbl:
                                     _src_path = getattr(_src_cfg, "path", "") or ""
@@ -5145,43 +5138,7 @@ class DataProcessor:
                                             .table(table_name)
                                         )
                                 else:
-                                    # Standard watermark filter
-                                    _wm_field = getattr(_src_cfg, "watermark_field", None)
-                                    # Default to the lineage timestamp when no watermark is configured.
-                                    # For CDC mode, prefer cdc_timestamp_field as the watermark
-                                    # since it's the user's declared timestamp for change tracking.
-                                    # Bronze records are stamped with the lineage timestamp,
-                                    # making it a natural high-water mark for silver reads.
-                                    if not _wm_field:
-                                        _lin_cfg = getattr(self.contract, "lineage", None)
-                                        _wm_field = (
-                                            getattr(_lin_cfg, "timestamp_column_name", None)
-                                            or "_lakelogic_processed_at"
-                                            if _lin_cfg
-                                            else "_lakelogic_processed_at"
-                                        )
-                                        logger.debug(f"No watermark_field configured — defaulting to '{_wm_field}'")
-                                    df = df.filter(boundary.spark_filter(_wm_field))
-                                    logger.info(
-                                        f"Incremental load (Spark): applied "
-                                        f"{boundary.strategy} boundary on '{_wm_field}'"
-                                    )
-                                    # Compute Max Watermark Value via PySpark aggregation if pipeline_log strategy
-                                    if boundary.strategy == "pipeline_log":
-                                        try:
-                                            from pyspark.sql import functions as F
-
-                                            _max_row = df.select(
-                                                F.max(_wm_field).cast("string").alias("max_wm")
-                                            ).collect()[0]
-                                            _max_val = _max_row["max_wm"]
-                                            if _max_val:
-                                                boundary.metadata["max_watermark_value"] = str(_max_val)
-                                                logger.debug(
-                                                    f"Computed max_watermark_value='{_max_val}' for {_wm_field}"
-                                                )
-                                        except Exception as wm_exc:
-                                            logger.debug(f"Failed to compute max_watermark_value: {wm_exc}")
+                                    df = self._new_rows_spark(df, boundary, _src_cfg)
 
                                 if not _is_reprocess:
                                     self._incremental_metadata = dict(boundary.metadata)
@@ -5197,7 +5154,7 @@ class DataProcessor:
                                 # mtimes. For table sources we derive it from the
                                 # upstream _lakelogic_processed_at so the run_log entry
                                 # reflects the latest consumed source record.
-                                if self._source_max_mtime is None:
+                                if self._source_max_mtime is None and _is_reprocess:
                                     try:
                                         from pyspark.sql import functions as F
 
@@ -5271,8 +5228,20 @@ class DataProcessor:
                                         self._incremental_metadata["max_watermark_value"] = str(tv)
                                     # If using CDF, we don't need a normal load
                                     return self.run(df, source_path=path, reset_trace=False)
+                                # A Delta FOLDER was read in full on every run, so an append doubled.
+                                # Same rule as a table source.
+                                _folder = self._new_rows_spark(
+                                    spark.read.format("delta").load(path), boundary, _src_cfg
+                                )
                             except Exception as _cdf_err:
-                                logger.debug(f"Delta CDF read failed, falling back to standard read: {_cdf_err}")
+                                _folder = None
+                                logger.warning(
+                                    f"Incremental boundary resolution failed for {path} (falling back to a "
+                                    f"FULL read): {type(_cdf_err).__name__}: {_cdf_err}"
+                                )
+                            if _folder is not None:
+                                self._incremental_metadata = {**boundary.metadata, "strategy": boundary.strategy}
+                                return self.run(_folder, source_path=path, reset_trace=False)
 
                         # ── File-based extraction (PDFs, images) ─────────────
                         # Mirrors the polars branch above: if the contract has an
@@ -5557,6 +5526,8 @@ class DataProcessor:
         # the first partition_by column (implicit fallback).
         if _is_reprocess and (reprocess_from or reprocess_to):
             df = self._apply_reprocess_date_filter(df, reprocess_from, reprocess_to)
+        elif self._reloaded_files:
+            df = self._without_reprocessed_rows(df)
         if self._unread_marked and _UNREAD in df.columns:
             df = df.drop(_UNREAD)
 
@@ -5963,9 +5934,14 @@ class DataProcessor:
         if reprocess_from:
             window = window & (F.col(date_col) >= F.lit(reprocess_from))
         if reprocess_to:
-            window = window & (
-                F.col(date_col) <= F.lit(reprocess_to + "T23:59:59" if "T" not in reprocess_to else reprocess_to)
-            )
+            from datetime import date, timedelta
+
+            text = str(reprocess_to).strip()
+            if len(text) == 10:
+                # The whole day: "up to 23:59:59" left out that last second's fractions.
+                window = window & (F.col(date_col) < F.lit(str(date.fromisoformat(text) + timedelta(days=1))))
+            else:
+                window = window & (F.col(date_col) <= F.lit(text))
         return window
 
     def _mark_unread_rows(self, df, boundary, src_cfg, reprocess_from, reprocess_to):
@@ -5983,12 +5959,11 @@ class DataProcessor:
 
         if boundary.strategy != "max_target":
             return df
-        field = (
-            getattr(src_cfg, "watermark_field", None)
-            or getattr(getattr(self.contract, "lineage", None), "timestamp_column_name", None)
-            or "_lakelogic_processed_at"
-        )
-        unread = F.coalesce(F.expr(boundary.spark_filter(field)), F.lit(False))
+        field = self._watermark_columns(src_cfg)[0]
+        if field not in df.columns:
+            return df
+        self._boundary_from_run_log(boundary)
+        unread = F.coalesce(F.expr(boundary.new_rows_sql(field, dict(df.dtypes)[field])), F.lit(False))
         strategy = str(getattr(getattr(self.contract, "materialization", None), "strategy", "") or "").lower()
         if strategy == "merge" and not self._period_column:
             self._unread_marked = True
@@ -6013,14 +5988,14 @@ class DataProcessor:
         )
         return df
 
-    def _apply_reprocess_date_filter(self, df, reprocess_from, reprocess_to):
+    def _apply_reprocess_date_filter(self, df, reprocess_from, reprocess_to, date_col=None):
         """Filter *df* to rows within [reprocess_from, reprocess_to].
 
         Supports Polars, Pandas, and Spark DataFrames.  Dates are compared
         as strings (YYYY-MM-DD) for string columns, or cast to date for
         typed columns.
         """
-        date_col = self._resolve_reprocess_date_column(ignore_target_column=True)
+        date_col = date_col or self._resolve_reprocess_date_column(ignore_target_column=True)
 
         # ── Polars ────────────────────────────────────────────────────────────
         try:
@@ -6029,22 +6004,24 @@ class DataProcessor:
             if isinstance(df, pl.DataFrame):
                 if date_col not in df.columns:
                     raise ValueError(
-                        f"Reprocess date column '{date_col}' not found in DataFrame.  Available: {df.columns}"
+                        f"Reprocess date column '{date_col}' not found in DataFrame.  Available: {df.columns}. "
+                        "It is read from the source: when the contract works the date out itself, set "
+                        "materialization.reprocess_date_column to the source column it comes from."
                     )
-                col_expr = pl.col(date_col)
-                # Cast to string for comparison if column is Date/Datetime
-                dtype = df.schema[date_col]
-                if dtype in (pl.Date, pl.Datetime):
-                    col_expr_cmp = col_expr.cast(pl.Utf8)
-                else:
-                    col_expr_cmp = col_expr
                 pre_count = len(df)
-                if reprocess_from:
-                    df = df.filter(col_expr_cmp >= pl.lit(reprocess_from))
-                if reprocess_to:
-                    df = df.filter(
-                        col_expr_cmp <= pl.lit(reprocess_to + "T23:59:59" if "T" not in reprocess_to else reprocess_to)
-                    )
+                if df.schema[date_col] in (pl.Date, pl.Datetime):
+                    # As dates and times: as text "09:00" on the day came before "T08:00".
+                    from lakelogic.core.incremental import IncrementalBoundary
+
+                    df = IncrementalBoundary.from_date_range(
+                        reprocess_from or "0001-01-01", reprocess_to or "9999-12-30"
+                    ).new_rows_polars(df, date_col)
+                else:
+                    if reprocess_from:
+                        df = df.filter(pl.col(date_col) >= pl.lit(reprocess_from))
+                    if reprocess_to:
+                        end = reprocess_to if "T" in reprocess_to else reprocess_to + "T23:59:59.999999Z"
+                        df = df.filter(pl.col(date_col) <= pl.lit(end))
                 post_count = len(df)
                 logger.info(
                     f"Reprocess filter ({date_col}): {pre_count} → {post_count} rows "
@@ -6354,6 +6331,179 @@ class DataProcessor:
         except Exception:
             return df  # reconstruction failed — return original
 
+    def _watermark_columns(self, src_cfg: Any) -> tuple:
+        """``(source column, target column)`` that say what is new, on every engine: the declared
+        ``watermark_field``, else the change timestamp, else when the layer below wrote the row."""
+        field = (
+            getattr(src_cfg, "watermark_field", None)
+            or getattr(src_cfg, "cdc_timestamp_field", None)
+            or getattr(getattr(self.contract, "lineage", None), "timestamp_column_name", None)
+            or "_lakelogic_processed_at"
+        )
+        return self._resolve_watermark_columns(field)
+
+    def _boundary_from_run_log(self, boundary: Any) -> None:
+        """The target cannot say how far the source was read (it does not keep the column, or keeps
+        only the day): the run log can."""
+        if not boundary.metadata.pop("use_run_log", False):
+            return
+        logged = self._get_last_source_watermark()
+        if logged is not None:
+            boundary.after = logged
+            boundary.metadata["watermark_value"] = f"run log: {logged}"
+        elif boundary.after is None:
+            boundary.metadata["first_load"] = True
+            logger.warning(
+                "Incremental load: the table does not keep the watermark column and no earlier run is "
+                "logged, so all of the source is read. Set metadata.run_log_table or run_log_dir."
+            )
+
+    def _new_rows_polars(self, df: Any, src_cfg: Any) -> Any:
+        """The source rows this table has not loaded yet (Polars and DuckDB)."""
+        from datetime import date, datetime, timezone
+
+        from lakelogic.core.incremental import (
+            DATE_PARTS_COLUMN,
+            Boundary,
+            IncrementalBoundary,
+            _kind,
+            as_log_number,
+            date_parts_of,
+            parts_day_polars,
+        )
+
+        source_col, target_col = self._watermark_columns(src_cfg)
+        parts = None if getattr(src_cfg, "watermark_field", None) else date_parts_of(src_cfg)
+        if parts and set(parts) <= set(df.columns):
+            source_col = target_col = DATE_PARTS_COLUMN
+            df = df.with_columns(parts_day_polars(parts))
+        if source_col not in df.columns:
+            logger.warning(f"Watermark column '{source_col}' not found in source: falling back to full load")
+            return df
+        strategy = getattr(src_cfg, "watermark_strategy", None) or (
+            "pipeline_log" if getattr(src_cfg, "load_mode", None) == "cdc" else "max_target"
+        )
+        if strategy in ("lookback", "date_range", "manifest") or getattr(src_cfg, "lookback", None):
+            boundary = IncrementalBoundary.from_source_config(src_cfg)
+        else:
+            now = datetime.now(timezone.utc)
+            boundary = Boundary(now, now, strategy, dict(getattr(src_cfg, "partition_filters", None) or {}))
+            if strategy == "pipeline_log":
+                boundary.after = self._get_last_source_watermark()
+                boundary.metadata["first_load"] = boundary.after is None
+            else:
+                self._after_from_target(boundary, target_col, parts)
+                if (
+                    isinstance(boundary.after, date)
+                    and not isinstance(boundary.after, datetime)
+                    and _kind(str(df.schema[source_col])) in ("instant", "local")
+                ):
+                    boundary.after = datetime.combine(boundary.after, datetime.max.time())
+                    boundary.metadata["use_run_log"] = True
+                self._boundary_from_run_log(boundary)
+        read = df.height
+        df = boundary.new_rows_polars(df, source_col)
+        logger.info(
+            f"Incremental load: {df.height} of {read} source row(s) are new by '{source_col}' "
+            f"({boundary.strategy}, after {boundary.after!r})"
+        )
+        if source_col == DATE_PARTS_COLUMN:
+            self._source_max_mtime = as_log_number(df[source_col].max())
+            df = df.drop(source_col)
+        return df
+
+    def _after_from_target(self, boundary: Any, column: str, parts: Optional[List[str]] = None) -> None:
+        """The newest ``column`` in the target Delta table, into ``boundary``."""
+        mat = getattr(self.contract, "materialization", None)
+        target = getattr(mat, "target_path", None)
+        # A catalog target (`table:cat.schema.t`) has no folder of its own off Spark: resolve it the
+        # way the write does (location, else the Delta folder under LAKELOGIC_TABLE_ROOT), or the
+        # target is never found and every incremental run re-reads the whole source.
+        if target and str(target).startswith("table:"):
+            from lakelogic.engines.catalog_resolver import local_table_path
+
+            target = getattr(mat, "location", None) or local_table_path(str(target)) or target
+        remote = bool(target) and self._is_uri_path(str(target))
+        if not target or not (remote or (Path(target) / "_delta_log").exists()):
+            boundary.metadata["first_load"] = True
+            return
+        import pyarrow.compute as pc
+        from deltalake import DeltaTable
+        from deltalake.exceptions import TableNotFoundError
+
+        try:
+            table = DeltaTable(
+                str(target), storage_options=self._get_cloud_storage_options(str(target)) if remote else None
+            )
+        except TableNotFoundError:
+            boundary.metadata["first_load"] = True
+            return
+        data = table.to_pyarrow_dataset()
+        if parts and set(parts) <= set(data.schema.names):
+            import polars as pl
+
+            from lakelogic.core.incremental import parts_day_polars
+
+            days = pl.from_arrow(data.to_table(columns=parts)).select(parts_day_polars(parts)).to_series()
+            boundary.after = days.max()
+            boundary.metadata["first_load"] = boundary.after is None
+        elif column in data.schema.names:
+            boundary.after = pc.max(data.to_table(columns=[column]).column(column)).as_py()
+            boundary.metadata["first_load"] = boundary.after is None
+        elif data.count_rows():
+            boundary.metadata["use_run_log"] = True
+        else:
+            boundary.metadata["first_load"] = True
+
+    def _new_rows_spark(self, df: Any, boundary: Any, src_cfg: Any) -> Any:
+        """The source rows this table has not loaded yet (Spark), by the same rule."""
+        from datetime import date, datetime
+
+        from lakelogic.core.incremental import (
+            DATE_PARTS_COLUMN,
+            _kind,
+            as_log_number,
+            date_parts_of,
+            parts_day_sql,
+            spark_newest,
+        )
+
+        field = self._watermark_columns(src_cfg)[0]
+        parts = None if getattr(src_cfg, "watermark_field", None) else date_parts_of(src_cfg)
+        if parts and set(parts) <= set(df.columns):
+            field = DATE_PARTS_COLUMN
+            df = df.selectExpr("*", f"{parts_day_sql(parts)} AS {field}")
+        types = dict(df.dtypes)
+        if field not in types:
+            logger.warning(f"Watermark column '{field}' not found in source: falling back to full load")
+            return df
+        if (
+            boundary.strategy == "max_target"
+            and isinstance(boundary.after, date)
+            and not isinstance(boundary.after, datetime)
+            and _kind(types[field]) in ("instant", "local")
+        ):
+            boundary.after = datetime.combine(boundary.after, datetime.max.time())
+            boundary.metadata["use_run_log"] = True
+        if boundary.strategy == "pipeline_log" and boundary.metadata.get("first_load"):
+            # No Spark table holds the log: it may be JSON files, DuckDB or a database.
+            boundary.after = self._get_last_source_watermark()
+            boundary.metadata["first_load"] = boundary.after is None
+        self._boundary_from_run_log(boundary)
+        condition = boundary.new_rows_sql(field, types[field])
+        logger.info(f"Incremental load (Spark, {boundary.strategy}): {condition}")
+        df = df.filter(condition)
+        if self._source_max_mtime is None:
+            # How far the source was read, for the run log: the next run may start from it.
+            try:
+                newest = spark_newest(df, field)
+                self._source_max_mtime = as_log_number(newest)
+                if newest is not None and boundary.strategy == "pipeline_log":
+                    boundary.metadata["max_watermark_value"] = str(newest)
+            except Exception as exc:  # noqa: BLE001 - text that is no time
+                logger.debug(f"Watermark capture failed: {exc}")
+        return df.drop(DATE_PARTS_COLUMN)
+
     def _resolve_watermark_columns(self, wm_field: str) -> tuple:
         """
         Resolve watermark column names for source filtering and target querying.
@@ -6462,11 +6612,15 @@ class DataProcessor:
         candidate = None
         if file_paths:
             candidate = file_paths[0]
-        elif path and not str(path).endswith("/") and "*" not in str(path):
+        elif path and "*" not in str(path):
             candidate = str(path)
         if not candidate:
             return True
         try:
+            # A FOLDER is the ordinary full load, and it cannot be opened: the sniff failed and
+            # fell back to one value per file, so Fabric kept 1 customer of 6 and reported success
+            # (2026-12-25). Look at its first JSON file instead.
+            candidate = self._first_json_file(candidate)
             if self._is_uri_path(candidate):
                 import fsspec
 
@@ -6485,6 +6639,30 @@ class DataProcessor:
             f"— inferred from {candidate}"
         )
         return one_per_file
+
+    def _first_json_file(self, path: str) -> str:
+        """``path`` as this process can open it; for a folder, its first JSON file (else ``path``)."""
+
+        def _is_data(name: str) -> bool:
+            low = name.replace("\\", "/").lower()
+            hidden = any(part.startswith(("_", ".")) for part in low.rsplit("/", 1)[-1:])
+            return not hidden and low.endswith((".json", ".jsonl", ".ndjson", ".json.gz"))
+
+        if self._is_uri_path(path):
+            import fsspec
+
+            fs, inner = fsspec.core.url_to_fs(path, **self._get_cloud_storage_options(path))
+            if not fs.isdir(inner):
+                return path
+            found = sorted(f for f in fs.find(inner) if _is_data(str(f)))
+            return fs.unstrip_protocol(found[0]) if found else path
+        local = self._mounted(path) or path
+        if not os.path.isdir(local):
+            return local
+        found = sorted(
+            os.path.join(folder, name) for folder, _dirs, names in os.walk(local) for name in names if _is_data(name)
+        )
+        return found[0] if found else local
 
     def _local_mount_prefix(self) -> Optional[str]:
         """The prefix that makes an engine-relative storage path readable by THIS process.
@@ -7019,6 +7197,140 @@ class DataProcessor:
             "missing_count": missing_total,
             "missing_truncated": missing_total > cap,
         }
+
+    def _reprocess_skips_row_count(self) -> bool:
+        """A reprocess longer than ``row_count.skip_reprocess_days`` is not one run's volume."""
+        if not getattr(self, "_is_reprocess", False):
+            return False
+        cfg = getattr(getattr(self.contract, "service_levels", None), "row_count", None)
+        try:
+            start = datetime.fromisoformat(str(self._reprocess_from)[:10])
+            end = datetime.fromisoformat(str(self._reprocess_to)[:10]) if self._reprocess_to else datetime.now()
+            return (end - start).days + 1 > int(getattr(cfg, "skip_reprocess_days", 3))
+        except (AttributeError, TypeError, ValueError):
+            return True
+
+    def _refuse_ignored_settings(self) -> None:
+        """Stop before reading when the contract has a setting a run would ignore: a check that
+        never runs, or a value that is never masked. ``LAKELOGIC_ON_CONTRACT_MISTAKE=warn``
+        reports it and carries on, as every release before 2026-12-26 did without saying so.
+        ``strict`` also stops on a key OLC does not define, which is otherwise a warning."""
+        if getattr(self, "_settings_checked", False):
+            return
+        self._settings_checked = True
+        from lakelogic.core.contract_mistakes import as_authored, contract_mistakes, unknown_keys
+
+        try:
+            # As written: the parsed contract has already dropped the keys it does not know.
+            raw = getattr(self, "_contract_as_written", None)
+            found = contract_mistakes(raw or self.contract.model_dump(exclude_unset=True, by_alias=True))
+        except AttributeError:  # a stand-in contract, not a model
+            return
+        mode = os.environ.get("LAKELOGIC_ON_CONTRACT_MISTAKE", "fail").strip().lower()
+        unknown = unknown_keys(as_authored(raw))
+        if mode == "strict":
+            found, unknown = [*found, *unknown], []
+        self._contract_warnings = [*(found if mode == "warn" else []), *unknown]
+        if unknown:
+            more = f" (and {len(unknown) - 5} more)" if len(unknown) > 5 else ""
+            logger.warning(
+                f"The contract has {len(unknown)} key(s) that OLC does not define. `lakelogic validate` refuses them:\n"
+                + "\n".join(f"  - {e}" for e in unknown[:5])
+                + more
+            )
+        if not found:
+            return
+        text = "The contract has settings that would be ignored:\n" + "\n".join(f"  - {e}" for e in found)
+        if mode == "warn":
+            logger.warning(text)
+            return
+        raise ValueError(text)
+
+    @staticmethod
+    def _without_file_tag(df: Any) -> Any:
+        """``df`` without the internal ``_source_file`` column, on any engine."""
+        if df is None or "_source_file" not in list(getattr(df, "columns", None) or []):
+            return df
+        if type(df).__module__.startswith("duckdb"):
+            return df.project("* EXCLUDE (_source_file)")
+        if type(df).__module__.startswith("pandas"):
+            return df.drop(columns=["_source_file"])
+        return df.drop("_source_file")
+
+    def _appends(self) -> bool:
+        mat = getattr(self.contract, "materialization", None)
+        return bool(mat) and str(getattr(mat, "strategy", "") or "append").lower() == "append"
+
+    def _note_files_for_next_run(self, source_files, reprocess_from, reprocess_to) -> None:
+        """Log the files this reprocess read that no ordinary run has loaded yet, with its window.
+
+        A corrected file is newer than the last load, so the next ordinary run reads it too, and
+        an append table got the reprocessed days twice (7 rows became 10, 2026-12-26)."""
+        if not self._appends() or not (reprocess_from or reprocess_to):
+            return
+        watermark = self._get_last_source_watermark()
+        files = [
+            [str(f["path"]), f.get("mtime") or 0]
+            for f in source_files
+            if f.get("path") and (watermark is None or (f.get("mtime") or 0) > watermark)
+        ]
+        if files:
+            self._reprocess_files = {
+                "files": files,
+                "from": str(reprocess_from) if reprocess_from else None,
+                "to": str(reprocess_to) if reprocess_to else None,
+                "column": self._resolve_reprocess_date_column(ignore_target_column=True),
+            }
+
+    def _files_a_reprocess_loaded(self, source_files) -> List[Dict[str, Any]]:
+        """The reprocess windows that already took rows from files this ordinary run is to read."""
+        if not source_files or not self._appends():
+            return []
+        from lakelogic.core.run_log import recent_reprocess_files
+
+        now = {_same_file(f.get("path")): f.get("mtime") or 0 for f in source_files}
+        found = []
+        for entry in recent_reprocess_files(
+            self.contract, self._run_log_dataset(), self._resolved_data_layer, self.engine_name
+        ):
+            # Changed since the reprocess: a newer correction, which this run must load.
+            same = [p for p, m in entry.get("files") or [] if abs(now.get(_same_file(p), -9) - float(m)) < 0.001]
+            if same:
+                found.append({**entry, "files": same})
+        return found
+
+    def _without_reprocessed_rows(self, df: Any) -> Any:
+        """``df`` without the rows a reprocess has already loaded from the same files."""
+        columns = list(df.columns)
+        if "_source_file" not in columns:
+            logger.warning(
+                "Files loaded by an earlier reprocess are read again by this run, and this format does not say "
+                "which row came from which file: check the reprocessed days for repeated rows."
+            )
+            return df
+        for entry in self._reloaded_files:
+            if entry["column"] not in columns:
+                continue
+            known = {_same_file(p) for p in entry["files"]}
+            origin = self._unpacked_origin
+            if hasattr(df, "sparkSession"):
+                from pyspark.sql import functions as F
+
+                tags = [r[0] for r in df.select("_source_file").distinct().collect()]
+                tags = [t for t in tags if t and _same_file(t) in known]
+                window = self._spark_window(entry["column"], entry.get("from"), entry.get("to"))
+                taken = F.col("_source_file").isin(tags) & window
+                df = df.filter(~F.coalesce(taken, F.lit(False)))
+                continue
+            import polars as pl
+
+            tags = [t for t in df["_source_file"].unique().to_list() if _same_file(origin.get(t, t)) in known]
+            numbered = df.with_row_index("__ll_row")
+            taken = self._apply_reprocess_date_filter(
+                numbered.filter(pl.col("_source_file").is_in(tags)), entry.get("from"), entry.get("to"), entry["column"]
+            )
+            df = numbered.join(taken.select("__ll_row"), on="__ll_row", how="anti").sort("__ll_row").drop("__ll_row")
+        return df
 
     def _get_last_source_watermark(self) -> Optional[float]:
         """
@@ -8759,6 +9071,8 @@ class DataProcessor:
             "data_layer": data_layer,
             "source_path": source_path,
             "source_files": self._source_files or [],
+            "reprocess_files": getattr(self, "_reprocess_files", None),
+            "contract_warnings": getattr(self, "_contract_warnings", None) or None,
             "max_source_mtime": _max_mtime,
             "timestamp": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             "counts": counts,
@@ -8918,7 +9232,10 @@ class DataProcessor:
         try:
             from lakelogic.core.slo import compute_slos
 
-            return compute_slos(self.contract, good_df, counts, self.engine_name)
+            slos = compute_slos(self.contract, good_df, counts, self.engine_name)
+            if "row_count" in slos and self._reprocess_skips_row_count():
+                del slos["row_count"]
+            return slos
         except ImportError:
             return []
 
@@ -9438,7 +9755,6 @@ class DataProcessor:
         Before 2026-10-07 the watermark came from a DATA column (e.g. ``updated_at``): mapped to an
         LSN it could fall before the capture instance existed, and SQL Server refused the whole read.
         """
-        import polars as pl
 
         wm_expr = (
             f", CONVERT(VARCHAR(30), sys.fn_cdc_map_time_to_lsn('smallest greater than', "
@@ -9450,7 +9766,7 @@ class DataProcessor:
             f"SELECT CONVERT(VARCHAR(30), sys.fn_cdc_get_min_lsn('{instance}'), 1) AS min_lsn, "
             f"CONVERT(VARCHAR(30), sys.fn_cdc_get_max_lsn(), 1) AS max_lsn{wm_expr}"
         )
-        row = pl.read_database_uri(q, uri).row(0, named=True)
+        row = _read_database(q, uri).row(0, named=True)
         as_int = lambda h: int(h, 16) if h and h != "0x" else 0  # noqa: E731
         min_lsn, max_lsn = row["min_lsn"], row["max_lsn"]
         if not as_int(min_lsn):
@@ -9681,6 +9997,9 @@ class DataProcessor:
         # Push column selection down to the database query so we only
         # transfer the fields declared in the contract over the wire.
         columns = "*"
+        # MySQL and MariaDB read "id" as text, not a column: every read failed there (2026-12-25).
+        _mysql = str(uri).lower().startswith(("mysql", "mariadb"))
+        _q = "`" if _mysql else '"'
         model = getattr(self.contract, "model", None)
         if model and getattr(model, "fields", None):
             col_names = [f.name for f in model.fields if f.name]
@@ -9690,14 +10009,15 @@ class DataProcessor:
             if wf and wf not in col_names:
                 col_names.append(wf)
             if col_names:
-                columns = ", ".join(f'"{c}"' for c in col_names)
+                columns = ", ".join(f"{_q}{c}{_q}" for c in col_names)
                 logger.info(f"Column projection: selecting {len(col_names)} fields from contract model")
 
         custom_query = getattr(self.contract.source, "query", None)
         if custom_query:
             query = f"SELECT {columns} FROM ({custom_query}) AS _lakelogic_src"
         else:
-            query = f"SELECT {columns} FROM {_quote_table_name(dataset)}"
+            _table = _quote_table_name(dataset)
+            query = f"SELECT {columns} FROM {_table.replace(chr(34), _q) if _mysql else _table}"
 
         load_mode = getattr(self.contract.source, "load_mode", "full")
         watermark_field = getattr(self.contract.source, "watermark_field", None)
@@ -9761,7 +10081,8 @@ class DataProcessor:
             if _vals and _vcol:
                 # Named records: pushed to the database, so only their rows are read.
                 _in = ", ".join("'" + str(v).replace("'", "''") + "'" for v in _vals)
-                _bounds.append(f"CAST({_vcol} AS VARCHAR(255)) IN ({_in})")
+                _text = "CHAR(255)" if _mysql else "VARCHAR(255)"
+                _bounds.append(f"CAST({_vcol} AS {_text}) IN ({_in})")
             query += " WHERE " + " AND ".join(_bounds)
             logger.info(f"Reprocess window: {' AND '.join(_bounds)} (the watermark is not used)")
         elif load_mode == "incremental":
@@ -9881,16 +10202,13 @@ class DataProcessor:
 
                 try:
                     logger.debug(f"Executing Polars read_database_uri: {query}")
-                    df = pl.read_database_uri(query, uri, **kwargs)
+                    # Reading in parallel slices is ConnectorX's own feature; everything else can use a driver.
+                    df = pl.read_database_uri(query, uri, **kwargs) if kwargs else _read_database(query, uri)
                 except Exception as e:
-                    raise RuntimeError(
-                        f"Polars DB extraction failed. "
-                        f"(Tip: pip install connectorx or adbc-driver-postgresql). Error: {e}"
-                    )
+                    tip = " (Tip: partition_column needs ConnectorX: pip install connectorx)" if kwargs else ""
+                    raise RuntimeError(f"Polars DB extraction failed.{tip} Error: {e}") from e
 
         elif self.engine_name == "duckdb":
-            import duckdb
-
             # The SAME query the other engines run (projection, source.query, incremental and CDC
             # filters), executed IN the database. The old code called `postgres_scan(uri, table)`:
             # current DuckDB needs (dsn, schema, table), so every database read failed; it also
@@ -9898,32 +10216,39 @@ class DataProcessor:
             # the Postgres scanner (DuckDB has no SQL Server reader). Found against Azure, 2026-10-07.
             dialect = uri.split("://")[0].lower()
             try:
-                if dialect.startswith(("postgres", "mysql")):
+                if dialect.startswith(("postgres", "mysql", "mariadb")):
                     ext = "postgres" if dialect.startswith("postgres") else "mysql"
-                    con = duckdb.connect()
-                    con.sql(f"INSTALL {ext}; LOAD {ext};")
                     attach_uri = uri.replace("postgresql+psycopg2://", "postgresql://").replace(
                         "mysql+pymysql://", "mysql://"
                     )
-                    con.sql(f"ATTACH '{attach_uri.replace(chr(39), chr(39) * 2)}' AS __ll_src (TYPE {ext}, READ_ONLY)")
-                    q = query.replace(chr(39), chr(39) * 2)
-                    df = con.sql(f"SELECT * FROM {ext}_query('__ll_src', '{q}')").pl()
-                    con.close()
+                    attach_uri = re.sub(r"^mariadb(\+\w+)?://", "mysql://", attach_uri, flags=re.I)
+                    con = _duckdb_with_extension(ext)
+                    if con is None:
+                        df = _read_database(query, attach_uri)
+                    else:
+                        con.sql(
+                            f"ATTACH '{attach_uri.replace(chr(39), chr(39) * 2)}' AS __ll_src (TYPE {ext}, READ_ONLY)"
+                        )
+                        q = query.replace(chr(39), chr(39) * 2)
+                        df = con.sql(f"SELECT * FROM {ext}_query('__ll_src', '{q}')").pl()
+                        con.close()
                 elif dialect.startswith("sqlite"):
-                    con = duckdb.connect()
-                    con.sql("INSTALL sqlite; LOAD sqlite;")
                     path = uri.split("://", 1)[1].lstrip("/") if "://" in uri else uri
                     path = "/" + path if uri.startswith("sqlite:////") else path
-                    con.sql(f"ATTACH '{path.replace(chr(39), chr(39) * 2)}' AS __ll_src (TYPE sqlite, READ_ONLY)")
-                    con.sql("USE __ll_src")
-                    df = con.sql(query).pl()
-                    con.close()
+                    con = _duckdb_with_extension("sqlite")
+                    if con is None:
+                        df = _read_sqlite(query, path)
+                    else:
+                        con.sql(f"ATTACH '{path.replace(chr(39), chr(39) * 2)}' AS __ll_src (TYPE sqlite, READ_ONLY)")
+                        con.sql("USE __ll_src")
+                        df = con.sql(query).pl()
+                        con.close()
                 else:
                     # SQL Server, Oracle…: DuckDB has no reader, so read with the connector the polars
                     # path uses; the frame then runs through the DuckDB engine like any other input.
-                    df = pl.read_database_uri(query, uri)
+                    df = _read_database(query, uri)
             except Exception as e:
-                raise RuntimeError(f"DuckDB database extraction failed ({dialect}). Error: {e}")
+                raise RuntimeError(f"DuckDB database extraction failed ({dialect}). Error: {e}") from e
 
         elif self.engine_name == "spark":
             # Spark reads via JDBC. Unlike the polars driver-side chunk loop, Spark

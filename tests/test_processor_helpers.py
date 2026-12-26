@@ -648,7 +648,7 @@ def test_processor_run_quarantine_disabled_and_trace_fallback(monkeypatch):
     assert any("Execution Trace" in message for message in logger_messages)
 
 
-def test_processor_run_source_rejects_invalid_watermark_strategies(monkeypatch):
+def test_processor_run_source_rejects_delta_version_on_files(monkeypatch):
     processor = object.__new__(proc_mod.DataProcessor)
     processor.engine_name = "polars"
     processor._active_trace_steps = []
@@ -656,14 +656,6 @@ def test_processor_run_source_rejects_invalid_watermark_strategies(monkeypatch):
     fake_catalog = types.ModuleType("lakelogic.engines.catalog_resolver")
     fake_catalog.resolve_catalog_path = lambda path: path
     monkeypatch.setitem(sys.modules, "lakelogic.engines.catalog_resolver", fake_catalog)
-
-    processor.contract = types.SimpleNamespace(
-        source=types.SimpleNamespace(
-            path="table:catalog.orders", type="table", watermark_strategy="pipeline_log", load_mode="incremental"
-        ),
-    )
-    with pytest.raises(ValueError, match="source type 'table' cannot use"):
-        processor.run_source()
 
     processor.contract = types.SimpleNamespace(
         source=types.SimpleNamespace(
@@ -737,7 +729,7 @@ def test_processor_expand_source_files_and_partitioned_paths(monkeypatch, tmp_pa
     assert expanded == ["abfss://landing/events/2024/01/**/*"]
 
 
-def test_processor_run_source_delegates_and_validates_incremental_table_config(monkeypatch):
+def test_processor_run_source_delegates_dlt_and_database(monkeypatch):
     processor = object.__new__(proc_mod.DataProcessor)
     processor.engine_name = "polars"
     processor._active_trace_steps = []
@@ -749,22 +741,6 @@ def test_processor_run_source_delegates_and_validates_incremental_table_config(m
     processor.contract = types.SimpleNamespace(source=types.SimpleNamespace(type="database"))
     processor._run_database_source = lambda: "db-result"
     assert processor.run_source() == "db-result"
-
-    processor.contract = types.SimpleNamespace(
-        source=types.SimpleNamespace(
-            type="table",
-            path="catalog.orders",
-            load_mode="incremental",
-            watermark_strategy="pipeline_log",
-            partition=None,
-        ),
-        materialization=None,
-        server=None,
-        lineage=None,
-    )
-    processor._resolve_source_path = lambda value: "table:catalog.orders"
-    with pytest.raises(ValueError, match="source type 'table' cannot use watermark_strategy 'pipeline_log'"):
-        processor.run_source()
 
 
 def test_processor_run_source_partitioned_initial_load_without_files_returns_empty(tmp_path):
@@ -1556,6 +1532,9 @@ def test_processor_reprocess_spark_filter_and_unsupported_frame(monkeypatch):
         def __le__(self, other):
             return Expr(f"{self.text} <= {other.text}")
 
+        def __lt__(self, other):
+            return Expr(f"{self.text} < {other.text}")
+
         def __and__(self, other):
             return Expr(f"{self.text} AND {other.text}")
 
@@ -1581,9 +1560,7 @@ def test_processor_reprocess_spark_filter_and_unsupported_frame(monkeypatch):
     spark_df = FakeSparkDf()
     filtered = processor._apply_reprocess_date_filter(spark_df, "2026-01-01", "2026-01-02")
     assert filtered is spark_df
-    assert [f.text for f in spark_df.filters] == [
-        "True AND event_date >= 2026-01-01 AND event_date <= 2026-01-02T23:59:59"
-    ]
+    assert [f.text for f in spark_df.filters] == ["True AND event_date >= 2026-01-01 AND event_date < 2026-01-03"]
 
     unsupported = object()
     assert processor._apply_reprocess_date_filter(unsupported, "2026-01-01", None) is unsupported
@@ -1704,19 +1681,6 @@ def test_processor_run_source_dispatch_config_errors_and_partition_early_return(
     fake_catalog = types.ModuleType("lakelogic.engines.catalog_resolver")
     fake_catalog.resolve_catalog_path = lambda path: path
     monkeypatch.setitem(sys.modules, "lakelogic.engines.catalog_resolver", fake_catalog)
-
-    processor.contract = types.SimpleNamespace(
-        source=types.SimpleNamespace(
-            type="table",
-            path="table:catalog.orders",
-            load_mode="incremental",
-            watermark_strategy="pipeline_log",
-            partition=None,
-        ),
-        materialization=None,
-    )
-    with pytest.raises(ValueError, match="source type 'table' cannot use"):
-        processor.run_source()
 
     processor.contract.source = types.SimpleNamespace(
         type="file",
@@ -1885,6 +1849,8 @@ def test_processor_database_source_error_fetch_and_duckdb_paths(monkeypatch):
     )
     fake_duckdb = types.ModuleType("duckdb")
     fake_duckdb.connect = lambda *a, **k: fake_con
+    fake_duckdb.Error = RuntimeError
+    fake_con.execute = fake_con.sql
     monkeypatch.setitem(sys.modules, "duckdb", fake_duckdb)
     duck_result = duck._run_database_source()
     assert duck_result.good["id"].to_list() == [1]

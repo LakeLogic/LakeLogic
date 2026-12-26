@@ -189,7 +189,8 @@ quality:
     # Business-friendly shorthands:
     - not_null: customer_email
     - accepted_values:
-        status: [pending, shipped, delivered, returned, cancelled]
+        field: status
+        values: [pending, shipped, delivered, returned, cancelled]
     - name: email_shape
       sql: "customer_email LIKE '%@%.%'"
     # regex_match compiles to a regex SQL function (regexp_matches / RLIKE) that

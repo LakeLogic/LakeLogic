@@ -22,7 +22,20 @@ import pytest
 
 pl = pytest.importorskip("polars")
 
+from lakelogic.core import processor as processor_module
 from lakelogic.core.processor import DataProcessor
+
+
+@pytest.fixture(autouse=True)
+def _processor_logs_to_stderr(monkeypatch):
+    """Give the processor its own stderr handler, whatever ran earlier in this process.
+
+    A CLI test clears loguru's default handler. The processor then rightly leaves the host's
+    logging alone, for good, so these tests had no line to read whenever a CLI test ran first
+    and passed on their own. A handler that points at no stream is re-pointed on the next run.
+    """
+    monkeypatch.setattr(processor_module, "_LOGGING_CONFIGURED", True)
+    monkeypatch.setattr(processor_module, "_LOGGING_HANDLER", (-1, None))
 
 
 def _contract(table_name="silver_rideflow_trip_cancellations"):

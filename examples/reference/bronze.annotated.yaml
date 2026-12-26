@@ -167,7 +167,8 @@ quality:
     # Business-friendly shorthand equivalents (pick either style):
     - not_null: event_id
     - accepted_values:
-        currency: [GBP, USD, EUR]
+        field: currency
+        values: [GBP, USD, EUR]
   dataset_rules:
     - unique: order_id         # whole-dataset uniqueness (checked AFTER dedup).
 

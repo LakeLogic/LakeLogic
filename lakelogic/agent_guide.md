@@ -64,6 +64,7 @@ set `source.format` for anything else.
 | Apply a layer's overrides | `stage="silver"`; CLI `--stage silver` |
 | Fail on any problem | `DataProcessor(…, strict=True)` |
 | Set a batch aside when a dataset rule fails, and carry on | contract `quality.on_dataset_failure: quarantine` (+ `source.post_ingestion: {on_error: move, archive_path: …}` so it is not read again) |
+| Load only what is new | `source: {load_mode: incremental, watermark_field: updated_at}` (see "Load only what is new") |
 | Reprocess a date range | `proc.run_source(reprocess_from="2026-01-01", reprocess_to="2026-01-31")` |
 | Write to a database dlt supports (any other) | contract `materialization.format: dlt` + `dlt_destination` (see below) |
 | Write to Postgres / MySQL / SQL Server / DuckDB / SQLite fast | `materialization.format: database` + `connection` + `table` (see "Write to a database fast") |
@@ -110,6 +111,46 @@ materialization:
 A merge keeps one row per key from the batch, inserts new keys, and updates a matched row only
 when a business column changed - re-sending unchanged rows rewrites nothing. The target table is
 created when missing. Any other engine, or a file target, writes through the normal path.
+
+## Load only what is new
+
+```yaml
+source:
+  type: table
+  path: table:bronze.orders
+  load_mode: incremental
+  watermark_field: updated_at          # a time, a date, a rising number, or ISO time as text
+  watermark_strategy: max_target       # default; see the table
+```
+
+| `watermark_strategy` | The last loaded value comes from | Use it for |
+|---|---|---|
+| `max_target` (default) | the target table | most tables |
+| `pipeline_log` | the run log | a target that does not keep the watermark column |
+| `lookback` + `lookback: "7 days"` | nowhere: a rolling window | late rows; needs `strategy: merge` |
+| `date_range` + `from_date` / `to_date` | nowhere: the dates given, both included | a one-off window |
+| `manifest` + `manifest_path` | a JSON list of days already loaded | files, days tracked by you |
+| `delta_version` | the source table's version | Spark only |
+
+Rules that hold on every engine:
+
+- The first run reads all of the source, however old. Later runs read rows **strictly** past the last loaded value.
+- Running again with nothing new adds nothing, for `append` too.
+- A late row (at or before the last loaded value) is not picked up. Use `lookback` with `merge`, or reprocess its day.
+- A row dated more than 14 hours ahead waits until its time comes. A time with no zone is UTC.
+- A target that does not keep the watermark column (a summary by day) needs a run log: set `metadata.run_log_table`
+  or `run_log_dir`. Without one an `append` loads everything again on each run.
+- No single date column: `watermark_date_parts: [year, month, day]` instead of `watermark_field`.
+- Reprocessing replaces only the days asked for. `materialization.reprocess_date_column` names a **source** column; when
+  the contract works the day out itself (`CAST(at AS DATE) AS day`), set it to the column it comes from (`at`).
+
+When the shape changes between loads: a column added to the contract is added to the table (`schema_policy.evolution:
+strict` refuses it), a column the source stops sending reads as null in new rows, and a changed type is refused with
+nothing written until `lakelogic migrate` rewrites the table.
+
+Deletes: `load_mode: cdc` + `cdc_op_field` + `cdc_delete_values` marks deleted rows in `_lakelogic_is_deleted` (false for
+live rows; a key that comes back is live again). For a source that sends the full list each time, use
+`materialization.deletion: {strategy: snapshot_reconcile}`.
 
 ## Where things are written
 
@@ -164,6 +205,8 @@ metadata:
 - A primary key column cannot be null: such rows are quarantined (`<column>_required`).
 - MySQL and SQL Server cannot store NaN or infinity; a target write is refused before it starts.
   Quarantine them first: `<column> BETWEEN -1.7e308 AND 1.7e308` (the quarantine stores them as NULL).
+- A dataset rule needs a limit (`must_be_less_than`, `must_be_greater_than`, `must_be_between`) or SQL
+  that returns true or false. A number with no limit fails: nothing says what a good number is.
 - A dataset rule whose WHERE matches no rows (`SELECT SUM(x) FROM source WHERE x < 0`) passes:
   nothing broke it. Rows that match but give NULL still fail (unmeasured).
 - A quarantine write that fails sets the run status `quarantine_not_saved`.
@@ -218,7 +261,7 @@ registry = DomainRegistry.from_yaml("myproject/_registry.yaml", environment="dev
 LakehousePipeline(registry, engine="polars").run()          # target_layers="bronze,silver" to limit
 ```
 
-Or `lakelogic-driver --registry myproject/_registry.yaml --layers bronze,silver --engine polars`.
+(`lakelogic-driver` reads an older registry shape, `entries:`; it exits 1 on a `contracts:` list.)
 "No contracts processed" means the `contracts:` list is empty or its paths are wrong (relative
 to the registry file). For business names, add a `_domain.yaml` beside it.
 
@@ -247,7 +290,16 @@ A failing **row** rule quarantines the row. A failing **dataset** rule does what
 
 ## Good to know
 
-- `olc validate` checks a contract's shape, not that it runs. Run it on sample data.
+- `olc validate` checks a contract's keys and values and suggests the right one; it does not run it.
+  Run it on sample data too.
+- A run refuses a setting it would otherwise ignore (a rule key, masking value, type or duration it
+  does not know). A key OLC does not define is one warning, kept in the run log as `contract_warnings`.
+  `LAKELOGIC_ON_CONTRACT_MISTAKE=warn` only warns about both; `=strict` stops on both.
+- Masking needs `pii`, `phi` or `sensitive` on the field; `encrypt` needs `LAKELOGIC_PII_KEY`.
+- `service_levels.row_count: {min_rows: 100, max_rows: 5000}` is measured on every run.
+- `lookup` and `join` see the rows after `select` has run: leave the looked-up column out of `select`.
+- `lakelogic assert --report report.json --quarantine-log <run log .json or quarantined rows file>
+  --expect-all-invalid-quarantined` exits 1 when bad rows from `lakelogic generate` were not caught.
 - **SCD2**: the first version of each key starts at `1900-01-01` ("valid since the beginning");
   set `scd2.effective_from_default` to change it. `_version` 1 is the oldest; `is_current`
   marks the live row; `effective_to` is `9999-12-31` while current.
@@ -260,6 +312,7 @@ A failing **row** rule quarantines the row. A failing **dataset** rule does what
 | `Unsupported engine` | Use one of: polars, duckdb, spark, snowflake, bigquery |
 | `Unsupported quarantine format` | Use parquet, csv, delta, iceberg, duckdb, sqlite or dlt |
 | A validation error naming a key | Run `olc validate <file>`; check the key in `olc guide` |
+| `settings that would be ignored` | The message names the key and the right one |
 | Credentials missing | Set the environment variable the `env:` reference names |
 | Every row quarantined | Read `result.bad` `_lakelogic_errors`: usually a type or `not_null` rule |
 | A bad type also fails another rule | A value that fails its type cast becomes null, so a rule on it fails too. Fix the type first |
