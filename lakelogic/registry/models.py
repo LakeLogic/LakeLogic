@@ -126,6 +126,9 @@ class DomainManifestV1(_StrictManifest):
     # Business map (domain-only in OLC): agreed relationships between concepts, and the story.
     relationships: List[Dict[str, Any]] = Field(default_factory=list)
     story: Dict[str, Any] = Field(default_factory=dict)
+    # Where the domain's agreed metrics should get to, and by when. Read by people and the
+    # platform; a pipeline run does nothing with it.
+    goals: List[Dict[str, Any]] = Field(default_factory=list)
 
     # ── data products (domain-only, not inherited) ───────────────────────────────
     # The shape is OLC's (one definition); contracts reference an entry by

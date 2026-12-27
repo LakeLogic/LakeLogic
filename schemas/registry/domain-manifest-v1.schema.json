@@ -466,6 +466,14 @@
       "title": "Domain",
       "type": "string"
     },
+    "goals": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Goals",
+      "type": "array"
+    },
     "gold_layer": {
       "default": "gold",
       "title": "Gold Layer",

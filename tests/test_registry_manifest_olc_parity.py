@@ -33,3 +33,16 @@ def test_an_unknown_key_is_still_rejected():
 
     with pytest.raises(ValueError, match="not permitted"):
         DomainManifestV1.model_validate({"domain": "d", "quality_coverge": {}})
+
+
+def test_a_domain_with_a_goal_loads_in_olc_and_core():
+    goal = {
+        "id": "repairs_on_time",
+        "name": "Repairs done on time",
+        "metric": "gold_fact_repair_job.repairs_on_time_rate",
+        "at_least": 0.97,
+        "from": "2027-01-01",
+        "by": "2027-06-30",
+    }
+    assert OLCDomainV1.model_validate({"domain": "housing", "goals": [goal]}).goals[0].id == "repairs_on_time"
+    assert DomainManifestV1.model_validate({"domain": "housing", "goals": [goal]}).goals == [goal]

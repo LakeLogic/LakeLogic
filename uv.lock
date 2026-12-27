@@ -3436,7 +3436,7 @@ wheels = [
 
 [[package]]
 name = "lakelogic"
-version = "2.18.0"
+version = "2.19.0"
 source = { editable = "." }
 dependencies = [
     { name = "deltalake" },
@@ -3863,7 +3863,7 @@ requires-dist = [
     { name = "numpy", marker = "extra == 'matching'", specifier = ">=1.24" },
     { name = "onnxruntime", marker = "extra == 'documents'", specifier = ">=1.17.0" },
     { name = "onnxruntime", marker = "extra == 'extraction-ocr'", specifier = ">=1.17.0" },
-    { name = "open-lakehouse-contract", extras = ["models", "sql"], specifier = ">=0.43.0,<0.44.0" },
+    { name = "open-lakehouse-contract", extras = ["models", "sql"], specifier = ">=0.44.0,<0.45.0" },
     { name = "openai", marker = "extra == 'ai'", specifier = ">=1.0.0" },
     { name = "openpyxl", marker = "extra == 'all'", specifier = ">=3.1.0" },
     { name = "openpyxl", marker = "extra == 'documents'", specifier = ">=3.1.0" },
@@ -5560,15 +5560,15 @@ wheels = [
 
 [[package]]
 name = "open-lakehouse-contract"
-version = "0.43.0"
+version = "0.44.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jsonschema" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f3/d7/8c4b5f4dccaa3663ace780b1263c8bc792b3dae8da22ee567b2ca12c4af3/open_lakehouse_contract-0.43.0.tar.gz", hash = "sha256:ba614da44b7fb26697edd2e0eedf72e114174d9096222a11e0beb268838c81cb", size = 328991, upload-time = "2026-12-26T11:45:55.674Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5e/60/a76777252afc94bddb5cb2fc7c1907cbd5c0cd1a4aaa472dfd251fa2bd6a/open_lakehouse_contract-0.44.0.tar.gz", hash = "sha256:ff4a5dc39b09197f220621bc9414ebb3338f9195dc848e7e4b0eda14fb785448", size = 333427, upload-time = "2026-12-27T20:56:35.271Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f2/8e/1b629362d7e8699152d2e7926bc56a2211e1f37114151ed1b4b03de7cabc/open_lakehouse_contract-0.43.0-py3-none-any.whl", hash = "sha256:bb55cd6480145a4392b304cd8330b5ed8cf67c5ba8c4354b1ac451afbb8bf37b", size = 361607, upload-time = "2026-12-26T11:45:54.644Z" },
+    { url = "https://files.pythonhosted.org/packages/71/19/eba1cd8ebcc036397495053bf0f002ef2ecd17a73e510227f515d56fbfac/open_lakehouse_contract-0.44.0-py3-none-any.whl", hash = "sha256:d6af19b8c60bf74bbb744380bdba482720a812701516b4dbec3499c7e3b2e4de", size = 366690, upload-time = "2026-12-27T20:56:33.988Z" },
 ]
 
 [package.optional-dependencies]
