@@ -180,7 +180,8 @@ def render_domain_ttl(
             ]
             if m.get("unit"):
                 mpairs.append(("ll:unit", _lit(m["unit"])))
-            mpairs.append(("ll:additivity", _lit(m.get("additivity") or "additive")))
+            if m.get("additivity"):
+                mpairs.append(("ll:additivity", _lit(m["additivity"])))
             if m.get("description"):
                 mpairs.append(("rdfs:comment", _lit(m["description"])))
             mpairs.append(("ll:sourceContract", _lit(m["contract"])))

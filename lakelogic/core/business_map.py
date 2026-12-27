@@ -116,6 +116,52 @@ def _metric_expression(metric: Dict[str, Any], declared: List[Any]) -> str:
     return metric_expression(metric, [d for d in declared if isinstance(d, dict)])
 
 
+def metric_additivity(metric: Dict[str, Any], expression: str, keys: Any = ()) -> str:
+    """Whether a metric's groups may be added into a total: additive, semi_additive or
+    non_additive. What the contract declares stands, unless its own calculation cannot add up:
+    a ratio that declared nothing was exported as "additive" (2026-12-26). Parts are judged by
+    OLC's rule, a written expression by its aggregates."""
+    keys = [keys] if isinstance(keys, str) else [str(k) for k in keys or ()]
+    declared = _s(metric.get("additivity"))
+    if declared in ("semi_additive", "non_additive"):
+        return declared
+    try:
+        from olc.models.metrics import derived_additivity
+    except ImportError:  # an OLC release before structured metrics: read the expression
+        derived = None
+    else:
+        derived = derived_additivity(metric, keys)
+    return derived or _expression_additivity(expression, keys)
+
+
+def _expression_additivity(expression: str, keys: List[str]) -> str:
+    """Sums and counts add up. An average, a lowest or highest, a distinct count of anything but
+    the table's own key, and a division by another total do not. SQL that cannot be read is not
+    called additive: a missing total is safer than a wrong one."""
+    import sqlglot
+    from sqlglot import exp
+
+    try:
+        tree = sqlglot.parse_one(expression, read="databricks")
+    except Exception:  # noqa: BLE001 - see above
+        return "non_additive"
+    key = [k.lower() for k in keys]
+    aggregates = list(tree.find_all(exp.AggFunc))
+    if not aggregates:
+        return "non_additive"
+    for agg in aggregates:
+        if not isinstance(agg, (exp.Sum, exp.Count, exp.CountIf)):
+            return "non_additive"
+        distinct = agg.find(exp.Distinct)
+        if distinct is not None:
+            columns = [col.name.lower() for col in distinct.find_all(exp.Column)]
+            if len(key) != 1 or columns != key:
+                return "non_additive"
+    if any(d.expression.find(exp.AggFunc) for d in tree.find_all(exp.Div)):
+        return "non_additive"
+    return "additive"
+
+
 def _singular(word: str) -> str:
     if word.endswith("ies") and len(word) > 4:
         return word[:-3] + "y"
@@ -1394,7 +1440,7 @@ def derive_business_map(
                     "name": _s(m.get("name")),
                     "expression": _s(m.get("expression")),
                     "unit": _s(m.get("unit")) or None,
-                    "additivity": _s(m.get("additivity")) or "additive",
+                    "additivity": metric_additivity(m, _s(m.get("expression")), pc.key),
                     "description": _s(m.get("description")) or None,
                     "also_called": sorted({_s(a) for a in (m.get("also_called") or []) if _s(a)}),
                     "contract": pc.name,
