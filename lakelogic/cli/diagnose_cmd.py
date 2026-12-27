@@ -44,9 +44,9 @@ def _read_frame(path: Path) -> Any:
         return pl.read_csv(path, infer_schema_length=0)
     if suffix in (".json", ".ndjson", ".jsonl"):
         try:
-            return pl.read_ndjson(path)
+            return pl.read_ndjson(path, infer_schema_length=None)
         except Exception:
-            return pl.read_json(path)
+            return pl.read_json(path, infer_schema_length=None)
     raise typer.BadParameter(
         f"Unsupported file type '{suffix}' for {path} (use csv, parquet, json/ndjson, or a delta dir)."
     )

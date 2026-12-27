@@ -1830,7 +1830,7 @@ def _polars_read_local_file(fp: str, fmt: str, options: Dict[str, Any], fields: 
     if fmt == "parquet" or low.endswith(".parquet"):
         return _nested_to_json_text(pl.read_parquet(fp))
     if fmt in ("ndjson", "jsonl") or low.endswith((".ndjson", ".jsonl")):
-        return _nested_to_json_text(pl.read_ndjson(fp))
+        return _nested_to_json_text(pl.read_ndjson(fp, infer_schema_length=None))
     if fmt == "json" or low.endswith(".json"):
         text = open(fp, encoding="utf-8").read()
         try:
@@ -1843,7 +1843,7 @@ def _polars_read_local_file(fp: str, fmt: str, options: Dict[str, Any], fields: 
             for r in rows
             if isinstance(r, dict)
         ]
-        return pl.DataFrame(flat) if flat else pl.DataFrame()
+        return pl.DataFrame(flat, infer_schema_length=None) if flat else pl.DataFrame()
     return pl.read_csv(fp, infer_schema_length=0, **_csv_read_kwargs(options))
 
 
@@ -3309,6 +3309,7 @@ class DataProcessor:
 
         # Schema drift detection (ingest mode)
         drift = getattr(self.adapter, "schema_drift", {}) or {}
+        self._soft_delete_absent = []
         if drift.get("missing_fields") or drift.get("unknown_fields"):
             # Exclude columns that will be created by transformations
             derived_fields = set()
@@ -3413,7 +3414,17 @@ class DataProcessor:
                         if _scd2_val:
                             derived_fields.add(_scd2_val)
 
-            real_missing = sorted(set(missing) - derived_fields - rename_targets)
+            # ── Soft delete columns are written by the merge, not the source ──
+            # Not drift, but still absent from the batch: the merge must leave their stored
+            # values alone (_without_absent_columns_for_merge), so they are remembered.
+            _soft_delete = {
+                getattr(_mat_cfg, _key, None)
+                for _key in ("soft_delete_column", "soft_delete_time_column", "soft_delete_reason_column")
+            } - {None}
+            if _mat_strategy == "merge":
+                self._soft_delete_absent = sorted(set(missing) & _soft_delete)
+
+            real_missing = sorted(set(missing) - derived_fields - rename_targets - set(self._soft_delete_absent))
 
             # Remove rename sources, drop columns, internal columns, and framework lineage columns
             real_unknown = sorted(
@@ -4477,7 +4488,9 @@ class DataProcessor:
                                 if _tag_source:
                                     df = pl.concat(  # pragma: no cover
                                         [
-                                            pl.read_ndjson(p, **_read_opts).with_columns(_file_cols(p))
+                                            pl.read_ndjson(p, infer_schema_length=None, **_read_opts).with_columns(
+                                                _file_cols(p)
+                                            )
                                             for p in file_paths
                                         ],
                                         how=_concat_how,
@@ -4485,7 +4498,7 @@ class DataProcessor:
                                 else:
                                     _ndjson_kw = _scan_kw.copy()
                                     _ndjson_kw.pop("glob", None)
-                                    lf = pl.scan_ndjson(file_paths[0], **_ndjson_kw)
+                                    lf = pl.scan_ndjson(file_paths[0], infer_schema_length=None, **_ndjson_kw)
                                     df = lf.collect()
                             else:  # CSV
                                 # Raw landing CSV is the bronze (raw) layer: read
@@ -4610,7 +4623,9 @@ class DataProcessor:
                                     }
                                     for row in rows
                                 ]
-                                return pl.DataFrame(flat)
+                                # Every row decides the types: from the first 100, a column that first had a
+                                # value later failed the load, or was dropped without a word (2026-12-27).
+                                return pl.DataFrame(flat, infer_schema_length=None)
 
                             if len(file_paths) == 1:
                                 fp = file_paths[0]
@@ -4804,7 +4819,7 @@ class DataProcessor:
                                         df = lf.collect()
                                     elif path.endswith((".ndjson", ".jsonl")):
                                         lf = pl.concat(
-                                            [pl.scan_ndjson(p) for p in _resolved],
+                                            [pl.scan_ndjson(p, infer_schema_length=None) for p in _resolved],
                                             how="diagonal_relaxed",
                                         )
                                         df = lf.collect()
@@ -4864,7 +4879,7 @@ class DataProcessor:
                                         lf = pl.scan_parquet(path)
                                         df = lf.collect()
                                     elif path.endswith((".ndjson", ".jsonl")):
-                                        lf = pl.scan_ndjson(path)
+                                        lf = pl.scan_ndjson(path, infer_schema_length=None)
                                         df = lf.collect()
                                     else:
                                         if not self._is_uri_path(path):
@@ -4929,7 +4944,7 @@ class DataProcessor:
                                         }
                                         for r in rows
                                     ]
-                                    df = pl.DataFrame(flat)
+                                    df = pl.DataFrame(flat, infer_schema_length=None)
                                 else:
                                     raw = _json.loads(Path(path).read_text(encoding="utf-8"))
                                     rows = [raw] if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
@@ -4942,7 +4957,7 @@ class DataProcessor:
                                         }
                                         for r in rows
                                     ]
-                                    df = pl.DataFrame(flat)
+                                    df = pl.DataFrame(flat, infer_schema_length=None)
                             elif (
                                 path.endswith(".avro")
                                 or str(getattr(getattr(self.contract, "source", None), "format", "") or "").lower()
@@ -7648,12 +7663,13 @@ class DataProcessor:
             return good_df  # a frame the caller built: its columns are what the caller means
         drift = getattr(self.adapter, "schema_drift", None) or {}
         keys = {str(k) for k in (self.contract.primary_key or [])}
-        absent = [
-            c for c in drift.get("missing_fields") or [] if c not in keys and c in getattr(good_df, "columns", [])
-        ]
+        columns = getattr(good_df, "columns", [])
+        absent = [c for c in drift.get("missing_fields") or [] if c not in keys and c in columns]
+        if absent:
+            logger.warning(f"The batch has no {absent}: the merge leaves those columns as they are in the table.")
+        absent += [c for c in getattr(self, "_soft_delete_absent", []) if c in columns and c not in absent]
         if not absent:
             return good_df
-        logger.warning(f"The batch has no {absent}: the merge leaves those columns as they are in the table.")
         return good_df.drop(*absent) if hasattr(good_df, "sparkSession") else good_df.drop(absent)
 
     def _with_row_keys(self, frame: Any) -> Tuple[Any, Optional[str]]:
@@ -10965,7 +10981,7 @@ class DataProcessor:
             # downstream instead of aborting the scan (see _load_source note).
             lf = pl.scan_csv(path_str, infer_schema_length=0)
         elif path_str.endswith(".ndjson") or path_str.endswith(".jsonl"):
-            lf = pl.scan_ndjson(path_str)
+            lf = pl.scan_ndjson(path_str, infer_schema_length=None)
         else:
             raise ValueError(f"Streaming mode supports .parquet, .csv, .ndjson/.jsonl files. Got: {path_str}")
 

@@ -2928,12 +2928,12 @@ def extract_file(
     PDF table extraction::
 
         rows = extract_file("invoice.pdf", config)
-        df = pl.DataFrame(rows)
+        df = pl.DataFrame(rows, infer_schema_length=None)
 
     Image OCR::
 
         rows = extract_file("receipt.png", config)
-        df = pl.DataFrame(rows)
+        df = pl.DataFrame(rows, infer_schema_length=None)
     """
     return finish_reading(file_path, first_reading(file_path, config), config, call, budget)
 

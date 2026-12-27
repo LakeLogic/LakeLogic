@@ -852,7 +852,7 @@ class ContractInferrer:
             df = pl.read_parquet(p).head(self.sample_rows)
         elif ext == ".json":
             try:
-                df = pl.read_json(p)
+                df = pl.read_json(p, infer_schema_length=None)
             except Exception:
                 # Fallback: single-record JSON (not an array) → wrap in list
                 import json
@@ -863,7 +863,7 @@ class ContractInferrer:
                 df = pl.from_dicts(raw)
             df = df.head(self.sample_rows)
         elif ext in (".ndjson", ".jsonl"):
-            df = pl.read_ndjson(p).head(self.sample_rows)
+            df = pl.read_ndjson(p, infer_schema_length=None).head(self.sample_rows)
         elif ext in (".xlsx", ".xls"):
             try:
                 import pandas as pd

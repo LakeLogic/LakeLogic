@@ -3934,9 +3934,9 @@ class DataGenerator:
             elif ext == ".parquet":
                 df = pl.read_parquet(p)
             elif ext == ".json":
-                df = pl.read_json(p)
+                df = pl.read_json(p, infer_schema_length=None)
             elif ext in (".ndjson", ".jsonl"):
-                df = pl.read_ndjson(p)
+                df = pl.read_ndjson(p, infer_schema_length=None)
             elif ext in (".xlsx", ".xls"):
                 try:
                     import pandas as pd
@@ -5853,14 +5853,14 @@ class DataGenerator:
                 raw_rows = [raw] if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
                 # Polars for column names only
                 try:
-                    df = pl.read_json(p)
+                    df = pl.read_json(p, infer_schema_length=None)
                 except Exception:
                     df = pl.from_dicts(raw_rows) if raw_rows else pl.DataFrame()
             elif ext in (".ndjson", ".jsonl"):
                 # ── raw read preserves nested dicts/lists ─────────────────
                 raw_rows = [_json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
                 try:
-                    df = pl.read_ndjson(p)
+                    df = pl.read_ndjson(p, infer_schema_length=None)
                 except Exception:
                     df = pl.from_dicts(raw_rows) if raw_rows else pl.DataFrame()
             elif ext in (".xlsx", ".xls"):

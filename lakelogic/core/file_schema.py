@@ -246,8 +246,8 @@ def _json_schema_bytes(pl: Any, data: bytes) -> Mapping[str, Any]:
     """NDJSON first, then a JSON array — the same two shapes, from a buffer."""
     text = data.lstrip()
     if text[:1] == b"[":
-        return pl.read_json(io.BytesIO(data)).schema
-    return pl.read_ndjson(io.BytesIO(data)).schema
+        return pl.read_json(io.BytesIO(data), infer_schema_length=None).schema
+    return pl.read_ndjson(io.BytesIO(data), infer_schema_length=None).schema
 
 
 def _json_schema(pl: Any, path: str, opts: Dict[str, Any]) -> Mapping[str, Any]:
@@ -259,6 +259,6 @@ def _json_schema(pl: Any, path: str, opts: Dict[str, Any]) -> Mapping[str, Any]:
     exists rather than a guess based on the extension.
     """
     try:
-        return pl.scan_ndjson(path, **opts).collect_schema()
+        return pl.scan_ndjson(path, infer_schema_length=None, **opts).collect_schema()
     except Exception:  # noqa: BLE001 — an array, or genuinely unreadable; try the other shape
-        return pl.read_json(path, **opts).schema
+        return pl.read_json(path, infer_schema_length=None, **opts).schema
