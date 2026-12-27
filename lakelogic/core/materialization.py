@@ -1490,8 +1490,6 @@ def _seed_soft_delete_columns_pandas(
     if df is None or not soft_delete_col:
         return df
 
-    from datetime import datetime, timezone
-
     df = df.copy()
 
     # Add columns if not present
@@ -1508,8 +1506,8 @@ def _seed_soft_delete_columns_pandas(
         df.loc[delete_mask, soft_delete_col] = soft_delete_val
 
         if soft_delete_time_col:
-            now_ts = datetime.now(timezone.utc).isoformat()
             source_col = cdc_timestamp_field if cdc_timestamp_field and cdc_timestamp_field in df.columns else None
+            now_ts = _delete_time_now(df[soft_delete_time_col], df[source_col] if source_col else None)
             if source_col:
                 df.loc[delete_mask, soft_delete_time_col] = df.loc[delete_mask, source_col].fillna(now_ts)
             else:
@@ -1532,17 +1530,23 @@ def _seed_soft_delete_columns_spark(  # pragma: no cover
     cdc_delete_values: Optional[List[Any]] = None,
     soft_delete_val: Any = True,
     cdc_timestamp_field: Optional[str] = None,
+    contract: Any = None,
 ):
     """Ensure soft-delete metadata columns exist in a Spark DataFrame.
 
     Mirrors ``_seed_soft_delete_columns_pandas`` for Spark DataFrames.
     Adds the columns with sensible defaults and populates them when CDC
-    delete signals are present.
+    delete signals are present. A column the contract declares takes its declared type: a delete
+    time was always created as text, and the next load then refused the table (Fabric, 2026-12-27).
     """
     if df is None or not soft_delete_col:
         return df
 
     from pyspark.sql import functions as F
+
+    from lakelogic.core.schema_alignment import _lands_as_text, contract_spark_types
+
+    declared = {} if contract is None or _lands_as_text(contract) else contract_spark_types(contract)
 
     # Add columns if not present
     if soft_delete_col not in df.columns:
@@ -1575,6 +1579,10 @@ def _seed_soft_delete_columns_spark(  # pragma: no cover
                     F.col(soft_delete_reason_col)
                 ),
             )
+
+    for column in (soft_delete_col, soft_delete_time_col, soft_delete_reason_col):
+        if column and declared.get(column):
+            df = df.withColumn(column, F.col(column).cast(declared[column]))
 
     return df
 
@@ -1632,6 +1640,30 @@ def _incoming_at_stored_places(existing, incoming):
     return incoming.assign(**{c: pd.Series(v, index=incoming.index, dtype=object) for c, v in changed.items()})
 
 
+def _delete_time_now(*columns) -> Any:
+    """Now, in the form the delete time column holds: a timestamp beside timestamps, ISO text otherwise.
+
+    Text put into a timestamp column made a mixed column that Delta refuses to write.
+    """
+    from datetime import datetime, timezone
+
+    import pandas as pd
+
+    now = datetime.now(timezone.utc)
+    for column in columns:
+        if column is None:
+            continue
+        zone = getattr(column.dtype, "tz", None)
+        if not pd.api.types.is_datetime64_any_dtype(column.dtype):
+            held = [v for v in column.dropna() if isinstance(v, datetime)]
+            if not held:
+                continue
+            zone = held[0].tzinfo
+        stamp = pd.Timestamp(now)
+        return stamp.tz_convert(zone) if zone else stamp.tz_localize(None)
+    return now.isoformat()
+
+
 def _merge_frames(
     existing,
     incoming,
@@ -1667,7 +1699,6 @@ def _merge_frames(
     if not primary_key:
         raise ValueError("primary_key is required for merge strategy.")
     import pandas as pd
-    from datetime import datetime, timezone
 
     existing = existing.copy()
     incoming = _incoming_at_stored_places(existing, incoming.copy())
@@ -1756,7 +1787,9 @@ def _merge_frames(
         if soft_delete_time_col:
             source_time_col = cdc_timestamp_field if cdc_timestamp_field else soft_delete_time_col
             # Fill only where source didn't provide a timestamp
-            now_ts = datetime.now(timezone.utc).isoformat()
+            now_ts = _delete_time_now(
+                existing[soft_delete_time_col], deletes[source_time_col] if source_time_col in deletes.columns else None
+            )
             if source_time_col in deletes.columns:
                 deletes[soft_delete_time_col] = deletes[source_time_col].fillna(now_ts)
             else:
@@ -3123,6 +3156,7 @@ def _spark_iceberg_merge(  # pragma: no cover
             cdc_delete_values,
             soft_delete_val,
             cdc_timestamp_field,
+            contract,
         )
     incoming_df = _with_scd1_surrogate_key_spark(incoming_df, primary_key, scd1_cfg)
     if merge_dedup_guard:
@@ -3274,6 +3308,7 @@ def _spark_merge_dataframe(  # pragma: no cover
                 cdc_delete_values,
                 soft_delete_val,
                 cdc_timestamp_field,
+                contract,
             )
 
         # SCD1 SURROGATE KEY on the INCOMING rows, before either Delta path. The key was only
@@ -3414,6 +3449,7 @@ def _spark_merge_dataframe(  # pragma: no cover
                 cdc_delete_values,
                 soft_delete_val,
                 cdc_timestamp_field,
+                contract,
             )
             writer = incoming_df.write.format(output_format)
             _create_parts = _spark_partition_columns(spark, incoming_df, target, partition_by, output_format)
@@ -3443,6 +3479,7 @@ def _spark_merge_dataframe(  # pragma: no cover
             cdc_delete_values,
             soft_delete_val,
             cdc_timestamp_field,
+            contract,
         )
         writer = incoming_df.write.format(output_format)
         _create_parts = _spark_partition_columns(spark, incoming_df, target, partition_by, output_format)
@@ -3494,6 +3531,7 @@ def _spark_merge_dataframe(  # pragma: no cover
             cdc_delete_values,
             soft_delete_val,
             cdc_timestamp_field,
+            contract,
         )
 
     # Get non-matching existing rows (rows not being updated)
@@ -4551,7 +4589,7 @@ def _scd1_seeded_arrow(frame: Any, primary_key: List[str], scd1_cfg: Dict[str, A
     unknown_cfg = scd1_cfg.get("unknown_member") or {}
     if unknown_cfg and unknown_cfg.get("enabled", True):
         merged = _inject_unknown_member_pandas(merged, primary_key, scd1_cfg, unknown_cfg)
-    table = _sanitize_arrow_nulls(pa.Table.from_pandas(merged, preserve_index=False))
+    table = _typed_arrow_nulls(pa.Table.from_pandas(merged, preserve_index=False), contract)
     return _coerce_declared_temporal(table, contract)
 
 
@@ -4574,7 +4612,7 @@ def _ensure_scd1_unknown_member_deltars(
 
     empty = pa.schema(dt.schema().to_arrow()).empty_table().to_pandas()
     with_unknown = _inject_unknown_member_pandas(empty, primary_key, scd1_cfg, unknown_cfg)
-    table = _sanitize_arrow_nulls(pa.Table.from_pandas(with_unknown, preserve_index=False))
+    table = _typed_arrow_nulls(pa.Table.from_pandas(with_unknown, preserve_index=False), contract)
     try:
         table = table.cast(pa.schema(dt.schema().to_arrow()))
     except Exception:  # noqa: BLE001 - append as built; schema_mode merges
@@ -4878,7 +4916,7 @@ def _partition_aware_merge(
             combined = combined[ordered_dedup]
 
         arrow_table = pa.Table.from_pandas(combined, preserve_index=False)
-        arrow_table = _sanitize_arrow_nulls(arrow_table)  # Delta rejects Arrow Null type
+        arrow_table = _typed_arrow_nulls(arrow_table, contract)  # Delta rejects Arrow Null type
         _existing_schema = None
         if table_exists:
             try:
@@ -5187,15 +5225,20 @@ def write_to_secondary_targets(
 def _declared_types_for_empty_columns(table: Any, contract: Any) -> Any:
     """Columns with no values at all (Arrow ``null`` type) typed as the contract declares them.
 
-    An Iceberg table keeps the type its first write gave a column. A column that arrived all
-    empty (a soft-delete flag no row has set yet) used to become TEXT, and setting it later
-    failed ("Invalid value for dtype 'str'"). Columns the model does not declare keep the old
-    fallback (``_sanitize_arrow_nulls``).
+    A table keeps the type its first write gave a column. A column that arrived all empty (a
+    soft-delete time no row has set yet) used to become TEXT, and the next load failed: on
+    Iceberg when the value was set ("Invalid value for dtype 'str'"), on Delta at once, because
+    the table no longer matched its contract (SchemaChangeNeedsMigration, 2026-12-26). Columns
+    the model does not declare keep the old fallback (``_sanitize_arrow_nulls``), and so does a
+    table whose server lands every column as text (``cast_to_string``).
     """
     import pyarrow as pa
 
     from lakelogic.core import types as _types
+    from lakelogic.core.schema_alignment import _lands_as_text
 
+    if contract is None or _lands_as_text(contract):
+        return table
     fields = getattr(getattr(contract, "model", None), "fields", None) or []
     declared = {}
     for f in fields:
@@ -5211,6 +5254,11 @@ def _declared_types_for_empty_columns(table: Any, contract: Any) -> Any:
                 i, pa.field(field.name, declared[field.name]), pa.nulls(table.num_rows, declared[field.name])
             )
     return table
+
+
+def _typed_arrow_nulls(table: Any, contract: Any) -> Any:
+    """No Arrow ``null`` column left: declared ones take the contract's type, the rest text."""
+    return _sanitize_arrow_nulls(_declared_types_for_empty_columns(table, contract))
 
 
 def _evolve_iceberg_schema(tbl: Any, data: Any, contract: Any) -> Any:
@@ -5330,7 +5378,7 @@ def _write_iceberg_via_catalog(df, table_identifier: str, contract, mat, strateg
         arrow = df.to_arrow_table()
     else:
         arrow = pa.Table.from_pandas(df, preserve_index=False)
-    arrow = _sanitize_arrow_nulls(_declared_types_for_empty_columns(arrow, contract))
+    arrow = _typed_arrow_nulls(arrow, contract)
 
     try:
         catalog.create_namespace_if_not_exists(namespace)
@@ -5381,9 +5429,7 @@ def _write_iceberg_via_catalog(df, table_identifier: str, contract, mat, strateg
                 scd1_cfg=_scd1_config(mat),
                 merge_dedup_guard=bool(getattr(mat, "merge_dedup_guard", False)),
             )
-        data = _sanitize_arrow_nulls(
-            _declared_types_for_empty_columns(pa.Table.from_pandas(result, preserve_index=False), contract)
-        )
+        data = _typed_arrow_nulls(pa.Table.from_pandas(result, preserve_index=False), contract)
         write_mode = "overwrite"
     else:
         data = arrow
@@ -5598,9 +5644,7 @@ def _write_ducklake_via_catalog(df, table_identifier: str, contract, mat, strate
                     scd1_cfg=_scd1_config(mat),
                     merge_dedup_guard=bool(getattr(mat, "merge_dedup_guard", False)),
                 )
-            merged = _sanitize_arrow_nulls(
-                _declared_types_for_empty_columns(pa.Table.from_pandas(result, preserve_index=False), contract)
-            )
+            merged = _typed_arrow_nulls(pa.Table.from_pandas(result, preserve_index=False), contract)
             con.register("_ll_merged", merged)
             op = "scd2" if strategy == "scd2" else "upsert"
             if not exists:
@@ -5874,7 +5918,7 @@ def _materialize_primary(
                 arrow_data = df.to_arrow()
             else:
                 raise ValueError("Delta merge without pandas requires a Polars or Arrow frame.")
-            arrow_data = _sanitize_arrow_nulls(arrow_data)
+            arrow_data = _typed_arrow_nulls(arrow_data, contract)
             _dt_opts = _build_storage_options() if _is_remote_path(target_str) else None
             table_exists = Path(target_file / "_delta_log").exists() if not _is_remote_path(target_str) else False
             _local_engine = "rust" if _is_remote_path(target_str) else "pyarrow"
@@ -6003,7 +6047,7 @@ def _materialize_primary(
         else:
             arrow_data = pa.Table.from_pandas(pdf if hasattr(pdf, "columns") else _to_pandas(pdf))
 
-        arrow_data = _sanitize_arrow_nulls(arrow_data)  # Delta rejects Arrow Null type
+        arrow_data = _typed_arrow_nulls(arrow_data, contract)  # Delta rejects Arrow Null type
 
         # ── Cast DataFrame schema to match target Delta table precisely ──
         # Polars defaults ints to Int64 and timestamps to strings, but the Delta
@@ -6150,7 +6194,7 @@ def _materialize_primary(
                         merged = _inject_unknown_member_pandas(merged, primary_key, scd2_cfg_local, _um_cfg)
                     logger.info(f"SCD2 merge result: {len(merged)} rows (existing {len(existing)} + changes)")
                     arrow_data = pa.Table.from_pandas(merged, preserve_index=False)
-                    arrow_data = _sanitize_arrow_nulls(arrow_data)
+                    arrow_data = _typed_arrow_nulls(arrow_data, contract)
                     # Re-align to the table's own schema. The incoming frame was
                     # cast to the table schema ABOVE, but that was before this
                     # merge: the pandas concat (and the unknown-member row, whose
@@ -6196,7 +6240,7 @@ def _materialize_primary(
                                 f"Consider adding explicit dedup in your contract SQL."
                             )
                             arrow_data = pa.Table.from_pandas(_incoming_pdf, preserve_index=False)
-                            arrow_data = _sanitize_arrow_nulls(arrow_data)
+                            arrow_data = _typed_arrow_nulls(arrow_data, contract)
                     pk_predicate = " AND ".join(f"source.{pk} = target.{pk}" for pk in primary_key)
                     dt = DeltaTable(target_str, storage_options=_dt_opts)
                     _src_cfg = getattr(contract, "source", None)
@@ -6219,7 +6263,7 @@ def _materialize_primary(
                             cdc_timestamp_field=getattr(_src_cfg, "cdc_timestamp_field", None),
                             merge_dedup_guard=_dedup_enabled,
                         )
-                        arrow_data = _sanitize_arrow_nulls(pa.Table.from_pandas(merged, preserve_index=False))
+                        arrow_data = _typed_arrow_nulls(pa.Table.from_pandas(merged, preserve_index=False), contract)
                         try:  # keep the table's own types: pandas widens integers on the way through
                             _existing_schema = pa.schema(dt.schema().to_arrow())
                             arrow_data = _coerce_declared_temporal(arrow_data, contract, _existing_schema)
@@ -6285,7 +6329,7 @@ def _materialize_primary(
                     if _um_cfg is not None and _um_cfg.get("enabled", True):
                         merged = _inject_unknown_member_pandas(merged, primary_key, scd2_cfg_local, _um_cfg)
                     arrow_data = pa.Table.from_pandas(merged, preserve_index=False)
-                    arrow_data = _sanitize_arrow_nulls(arrow_data)
+                    arrow_data = _typed_arrow_nulls(arrow_data, contract)
                     arrow_data = _coerce_declared_temporal(arrow_data, contract)
                     rows_written = len(merged)
                 elif _scd1_config(mat).get("surrogate_key"):
@@ -6310,7 +6354,7 @@ def _materialize_primary(
                             getattr(_src_cfg, "cdc_timestamp_field", None),
                         )
                         _types = arrow_data.schema
-                        arrow_data = _sanitize_arrow_nulls(pa.Table.from_pandas(_seeded, preserve_index=False))
+                        arrow_data = _typed_arrow_nulls(pa.Table.from_pandas(_seeded, preserve_index=False), contract)
                         arrow_data = _coerce_declared_temporal(arrow_data, contract).cast(
                             pa.schema(
                                 [_types.field(f.name) if f.name in _types.names else f for f in arrow_data.schema]
@@ -6816,9 +6860,13 @@ def _apply_snapshot_reconcile(
 
     logger.info(f"Snapshot reconcile: {n} of {total} current record(s) missing from this load, deleted.")
     reconciled = contract.model_copy(deep=True)
-    if reconciled.source is not None:
-        reconciled.source.cdc_op_field = SNAPSHOT_OP_COLUMN
-        reconciled.source.cdc_delete_values = ["D"]
+    if reconciled.source is None:
+        # Without one the delete signal had nowhere to go: the log said "deleted" and no row was.
+        from lakelogic.core.models import SourceConfig
+
+        reconciled.source = SourceConfig.model_construct()
+    reconciled.source.cdc_op_field = SNAPSHOT_OP_COLUMN
+    reconciled.source.cdc_delete_values = ["D"]
     return out, reconciled
 
 
