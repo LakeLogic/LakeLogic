@@ -183,7 +183,7 @@ A source that sends its **complete** current records every time (a full daily fi
         scope: [country]                    # optional: each file covers one country
     ```
 
-- A missing record is flagged `is_deleted: true` with `delete_reason: missing_from_snapshot` and keeps its last values. Without `soft_delete_column` it is removed.
+- A missing record is flagged `is_deleted: true` with `delete_reason: missing_from_snapshot` and keeps its last values. Without `soft_delete_column` it is **removed for good**, so set one unless the record must really go; `lakelogic lint` reminds you (DEL-002).
 - A deleted record that appears again is restored (`is_deleted: false`).
 - If more than `max_delete_ratio` of the current records would be deleted, the run **fails and deletes nothing**: a truncated or empty file must never wipe a table.
 - Same behaviour on Polars, DuckDB, pandas and Spark: the missing records become the delete signal the CDC merge already applies.

@@ -24,7 +24,7 @@ _GROUPS = [
     ("Keys and deduplication", ["PK-002", "KEY-001", "KEY-002", "KEY-003"]),
     ("Transformations and rule phases", ["TRF-001", "PHS-001"]),
     ("Personal and sensitive data", ["PII-001", "PII-002", "SENS-001"]),
-    ("Loads, deletes and history", ["DEL-001", "SCD-001", "SRC-001", "STREAM-001", "STREAM-002"]),
+    ("Loads, deletes and history", ["DEL-001", "DEL-002", "SCD-001", "SRC-001", "STREAM-001", "STREAM-002"]),
     ("Quality and service levels", ["QLT-001", "VOL-001"]),
     ("Ownership", ["OWN-001", "OWN-002"]),
 ]

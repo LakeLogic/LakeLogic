@@ -222,6 +222,31 @@ CATALOGUE: Dict[str, RuleEntry] = {
             ),
         ),
         RuleEntry(
+            code="DEL-002",
+            title="A full snapshot that removes missing records for good",
+            severity="info",
+            checks="`materialization.deletion: {strategy: snapshot_reconcile}` with no `soft_delete_column`.",
+            why=(
+                "A record missing from a full snapshot is deleted. With no `soft_delete_column` the row "
+                "is removed, so nobody can see what was deleted or when, and reports for past dates "
+                "change without explanation. With one, the row stays, marked as deleted, and comes back "
+                "by itself if a later file has it again. Removing it for good is right only when the "
+                "record must really go, such as for an erasure rule."
+            ),
+            failing=_contract(
+                "primary_key: [trip_id]\nmaterialization:\n  strategy: merge\n  format: delta\n"
+                "  deletion: { strategy: snapshot_reconcile }\n" + _SILVER_GUARDS,
+                layer="silver",
+            ),
+            fixed=_contract(
+                "primary_key: [trip_id]\nmaterialization:\n  strategy: merge\n  format: delta\n"
+                "  soft_delete_column: is_deleted\n"
+                "  deletion: { strategy: snapshot_reconcile }\n" + _SILVER_GUARDS,
+                layer="silver",
+                fields=_FIELDS + "    - { name: is_deleted, type: boolean }\n",
+            ),
+        ),
+        RuleEntry(
             code="QLT-001",
             title="A silver table with no quality rules",
             severity="warning",

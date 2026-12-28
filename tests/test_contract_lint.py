@@ -76,6 +76,15 @@ def test_missing_delete_strategy():  # DEL-001
     assert "DEL-001" not in _ids(snap)
 
 
+def test_snapshot_deletes_for_good_recommends_soft_delete():  # DEL-002
+    deletion = {"strategy": "snapshot_reconcile"}
+    hard = _silver(materialization={"strategy": "merge", "deletion": deletion})
+    assert _sev(hard, "DEL-002") == "info"  # advice: an erasure rule may really need the removal
+    soft = _silver(materialization={"strategy": "merge", "deletion": deletion, "soft_delete_column": "is_deleted"})
+    assert "DEL-002" not in _ids(soft)
+    assert "DEL-002" not in _ids(_silver())  # nothing is compared, so nothing is removed
+
+
 def test_no_quality_rules():  # QLT-001 — Silver only (enforcement layer)
     assert "QLT-001" in _ids(_silver(quality={}))
     # Gold derives from already-validated Silver → row-rules NOT expected there.

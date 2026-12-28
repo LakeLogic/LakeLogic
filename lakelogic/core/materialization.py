@@ -6858,7 +6858,8 @@ def _apply_snapshot_reconcile(
         if is_pandas:
             out = out.to_pandas()
 
-    logger.info(f"Snapshot reconcile: {n} of {total} current record(s) missing from this load, deleted.")
+    how = f"marked as deleted in '{soft_col}'" if soft_col else "removed for good (no soft_delete_column is set)"
+    logger.info(f"Snapshot reconcile: {n} of {total} current record(s) missing from this load, {how}.")
     reconciled = contract.model_copy(deep=True)
     if reconciled.source is None:
         # Without one the delete signal had nowhere to go: the log said "deleted" and no row was.

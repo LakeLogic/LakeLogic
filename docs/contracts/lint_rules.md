@@ -26,6 +26,7 @@ lakelogic lint contracts/
 | [PII-002](#pii-002) | warning (critical when the domain mandates PII protection) | Personal data with no masking |
 | [SENS-001](#sens-001) | warning | Sensitive data with no masking |
 | [DEL-001](#del-001) | warning (critical when the domain declares an erasure policy) | A current-state entity with no delete strategy |
+| [DEL-002](#del-002) | info | A full snapshot that removes missing records for good |
 | [SCD-001](#scd-001) | critical | SCD2 with no tracked columns |
 | [SRC-001](#src-001) | warning | An unpartitioned bronze landing source |
 | [STREAM-001](#stream-001) | warning | Append on a resumable stream |
@@ -400,6 +401,57 @@ materialization:
   strategy: merge
   format: delta
   soft_delete_column: is_deleted
+quality:
+  row_rules:
+    - not_null: trip_id
+service_levels:
+  freshness: 24h
+```
+
+### DEL-002: A full snapshot that removes missing records for good { #del-002 }
+
+**Severity:** info  
+**Checks:** `materialization.deletion: {strategy: snapshot_reconcile}` with no `soft_delete_column`.
+
+**Why it matters.** A record missing from a full snapshot is deleted. With no `soft_delete_column` the row is removed, so nobody can see what was deleted or when, and reports for past dates change without explanation. With one, the row stays, marked as deleted, and comes back by itself if a later file has it again. Removing it for good is right only when the record must really go, such as for an erasure rule.
+
+**Fails:**
+
+```yaml
+version: 1.0.0
+info: { title: Trips, table_name: trips, target_layer: silver }
+model:
+  fields:
+    - { name: trip_id, type: string, required: true }
+    - { name: fare, type: float }
+primary_key: [trip_id]
+materialization:
+  strategy: merge
+  format: delta
+  deletion: { strategy: snapshot_reconcile }
+quality:
+  row_rules:
+    - not_null: trip_id
+service_levels:
+  freshness: 24h
+```
+
+**Fixed:**
+
+```yaml
+version: 1.0.0
+info: { title: Trips, table_name: trips, target_layer: silver }
+model:
+  fields:
+    - { name: trip_id, type: string, required: true }
+    - { name: fare, type: float }
+    - { name: is_deleted, type: boolean }
+primary_key: [trip_id]
+materialization:
+  strategy: merge
+  format: delta
+  soft_delete_column: is_deleted
+  deletion: { strategy: snapshot_reconcile }
 quality:
   row_rules:
     - not_null: trip_id

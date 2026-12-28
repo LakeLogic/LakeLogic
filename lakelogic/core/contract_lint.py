@@ -504,6 +504,28 @@ def check_no_delete_strategy(raw, name, ctx):  # DEL-001
     return []
 
 
+def check_snapshot_deletes_for_good(raw, name, ctx):  # DEL-002
+    mat = raw.get("materialization") or {}
+    deletion = mat.get("deletion") if isinstance(mat, dict) else None
+    if not isinstance(deletion, dict) or deletion.get("strategy") != "snapshot_reconcile":
+        return []
+    if mat.get("soft_delete_column"):
+        return []
+    return [
+        _c(
+            name,
+            "DEL-002",
+            "info",
+            "deletes",
+            "records missing from a full snapshot are removed for good: no `soft_delete_column` is set, "
+            "so nothing shows what was deleted or when.",
+            suggestion="Add `soft_delete_column: is_deleted` (and `soft_delete_time_column: deleted_at`) to "
+            "`materialization` to keep the record and mark it deleted. Leave it out only when the "
+            "record must really go, such as for an erasure rule.",
+        )
+    ]
+
+
 def check_no_quality(raw, name, ctx):  # QLT-001 — Silver only (the enforcement layer)
     # Silver is where raw data is validated against rules. Gold is derived from
     # already-validated Silver, so row-level quality rules are NOT expected there.
@@ -758,6 +780,7 @@ _CHECKS: List[Callable[[Dict[str, Any], str, Optional[GovernanceContext]], List[
     check_untagged_pii,
     check_pii_no_masking,
     check_no_delete_strategy,
+    check_snapshot_deletes_for_good,
     check_no_quality,
     check_scd2_no_track_columns,
     check_natural_key_deprecated,
