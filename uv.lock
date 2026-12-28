@@ -3436,7 +3436,7 @@ wheels = [
 
 [[package]]
 name = "lakelogic"
-version = "2.19.0"
+version = "2.20.0"
 source = { editable = "." }
 dependencies = [
     { name = "deltalake" },
@@ -3730,7 +3730,10 @@ snowflake = [
     { name = "snowflake-connector-python" },
 ]
 spark = [
+    { name = "lxml" },
+    { name = "openpyxl" },
     { name = "pyspark" },
+    { name = "xlrd" },
 ]
 sql = [
     { name = "sqlalchemy", extra = ["asyncio"] },
@@ -3853,6 +3856,7 @@ requires-dist = [
     { name = "lxml", marker = "extra == 'duckdb'", specifier = ">=4.9.0" },
     { name = "lxml", marker = "extra == 'engines'", specifier = ">=4.9.0" },
     { name = "lxml", marker = "extra == 'polars'", specifier = ">=4.9.0" },
+    { name = "lxml", marker = "extra == 'spark'", specifier = ">=4.9.0" },
     { name = "mkdocs-jupyter", marker = "extra == 'docs'", specifier = ">=0.24.0" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.0.0" },
     { name = "mkdocstrings", extras = ["python"], marker = "extra == 'docs'", specifier = ">=0.20.0" },
@@ -3870,6 +3874,7 @@ requires-dist = [
     { name = "openpyxl", marker = "extra == 'duckdb'", specifier = ">=3.1.0" },
     { name = "openpyxl", marker = "extra == 'engines'", specifier = ">=3.1.0" },
     { name = "openpyxl", marker = "extra == 'polars'", specifier = ">=3.1.0" },
+    { name = "openpyxl", marker = "extra == 'spark'", specifier = ">=3.1.0" },
     { name = "pandas", marker = "extra == 'dev'", specifier = ">=2.0.0" },
     { name = "pandas", marker = "extra == 'duckdb'", specifier = ">=2.0.0" },
     { name = "pandas", marker = "extra == 'iceberg'", specifier = ">=2.0.0" },
@@ -3959,6 +3964,7 @@ requires-dist = [
     { name = "xlrd", marker = "extra == 'duckdb'", specifier = ">=2.0.1" },
     { name = "xlrd", marker = "extra == 'engines'", specifier = ">=2.0.1" },
     { name = "xlrd", marker = "extra == 'polars'", specifier = ">=2.0.1" },
+    { name = "xlrd", marker = "extra == 'spark'", specifier = ">=2.0.1" },
 ]
 provides-extras = ["cli", "engines", "azure", "notify", "delta", "polars", "duckdb", "spark", "matching", "iceberg", "sql", "databases", "azuresql", "postgresql", "mysql", "mongodb", "integrations", "api", "dlt", "dlt-postgres", "dlt-mssql", "sftp", "azure-messaging", "aws-messaging", "gcp-messaging", "streaming", "kafka", "sse", "websocket", "snowflake", "bigquery", "notebook", "profiling", "notifications", "docs", "dev", "all", "cloud", "pii", "ai", "review", "enterprise", "local", "nlp", "pdf", "documents", "extraction", "extraction-ocr", "synthetic", "demo"]
 
