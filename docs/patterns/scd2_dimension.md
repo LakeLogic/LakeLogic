@@ -102,5 +102,4 @@ proc.run('data/dim_customers_snapshot2.csv')
 ## Engine Notes
 
 - **Spark**: SCD2 runs natively using distributed DataFrame operations. For Delta Lake tables, uses `MERGE INTO` when available. No driver memory bottlenecks at scale.
-- **Polars/DuckDB**: Requires pandas for SCD2 materialization.
-- **Pandas**: Native support.
+- **Polars/DuckDB**: SCD2 materialization needs the pandas library installed. It is included in `lakelogic[duckdb]`.

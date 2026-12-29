@@ -1949,6 +1949,11 @@ class _WaitOneRun(Exception):
     """A reprocess request waits: rows outside its window must be loaded first."""
 
 
+#: The engines ``DataProcessor(engine=...)`` runs. ``tests/test_documented_engines.py`` checks the docs
+#: against this list. Snowflake and BigQuery process tables only.
+SUPPORTED_ENGINES = ("polars", "duckdb", "spark", "snowflake", "bigquery")
+
+
 class DataProcessor:
     """
     The main entry point for running LakeLogic contracts.
@@ -2178,7 +2183,14 @@ class DataProcessor:
 
             return DuckDBAdapter(self.contract)
         else:
-            raise ValueError(f"Unsupported engine: {self.engine_name}")
+            hint = (
+                " A pandas DataFrame can be passed to run(); it is processed by Polars or DuckDB."
+                if self.engine_name == "pandas"
+                else ""
+            )
+            raise ValueError(
+                f"Unsupported engine: {self.engine_name}. Use one of: {', '.join(SUPPORTED_ENGINES)}.{hint}"
+            )
 
     def _run_preflight(self, contract_input: Union[str, Path, dict, DataContract]) -> None:
         """Pre-flight materialization validation (see lakelogic.core.preflight).

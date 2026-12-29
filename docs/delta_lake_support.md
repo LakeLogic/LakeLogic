@@ -2,7 +2,7 @@
 
 **LakeLogic now supports Delta Lake operations without Spark!**
 
-Using **Delta-RS** (Rust-based Delta Lake library), you can read, write, and merge Delta tables with Polars, DuckDB, or Pandas—no JVM or Spark required.
+Using **Delta-RS** (Rust-based Delta Lake library), you can read, write, and merge Delta tables with Polars or DuckDB. No JVM or Spark required.
 
 ---
 
@@ -28,7 +28,7 @@ from lakelogic import DataProcessor
 
 # Create contract with Delta format
 processor = DataProcessor(
-    engine="polars",  # or "duckdb", "pandas"
+    engine="polars",  # or "duckdb"
     contract="contracts/customers.yaml",
 )
 
@@ -209,29 +209,12 @@ df = adapter.read("gs://bucket/table/")
 
 ---
 
-## 📊 **Performance Comparison**
+## Why skip Spark for smaller data
 
-### **Benchmark: Read 1M rows**
+- No JVM or cluster to start, so short jobs begin straight away.
+- MERGE is atomic, as it is in Spark.
 
-| Engine | Time | Memory | JVM Required |
-|--------|------|--------|--------------|
-| **Delta-RS (Polars)** | 1.2s | 150MB | ❌ No |
-| **Delta-RS (Pandas)** | 2.5s | 300MB | ❌ No |
-| **Spark (local)** | 25s | 1.5GB | ✅ Yes |
-
-**Result:** Delta-RS is **20x faster** than Spark for small/medium data (<100GB)
-
----
-
-### **Benchmark: MERGE 100K rows**
-
-| Tool | Time | Memory | Atomic |
-|------|------|--------|--------|
-| **Delta-RS** | 0.8s | 100MB | ✅ Yes |
-| **Spark (local)** | 15s | 1.2GB | ✅ Yes |
-| **Polars (overwrite)** | 0.5s | 80MB | ❌ No |
-
-**Result:** Delta-RS provides **atomic MERGE** without Spark overhead
+How much time this saves depends on your data and hardware, so measure it on your own tables.
 
 ---
 
@@ -317,7 +300,7 @@ adapter = DeltaAdapter(storage_options=None)
 ### **1. Use Delta-RS for Non-Spark Engines**
 
 ```python
-# ✅ Good: Delta-RS for Polars/DuckDB/Pandas
+# ✅ Good: Delta-RS for Polars/DuckDB
 processor = DataProcessor(engine="polars", contract="customers.yaml")
 good_df, bad_df = processor.run_source("s3://bucket/delta-table/")
 
@@ -352,7 +335,7 @@ adapter.vacuum("s3://bucket/table/", retention_hours=168, dry_run=False)
 
 **Delta-RS enables:**
 - ✅ **Spark-free Delta Lake** operations
-- ✅ **10-100x faster** than Spark for small/medium data
+- ✅ **No JVM or cluster start-up** for small/medium data
 - ✅ **Atomic MERGE** operations (upsert)
 - ✅ **Unity Catalog, Fabric LakeDB, Synapse** support
 - ✅ **No JVM, no Spark, no Java** required

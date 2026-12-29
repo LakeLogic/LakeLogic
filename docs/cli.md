@@ -100,7 +100,7 @@ lakelogic run \
 |:-----|:------|:------------|
 | `--contract` | `-c` | Path to the YAML contract |
 | `--source` | `-s` | Input file (CSV / Parquet) or table name for warehouse engines |
-| `--engine` | `-e` | Engine: `polars`, `spark`, `snowflake`, `bigquery` |
+| `--engine` | `-e` | Engine: `polars`, `duckdb`, `spark`, `snowflake`, `bigquery` (the last two: tables only) |
 | `--stage` | | Apply stage overrides from the contract's `stages` block (e.g., `bronze`, `silver`) |
 | `--output-good` | | Save good records to CSV / Parquet |
 | `--output-bad` | | Save quarantined records to CSV / Parquet |

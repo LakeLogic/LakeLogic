@@ -118,14 +118,13 @@ proc.materialize(good_df, bad_df)
 
 ## 🎯 Engine-Specific Behavior
 
-The return type adapts to the engine:
+The return type adapts to the engine. A pandas DataFrame can be passed in; the results come back as Polars:
 
 | Engine | `result.raw` Type | `good_df` Type | `bad_df` Type |
 |--------|------------------|----------------|---------------|
 | **Polars** | `pl.DataFrame` | `pl.DataFrame` | `pl.DataFrame` |
-| **Pandas** | `pd.DataFrame` | `pd.DataFrame` | `pd.DataFrame` |
 | **Spark** | `pyspark.sql.DataFrame` | `pyspark.sql.DataFrame` | `pyspark.sql.DataFrame` |
-| **DuckDB** | `duckdb.DuckDBPyRelation` | `duckdb.DuckDBPyRelation` | `duckdb.DuckDBPyRelation` |
+| **DuckDB** | the frame you passed in, or `pl.DataFrame` from `run_source()` | `pl.DataFrame` | `pl.DataFrame` |
 
 ## 🔍 Inspecting Quarantined Records
 

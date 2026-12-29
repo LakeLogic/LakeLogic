@@ -474,7 +474,7 @@ Every erasure operation:
 - Applies the chosen strategy only to matching subject rows
 - Stamps affected rows with compliance metadata: `_is_deleted`, `_deleted_at`, `_delete_reason`
 - Logs a structured audit entry with subject count, columns affected, and timestamp
-- Works across **Polars, Pandas, PySpark, and DuckDB** — same API, any engine
+- Accepts a **Polars, pandas or PySpark DataFrame**, with the same API
 
 ### Audit Report
 
