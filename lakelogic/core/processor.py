@@ -2236,7 +2236,14 @@ class DataProcessor:
         path back wherever the temp path leaked into a row. Without Spark (polars, duckdb)
         fsspec fetches it, as it does for every other remote file those engines read.
         """
-        if "://" not in str(file_path) or str(file_path).startswith("file://"):
+        spark_path = str(file_path)
+        if spark_path.startswith("/dbfs/"):
+            spark_path = "dbfs:/" + spark_path.removeprefix("/dbfs/")
+        use_spark = spark is not None and (
+            str(file_path).startswith("dbfs:/")
+            or (str(file_path).startswith(("/Volumes/", "/dbfs/")) and not os.path.isfile(file_path))
+        )
+        if not use_spark and ("://" not in spark_path or spark_path.startswith("file://")):
             from lakelogic.pipeline.landing_lifecycle import mounted
 
             local = mounted(str(file_path))
@@ -2251,7 +2258,7 @@ class DataProcessor:
             with fsspec.open(str(file_path), "rb", **(storage_options or {})) as fh:
                 content = (fh.read(),)
         else:
-            content = spark.read.format("binaryFile").load(file_path).select("content").head()
+            content = spark.read.format("binaryFile").load(spark_path).select("content").head()
         if content is None:
             raise FileNotFoundError(file_path)
         suffix = os.path.splitext(str(file_path))[1]
@@ -6756,6 +6763,52 @@ class DataProcessor:
             )
         return kept or None
 
+    @staticmethod
+    def _volume_files(pattern: str) -> Optional[List[Dict[str, Any]]]:
+        """List Databricks documents without relying on the driver's FUSE mount."""
+        from fnmatch import fnmatchcase
+        from glob import has_magic
+        from urllib.parse import unquote
+
+        spark = _active_spark()
+        if spark is None:
+            raise RuntimeError(f"An active Spark session is required to list {pattern}")
+
+        parts = pattern.split("/")
+        first = next(i for i, part in enumerate(parts) if has_magic(part))
+        root = "/".join(parts[:first])
+        base = root.removeprefix("dbfs:")
+        if pattern.startswith("/dbfs/"):
+            base = root.removeprefix("/dbfs")
+        location = root if pattern.startswith("/Volumes/") else "dbfs:" + (base or "/")
+
+        def matches(names, segments):
+            if not segments:
+                return not names
+            if segments[0] == "**":
+                return matches(names, segments[1:]) or (bool(names) and matches(names[1:], segments))
+            return bool(names) and fnmatchcase(names[0], segments[0]) and matches(names[1:], segments[1:])
+
+        # Project metadata only. Let listing errors propagate, including access denied.
+        rows = (
+            spark.read.format("binaryFile")
+            .option("recursiveFileLookup", "true")
+            .load(location)
+            .select("path", "modificationTime")
+            .collect()
+        )
+        files = []
+        for row in rows:
+            path = unquote(row.path.removeprefix("dbfs:"))
+            if not path.startswith(base + "/"):
+                raise ValueError(f"Unexpected Spark path {row.path} under {location}")
+            relative = path[len(base) + 1 :]
+            if matches(relative.split("/"), parts[first:]):
+                files.append({"path": f"{root}/{relative}", "mtime": row.modificationTime.timestamp()})
+        if not files:
+            logger.warning(f"No files matched Databricks pattern {pattern}")
+        return sorted(files, key=lambda f: f["path"]) or None
+
     def _expand_source_files(self, path: str) -> Optional[List[Dict[str, Any]]]:
         """
         Expand file patterns into concrete file paths and mtimes.
@@ -6848,8 +6901,8 @@ class DataProcessor:
                 logger.warning(f"Cloud glob expansion failed for {path}: {e}")
                 return None
         # Delta table directories (and other table formats) — no glob expansion.
-        source_type = getattr(getattr(self.contract, "source", None), "type", None)
-        if source_type == "table":
+        source = getattr(self.contract, "source", None)
+        if getattr(source, "type", None) == "table":
             return None
         p = Path(path)
         if p.is_dir():
@@ -6868,6 +6921,15 @@ class DataProcessor:
         # quarantine, run_log, and the engine link resolvers.
         pattern = path
         files = [f for f in glob(pattern, recursive=True) if Path(f).is_file()]
+
+        if (
+            not files
+            and pattern.startswith(("/Volumes/", "/dbfs/", "dbfs:/"))
+            and getattr(self, "engine_name", None) == "spark"
+            and getattr(source, "type", None) not in ("delta", "iceberg")
+            and str(getattr(source, "format", "")).lower() in self._DOCUMENT_SOURCE_FORMATS
+        ):
+            return self._volume_files(path)
 
         # ENUMERATE THROUGH THE LOCAL MOUNT, READ THROUGH THE ENGINE'S PATH.
         #
