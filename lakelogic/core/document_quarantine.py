@@ -43,7 +43,8 @@ def limit_of(contract: Any) -> Limit:
 
 
 def _documents_in(frame: Any, column: str) -> set:
-    if frame is None or column not in list(getattr(frame, "columns", None) or []):
+    names = getattr(frame, "columns", None)  # pandas gives an Index, which has no true or false
+    if names is None or column not in list(names):
         return set()
     if hasattr(frame, "sparkSession"):
         return {r[0] for r in frame.select(column).distinct().collect()} - {None}

@@ -1954,6 +1954,13 @@ class _WaitOneRun(Exception):
 SUPPORTED_ENGINES = ("polars", "duckdb", "spark", "snowflake", "bigquery")
 
 
+def _column_names(df: Any) -> List[str]:
+    """The column names of a table on any engine. pandas gives an ``Index``, which has no
+    true or false: ``df.columns or []`` stopped every Snowflake and BigQuery run (2.19.0 to 2.21.0)."""
+    names = getattr(df, "columns", None)
+    return [] if names is None else list(names)
+
+
 class DataProcessor:
     """
     The main entry point for running LakeLogic contracts.
@@ -3987,6 +3994,10 @@ class DataProcessor:
         self._reprocess_files: Optional[Dict[str, Any]] = None
 
         # ── a message broker declared in the contract (Kafka / Azure Event Hubs) ──
+        if _stream_kind(self.contract.source):
+            from .attempts import begin_write
+
+            begin_write()  # a stream writes each batch as it reads: past its time limit, never start one
         if _stream_kind(self.contract.source) in KAFKA_STREAM_KINDS:
             return self._run_kafka_stream_source()
         # ── a cloud event service (Amazon Kinesis, Google Pub/Sub): Databricks' built-in source ──
@@ -4196,7 +4207,16 @@ class DataProcessor:
                     and self._is_uri_path(str(path))
                     and "." not in _last_seg
                 )
-                if _is_bare_dir or _is_cloud_bare_dir:
+                # A Databricks volume the driver cannot open fails is_dir() the same way.
+                _is_volume_bare_dir = (
+                    _no_glob
+                    and not _is_table
+                    and self.engine_name == "spark"
+                    and str(path).startswith(("/Volumes/", "/dbfs/", "dbfs:/"))
+                    and str(getattr(self.contract.source, "format", "")).lower() in self._DOCUMENT_SOURCE_FORMATS
+                    and "." not in _last_seg
+                )
+                if _is_bare_dir or _is_cloud_bare_dir or _is_volume_bare_dir:
                     source_files = self._matching_source_files(str(path).rstrip("/") + "/**/*")
                     if not source_files:
                         source_files = self._matching_source_files(str(path).rstrip("/") + "/*")
@@ -6754,7 +6774,7 @@ class DataProcessor:
         if src_fmt not in self._DOCUMENT_SOURCE_FORMATS or not folder or not re.fullmatch(r"\*(\.\w+)?", last):
             return self._expand_source_files(path)
         exts = (last[2:].lower(),) if len(last) > 1 else self._PARTITION_FORMAT_EXTENSIONS[src_fmt]
-        listed = self._expand_source_files(f"{folder}/*") or []
+        listed = self._expand_source_files(f"{folder}/*", exts) or []
         kept = [f for f in listed if str(f["path"]).lower().endswith(tuple(f".{e}" for e in exts))]
         if listed and not kept:
             logger.warning(
@@ -6764,11 +6784,13 @@ class DataProcessor:
         return kept or None
 
     @staticmethod
-    def _volume_files(pattern: str) -> Optional[List[Dict[str, Any]]]:
-        """List Databricks documents without relying on the driver's FUSE mount."""
+    def _volume_files(pattern: str, exts: Sequence[str] = ()) -> Optional[List[Dict[str, Any]]]:
+        """List Databricks documents without relying on the driver's FUSE mount.
+
+        ``exts`` are the endings a bare ``*`` stands for. Spark filters by them while it lists, so
+        only the names that can match reach the driver. A folder that is not there yet has no files."""
         from fnmatch import fnmatchcase
         from glob import has_magic
-        from urllib.parse import unquote
 
         spark = _active_spark()
         if spark is None:
@@ -6789,17 +6811,23 @@ class DataProcessor:
                 return matches(names, segments[1:]) or (bool(names) and matches(names[1:], segments))
             return bool(names) and fnmatchcase(names[0], segments[0]) and matches(names[1:], segments[1:])
 
-        # Project metadata only. Let listing errors propagate, including access denied.
-        rows = (
-            spark.read.format("binaryFile")
-            .option("recursiveFileLookup", "true")
-            .load(location)
-            .select("path", "modificationTime")
-            .collect()
-        )
+        reader = spark.read.format("binaryFile").option("recursiveFileLookup", "true")
+        if parts[-1] == "*" and exts:
+            # Spark's filter is case-sensitive: [pP][dD][fF] finds SCAN.PDF too.
+            either = ("".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in e) for e in exts)
+            reader = reader.option("pathGlobFilter", "*.{" + ",".join(either) + "}")
+        # Project metadata only. Any other listing error propagates, including access denied.
+        try:
+            rows = reader.load(location).select("path", "modificationTime").collect()
+        except Exception as exc:
+            if "PATH_NOT_FOUND" not in str(exc):
+                raise
+            logger.warning(f"The folder {location} does not exist, so there are no files to load.")
+            return None
         files = []
         for row in rows:
-            path = unquote(row.path.removeprefix("dbfs:"))
+            # As Spark gives it: it does not encode names, so decoding turned a%20b.pdf into a b.pdf.
+            path = row.path.removeprefix("dbfs:")
             if not path.startswith(base + "/"):
                 raise ValueError(f"Unexpected Spark path {row.path} under {location}")
             relative = path[len(base) + 1 :]
@@ -6809,7 +6837,7 @@ class DataProcessor:
             logger.warning(f"No files matched Databricks pattern {pattern}")
         return sorted(files, key=lambda f: f["path"]) or None
 
-    def _expand_source_files(self, path: str) -> Optional[List[Dict[str, Any]]]:
+    def _expand_source_files(self, path: str, exts: Sequence[str] = ()) -> Optional[List[Dict[str, Any]]]:
         """
         Expand file patterns into concrete file paths and mtimes.
         Supports both local globs and cloud URI globs (abfss://, s3://, gs://) via fsspec.
@@ -6929,7 +6957,8 @@ class DataProcessor:
             and getattr(source, "type", None) not in ("delta", "iceberg")
             and str(getattr(source, "format", "")).lower() in self._DOCUMENT_SOURCE_FORMATS
         ):
-            return self._volume_files(path)
+            fmt = str(source.format).lower()
+            return self._volume_files(path, exts or self._PARTITION_FORMAT_EXTENSIONS[fmt])
 
         # ENUMERATE THROUGH THE LOCAL MOUNT, READ THROUGH THE ENGINE'S PATH.
         #
@@ -7307,7 +7336,7 @@ class DataProcessor:
         if getattr(self, "_settings_checked", False):
             return
         self._settings_checked = True
-        from lakelogic.core.contract_mistakes import as_authored, contract_mistakes, unknown_keys
+        from lakelogic.core.contract_mistakes import alerts_never_sent, as_authored, contract_mistakes, unknown_keys
 
         try:
             # As written: the parsed contract has already dropped the keys it does not know.
@@ -7327,6 +7356,16 @@ class DataProcessor:
                 + "\n".join(f"  - {e}" for e in unknown[:5])
                 + more
             )
+        silent = alerts_never_sent(raw or self.contract.model_dump(exclude_unset=True, by_alias=True))
+        if silent:
+            self._contract_warnings += silent
+            logger.warning("An alert in the contract would never be sent:\n" + "\n".join(f"  - {s}" for s in silent))
+        names = self._undefined_concepts(raw)
+        if names:
+            self._contract_warnings += names
+            logger.warning(
+                "The contract names a concept that nothing defines:\n" + "\n".join(f"  - {n}" for n in names)
+            )
         if not found:
             return
         text = "The contract has settings that would be ignored:\n" + "\n".join(f"  - {e}" for e in found)
@@ -7335,10 +7374,21 @@ class DataProcessor:
             return
         raise ValueError(text)
 
+    def _undefined_concepts(self, raw: Any) -> List[str]:
+        """Concept names no ``_domain.yaml`` defines. Told, never refused, in every mode."""
+        from lakelogic.core.concept_names import warnings_for
+
+        path = (
+            getattr(self, "_explicit_contract_path", None)
+            or (raw.get("__file__") if isinstance(raw, dict) else None)
+            or getattr(self.contract, "_contract_path", None)
+        )
+        return warnings_for(raw, path)
+
     @staticmethod
     def _without_file_tag(df: Any) -> Any:
         """``df`` without the internal ``_source_file`` column, on any engine."""
-        if df is None or "_source_file" not in list(getattr(df, "columns", None) or []):
+        if df is None or "_source_file" not in _column_names(df):
             return df
         if type(df).__module__.startswith("duckdb"):
             return df.project("* EXCLUDE (_source_file)")
@@ -9490,10 +9540,12 @@ class DataProcessor:
 
                 if error_col in bad_df.columns:
                     if cat_col in bad_df.columns:
-                        # arrays_zip keeps the parallel error+category pairs aligned
+                        # arrays_zip keeps the parallel error+category pairs aligned. explode_outer, never
+                        # explode: for explode Spark adds its own filters on the zipped arrays, and planning
+                        # them doubles per check, so a 20 column table never finished (Spark 3.5, 2027-01-01).
                         rows = (
                             bad_df.select(F.arrays_zip(F.col(error_col), F.col(cat_col)).alias("pair"))
-                            .select(F.explode("pair").alias("p"))
+                            .select(F.explode_outer("pair").alias("p"))
                             .groupBy("p")
                             .count()
                             .collect()
@@ -9505,7 +9557,10 @@ class DataProcessor:
                                 pairs.extend([(err, cat)] * r["count"])
                     else:
                         rows = (
-                            bad_df.select(F.explode(F.col(error_col)).alias("error")).groupBy("error").count().collect()
+                            bad_df.select(F.explode_outer(F.col(error_col)).alias("error"))
+                            .groupBy("error")
+                            .count()
+                            .collect()
                         )
                         for r in rows:
                             if r["error"]:
@@ -10978,9 +11033,9 @@ class DataProcessor:
         from datetime import date, datetime, timezone
 
         wf = getattr(getattr(self.contract, "source", None), "watermark_field", None)
-        if "_lakelogic_cdc_ts" in list(getattr(df, "columns", []) or []):
+        if "_lakelogic_cdc_ts" in _column_names(df):
             wf = "_lakelogic_cdc_ts"  # native CDC: the change's commit time, not a data column
-        if not wf or df is None or wf not in list(getattr(df, "columns", []) or []):
+        if not wf or df is None or wf not in _column_names(df):
             return
         try:
             if hasattr(df, "sparkSession"):
