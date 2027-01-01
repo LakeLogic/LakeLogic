@@ -932,7 +932,10 @@ def test_load_checkpoint_for_spark_and_polars(monkeypatch):
 
     class FakeFiltered:
         def to_dicts(self):
-            return [{"data_layer": "gold", "dataset": "payments"}]
+            return [
+                {"data_layer": "gold", "dataset": "payments", "stage": "default", "status": "succeeded"},
+                {"data_layer": "gold", "dataset": "refunds", "stage": "default", "status": "failed"},
+            ]
 
     class FakeFrame:
         def filter(self, expr):
@@ -1057,23 +1060,23 @@ def test_process_contract_with_retry_timeout_and_parallel_wave(monkeypatch):
     errors = []
     monkeypatch.setattr(runner.logger, "error", errors.append)
 
-    with pytest.raises(RuntimeError, match="boom"):
-        pipeline._execute_wave_parallel(
-            [types.SimpleNamespace(entity="ok"), types.SimpleNamespace(entity="bad")],
-            "bronze",
-            summary,
-            False,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            set(),
-            max_workers=2,
-        )
+    pipeline._execute_wave_parallel(
+        [types.SimpleNamespace(entity="ok"), types.SimpleNamespace(entity="bad")],
+        "bronze",
+        summary,
+        False,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        set(),
+        max_workers=2,
+    )
     assert "ok" in seen
-    assert any("Parallel execution failed for bad" in message for message in errors)
+    assert any("bad [bronze] failed: boom" in message for message in errors)
+    assert [r["status"] for r in summary.results if r["contract"] == "bad"] == ["failed"]
 
 
 def test_process_single_contract_success_and_failure_logging(monkeypatch):

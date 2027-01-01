@@ -19,12 +19,15 @@ from typing import Any, Dict, List, Optional, Set
 
 from loguru import logger
 
+from lakelogic.core.attempts import AttemptAbandoned, begin_write
+from lakelogic.core.attempts import current as current_attempt
 from lakelogic.core.models import DataContract
 from lakelogic.core.observer import RemoteObserver
 from lakelogic.core.processor import DataProcessor
 from lakelogic.core.registry import DomainRegistry, RegistryContract, table_root
 from lakelogic.pipeline import landing_lifecycle
 from lakelogic.pipeline.impact import (
+    FailedTables,
     build_restatement_impact,
     format_restatement_impact,
     is_restatement_run,
@@ -304,7 +307,26 @@ class CircuitBreakerTripped(Exception):
 class EntityTimeoutError(Exception):
     """Raised when a single entity exceeds entity_timeout_minutes."""
 
-    pass
+    #: ``core.retry`` reads this: False when the abandoned attempt had already started writing, so a
+    #: second attempt could write the same rows beside it.
+    retryable = True
+
+
+class _FailureStreak:
+    """Failures in a row, shared by the tables of a run (they may finish on different threads)."""
+
+    def __init__(self, limit: int = 0) -> None:
+        import threading
+
+        self.limit, self.count, self._lock = limit, 0, threading.Lock()
+
+    def record(self, ok: bool) -> None:
+        with self._lock:
+            self.count = 0 if ok else self.count + 1
+
+    @property
+    def tripped(self) -> bool:
+        return self.limit > 0 and self.count >= self.limit
 
 
 def _ownership_for_contract(contract_dict: Dict[str, Any], registry: Any) -> Dict[str, Any]:
@@ -2622,7 +2644,7 @@ class LakehousePipeline:
                 )
 
         # ── Circuit breaker state ──
-        _consecutive_failures = 0
+        _streak = _FailureStreak(max_consecutive_failures)
 
         targets = [layer.strip().lower() for layer in target_layers.split(",") if layer.strip()]
         layer_order = ["bronze", "silver", "gold"]
@@ -2806,6 +2828,8 @@ class LakehousePipeline:
 
         # 5. Processing Loop
         layers_with_new_data = set()
+        failed_tables = FailedTables()
+        self._fail_missing_contracts(all_active, entities, target_set, environment, dry_run, summary, failed_tables)
         upstream_map = {"silver": "bronze", "gold": "silver"}
 
         for layer in layer_order:
@@ -2823,6 +2847,7 @@ class LakehousePipeline:
                 logger.error(f"Dependency error in {layer}: {e}")  # pragma: no cover
                 for c in layer_contracts:  # pragma: no cover
                     summary.append(c.entity, layer, "failed", error=_error_text(e))  # pragma: no cover
+                    failed_tables.add(c)  # pragma: no cover
                 continue  # pragma: no cover
 
             logger.info(f"── Processing Layer: {layer.upper()} ({len(layer_contracts)} contracts) ──")
@@ -2871,25 +2896,23 @@ class LakehousePipeline:
                         retry_attempts=retry_attempts,
                         retry_base_wait_seconds=retry_base_wait_seconds,
                         entity_timeout_minutes=entity_timeout_minutes,
+                        finished_earlier=_checkpoint_succeeded,
+                        streak=_streak,
+                        resume_from_run=resume_from_run,
+                        failed_tables=failed_tables,
                     )
                 else:
                     for c in wave:
-                        # ── Checkpointing: skip already-succeeded entities ──
-                        _ck_key = f"{layer}:{c.entity}"
-                        if _ck_key in _checkpoint_succeeded:
-                            logger.info(
-                                f"  ⏭️ Skipping {c.entity} [{layer}] — already succeeded in run {resume_from_run}"
-                            )
-                            summary.append(c.entity, layer, "skipped_checkpoint")
-                            continue
-
-                        # ── Circuit breaker: abort if too many consecutive failures ──
-                        if max_consecutive_failures > 0 and _consecutive_failures >= max_consecutive_failures:
-                            logger.error(
-                                f"🔴 Circuit breaker tripped: {_consecutive_failures} consecutive failures. "
-                                f"Skipping remaining entities to avoid wasted retries."
-                            )
-                            summary.append(c.entity, layer, "skipped_circuit_breaker")
+                        if self._skip(
+                            c,
+                            layer,
+                            summary,
+                            _checkpoint_succeeded,
+                            _streak,
+                            resume_from_run,
+                            failed_tables,
+                            layers_with_new_data,
+                        ):
                             continue
 
                         try:
@@ -2909,15 +2932,12 @@ class LakehousePipeline:
                                 retry_base_wait_seconds=retry_base_wait_seconds,
                                 entity_timeout_minutes=entity_timeout_minutes,
                             )
-                            _consecutive_failures = 0  # Reset on success
+                            _streak.record(ok=True)
                         except Exception as e:
-                            _consecutive_failures += 1
-                            if type(e).__name__ == "EntityTimeoutError":
-                                logger.error(  # pragma: no cover
-                                    f"❌ {c.entity} [{layer}] timed out after {entity_timeout_minutes} minutes."  # pragma: no cover # noqa: E501
-                                )  # pragma: no cover
-                                summary.append(c.entity, layer, "timeout")  # pragma: no cover
-                            else:
+                            _streak.record(ok=False)
+                            failed_tables.add(c)
+                            # A time limit is already reported and in the summary, as failed.
+                            if not isinstance(e, EntityTimeoutError):
                                 # Catch-all for any other wrapper errors not logged by _process_single_contract
                                 logger.error(f"❌ {c.entity} [{layer}] failed unexpectedly: {e}")
                                 # Only append if not already in summary to avoid duplicate failure entries
@@ -2969,13 +2989,104 @@ class LakehousePipeline:
         except Exception as e:  # pragma: no cover - defensive; advisory only
             logger.warning(f"Restatement impact report unavailable (run unaffected): {e}")
 
+    def _fail_missing_contracts(
+        self,
+        all_active: List[RegistryContract],
+        entities: Set[str],
+        target_set: Set[str],
+        environment: Optional[str],
+        dry_run: bool,
+        summary: PipelineRunSummary,
+        failed_tables: FailedTables,
+    ) -> None:
+        """Fail each table the system lists whose contract file is not there. It used to be a
+        warning in the log: the table was left out and the job ended as a success (2026-12-31)."""
+        for c, path in getattr(self.registry, "_missing_contracts", None) or []:
+            if c.layer not in target_set or (entities and c.entity.lower() not in entities):
+                continue
+            error = FileNotFoundError(
+                f"Contract file not found: {path}. The system file lists {c.entity}: "
+                f"add the file, or remove the entry or set enabled: false"
+            )
+            logger.error(f"❌ {c.entity} [{c.layer}] {error}")
+            summary.append(c.entity, c.layer, "failed", error=str(error))
+            failed_tables.add(c)
+            if dry_run:
+                continue
+            # With no file there is no word on where to report, so use what the system's tables share.
+            sibling = next((s.contract_dict for s in all_active if s.contract_dict), {})
+            metadata = {**(getattr(self.registry, "metadata", None) or {}), **(sibling.get("metadata") or {})}
+            stand_in = c.model_copy(
+                update={
+                    "contract_dict": {
+                        "version": "0.0.0",
+                        "info": {"title": c.entity, "target_layer": c.layer},
+                        "dataset": c.entity,
+                        "metadata": {**metadata, "environment": environment or metadata.get("environment", "unknown")},
+                        "observatory": sibling.get("observatory") or getattr(self.registry, "observatory", None) or {},
+                    }
+                }
+            )
+            self._report_failure(stand_in, c.layer, error, None, c.entity, c.entity)
+
     # ── Checkpoint helpers ─────────────────────────────────────────────────────
+
+    def _skip(
+        self,
+        c: RegistryContract,
+        layer: str,
+        summary: PipelineRunSummary,
+        finished_earlier: Set[str],
+        streak: "_FailureStreak",
+        resume_from_run: Optional[str],
+        failed_tables: FailedTables,
+        layers_with_new_data: set,
+    ) -> bool:
+        """Leave this table out: the run being resumed finished it, too many failed in a row, or a
+        table it reads did not load. The one rule for tables run one at a time and run together."""
+        if finished_earlier and self._checkpoint_keys(c, layer) & finished_earlier:
+            logger.info(f"  ⏭️ Skipping {c.entity} [{layer}] — already succeeded in run {resume_from_run}")
+            summary.append(c.entity, layer, "skipped_checkpoint")
+            # Its new data is there, loaded by the run being resumed: the next layer has work to do.
+            layers_with_new_data.add(layer)
+            return True
+        if streak.tripped:
+            logger.error(
+                f"🔴 Circuit breaker tripped: {streak.count} consecutive failures. "
+                f"Skipping {c.entity} to avoid wasted retries."
+            )
+            summary.append(c.entity, layer, "skipped_circuit_breaker")
+            return True
+        cause = failed_tables.read_by(c)
+        if cause:
+            logger.warning(f"  ⏭️ Skipping {c.entity} [{layer}]: it reads {cause}, which did not load")
+            summary.append(
+                c.entity, layer, "skipped_upstream_failed", error=f"not run: it reads {cause}, which did not load"
+            )
+            failed_tables.add(c)  # and so for whatever reads this one
+            return True
+        return False
+
+    def _checkpoint_keys(self, c: RegistryContract, layer: str) -> Set[str]:
+        """The names the run log may hold this table under: it records the dataset, not the entity."""
+        cd = getattr(c, "contract_dict", None) or {}
+        names = {c.entity, cd.get("dataset"), (cd.get("info") or {}).get("table_name")}
+        if cd:
+            names.add(self._landing_table_name(c))
+        return {self._checkpoint_key(layer, n) for n in names if n}
+
+    @staticmethod
+    def _checkpoint_key(layer: Any, name: Any) -> str:
+        return f"{layer or ''}:{str(name or '').replace('`', '').rsplit('.', 1)[-1]}".lower()
 
     def _load_checkpoint(self, pipeline_run_id: str) -> Set[str]:
         """Load succeeded entity keys from a previous pipeline run.
 
-        Returns a set of ``"layer:entity"`` strings that succeeded
+        Returns a set of ``"layer:dataset"`` strings that succeeded
         in the given run, so the current run can skip them.
+
+        The outcome is in ``status``. ``stage`` says what kind of run it was ("default"), so asking
+        it for 'succeeded' found nothing and every resume loaded finished tables again (2026-12-31).
         """
         succeeded: Set[str] = set()
         try:
@@ -2990,13 +3101,13 @@ class LakehousePipeline:
             if self.engine == "spark" and self.spark:
                 ref = resolve_run_log_ref(run_log_table, "spark")
                 rows = self.spark.sql(f"""
-                    SELECT data_layer, dataset, stage
+                    SELECT data_layer, dataset
                     FROM {ref}
                     WHERE pipeline_run_id = '{pipeline_run_id}'
-                      AND stage = 'succeeded'
+                      AND (status = 'succeeded' OR stage = 'succeeded')
                 """).collect()
                 for r in rows:
-                    succeeded.add(f"{r['data_layer']}:{r['dataset']}")
+                    succeeded.add(self._checkpoint_key(r["data_layer"], r["dataset"]))
             else:
                 # DuckDB or Polars fallback — read via polars
                 import polars as pl
@@ -3012,11 +3123,15 @@ class LakehousePipeline:
                 except Exception:
                     df = pl.read_parquet(run_log_table, storage_options=storage_opts)
 
-                filtered = df.filter((pl.col("pipeline_run_id") == pipeline_run_id) & (pl.col("stage") == "succeeded"))
-                for row in filtered.to_dicts():
-                    succeeded.add(f"{row.get('data_layer', '')}:{row.get('dataset', '')}")
+                for row in df.filter(pl.col("pipeline_run_id") == pipeline_run_id).to_dicts():
+                    if "succeeded" in (row.get("status"), row.get("stage")):
+                        succeeded.add(self._checkpoint_key(row.get("data_layer"), row.get("dataset")))
 
             logger.debug(f"Checkpoint loaded: {len(succeeded)} succeeded entities from run {pipeline_run_id}")
+            if not succeeded:
+                logger.warning(
+                    f"Run {pipeline_run_id} has no finished tables in the run log, so every table runs again"
+                )
         except Exception as e:  # pragma: no cover
             logger.warning(f"Failed to load checkpoint from run {pipeline_run_id}: {e}")  # pragma: no cover
 
@@ -3045,8 +3160,11 @@ class LakehousePipeline:
         """Wrap _process_single_contract with exponential-backoff retry and timeout.
 
         Delegates to :func:`lakelogic.core.retry.retry_call`.
-        If ``entity_timeout_minutes`` is set, each attempt is time-boxed.
+        If ``entity_timeout_minutes`` is set, each attempt is time-boxed. An attempt that passes its
+        limit is reported as a failure at once. It is retried only if it had not started writing
+        (``core.attempts``): a thread cannot be stopped, and two attempts must never write together.
         """
+        from lakelogic.core import attempts as _attempts
         from lakelogic.core.retry import retry_call
 
         def _timed_process(*args):
@@ -3057,19 +3175,26 @@ class LakehousePipeline:
 
                 # Use a thread with join(timeout) — works on all platforms
                 error_holder = [None]
+                attempt = _attempts.Attempt()
 
                 def _target():
-                    try:  # pragma: no cover
-                        self._process_single_contract(*args)  # pragma: no cover
-                    except Exception as e:  # pragma: no cover
-                        error_holder[0] = e  # pragma: no cover
+                    _attempts.attach(attempt)
+                    try:
+                        self._process_single_contract(*args)
+                    except Exception as e:
+                        error_holder[0] = e
 
                 t = threading.Thread(target=_target, daemon=True)
                 t.start()
                 t.join(timeout=entity_timeout_minutes * 60)
 
                 if t.is_alive():
-                    raise EntityTimeoutError(f"{entity_label} exceeded timeout of {entity_timeout_minutes} minutes")
+                    error = EntityTimeoutError(f"{entity_label} exceeded timeout of {entity_timeout_minutes} minutes")
+                    error.retryable = attempt.give_up()
+                    if not error.retryable:
+                        error.args = (f"{error.args[0]} while it was writing, so it was not tried again",)
+                    self._report_timeout(c, layer, summary, error, entity_timeout_minutes)
+                    raise error
                 if error_holder[0]:  # pragma: no cover
                     raise error_holder[0]  # pragma: no cover
             else:
@@ -3535,6 +3660,7 @@ class LakehousePipeline:
                         f"{processor._reader_failures[0]}"
                     )
 
+            begin_write()  # an attempt that passed its time limit stops here, before it writes anything
             _is_empty_run = (is_good_empty or rows_good == 0) and (is_bad_empty or rows_bad == 0 or rows_bad is None)
 
             if _is_empty_run:
@@ -3618,6 +3744,9 @@ class LakehousePipeline:
                 # seeing. `partial` is in the DEFAULT emit_on set, so this emits and reads
                 # as not-success on every consumer that already understands the enum.
                 _report["status"] = run_log_status(_status)
+                _attempt = current_attempt()
+                if _attempt is not None and _attempt.abandoned:
+                    _report["finished_after_time_limit"] = True
                 if _nothing_kept:
                     _report["all_rows_quarantined"] = True
                 # A run that read NOTHING is not the same as a run that processed
@@ -3648,7 +3777,13 @@ class LakehousePipeline:
                 except Exception as log_exc:  # pragma: no cover
                     logger.warning(f"Failed to write run log for {c.entity}: {log_exc}")  # pragma: no cover
 
+        except AttemptAbandoned as gone:
+            logger.info(f"  {c.entity} [{layer}]: {gone}")  # its time limit was already reported as the failure
         except Exception as e:
+            _attempt = current_attempt()
+            if _attempt is not None and _attempt.abandoned:
+                logger.warning(f"  {c.entity} [{layer}] failed after its time limit was reported: {e}")
+                raise
             # Enrich auth/permission errors with the active identity so
             # operators immediately know *which* principal was rejected.
             _identity_hint = ""
@@ -3677,72 +3812,91 @@ class LakehousePipeline:
                 duration_seconds=round(time.monotonic() - _started, 1),
             )
 
-            # Write run log with failed status so the failure is auditable
-            try:
-                from lakelogic.core.run_log import write_run_log
-
-                # Never let the enrichment cost us the log entry itself. This whole
-                # block sits under `except Exception: pass`, so anything raised while
-                # BUILDING the failure record silently discards the record — the run
-                # would fail with nothing written explaining why.
-                try:
-                    from lakelogic.core.run_log import capture_failure
-
-                    _failure = capture_failure(e)
-                except Exception:  # pragma: no cover - defensive
-                    _failure = {"error_message": str(e).splitlines()[0][:500] if str(e) else type(e).__name__}
-                _report = getattr(processor, "last_report", None) if "processor" in dir() else None
-                if _report:
-                    _report["status"] = "failed"
-                    _report.update(_failure)
-                    write_run_log(
-                        _report,
-                        processor.contract,
-                        engine_name=processor.engine_name,
-                        run_log_mode=processor._run_log_mode,
-                    )
-                else:
-                    # Failure occurred before processor built a report — write minimal entry
-                    from datetime import datetime, timezone
-                    from uuid import uuid4
-
-                    _minimal = {
-                        "run_id": str(uuid4()),
-                        "pipeline_run_id": self.run_id,
-                        "engine": self.engine,
-                        "contract": _title or c.entity,
-                        "dataset": _table_name or c.entity,
-                        "data_layer": layer,
-                        "domain": getattr(self.registry, "domain", None),
-                        "system": getattr(self.registry, "system", None),
-                        "environment": (c.contract_dict or {}).get("metadata", {}).get("environment", "unknown"),
-                        "timestamp": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-                        "status": "failed",
-                        **_failure,
-                    }
-                    # Use processor.contract if available (already constructed);
-                    # fall back to building a minimal contract from the raw dict.
-                    _dc = None
-                    if "processor" in dir() and processor is not None:
-                        _dc = processor.contract  # pragma: no cover
-                    if _dc is None and c.contract_dict:
-                        try:
-                            _dc = DataContract(**c.contract_dict)
-                        except Exception:
-                            pass  # Contract itself is invalid — can't construct
-                    if _dc:
-                        write_run_log(
-                            _minimal,
-                            _dc,
-                            engine_name=self.engine,
-                            run_log_mode=getattr(processor, "_run_log_mode", None) if "processor" in dir() else None,
-                        )
-                    else:
-                        logger.debug(f"Could not write failure run log for {c.entity}: no valid contract available")
-            except Exception as log_exc:
-                logger.debug(f"Could not write failure run log for {c.entity}: {log_exc}")
+            self._report_failure(c, layer, e, locals().get("processor"), _title, _table_name)
 
             raise  # Fail fast for orchestrator auto-retries
+
+    def _report_timeout(
+        self, c: RegistryContract, layer: str, summary: PipelineRunSummary, error: Exception, minutes: float
+    ) -> None:
+        """A table that passed its limit FAILED: in the summary (``timeout`` was not counted as a
+        failure, so the job ended as a success), in the run log and to LakeLogic."""
+        info = (getattr(c, "contract_dict", None) or {}).get("info") or {}
+        table = self._landing_table_name(c) if getattr(c, "contract_dict", None) else ""
+        logger.error(f"❌ {c.entity} [{layer}] {error}")
+        summary.append(
+            c.entity, layer, "failed", error=str(error), table_name=table, duration_seconds=round(minutes * 60, 1)
+        )
+        self._report_failure(c, layer, error, None, info.get("title") or c.entity, table)
+
+    def _report_failure(
+        self, c: RegistryContract, layer: str, error: BaseException, processor: Any, title: str, table_name: str
+    ) -> None:
+        """Record that this table failed, in the run log and to LakeLogic. Never raises."""
+        # Write run log with failed status so the failure is auditable
+        try:
+            from lakelogic.core.run_log import write_run_log
+
+            # Never let the enrichment cost us the log entry itself. This whole
+            # block sits under `except Exception: pass`, so anything raised while
+            # BUILDING the failure record silently discards the record — the run
+            # would fail with nothing written explaining why.
+            try:
+                from lakelogic.core.run_log import capture_failure
+
+                _failure = capture_failure(error)
+            except Exception:  # pragma: no cover - defensive
+                _failure = {"error_message": str(error).splitlines()[0][:500] if str(error) else type(error).__name__}
+            _report = getattr(processor, "last_report", None)
+            if _report:
+                _report["status"] = "failed"
+                _report.update(_failure)
+                write_run_log(
+                    _report,
+                    processor.contract,
+                    engine_name=processor.engine_name,
+                    run_log_mode=processor._run_log_mode,
+                )
+            else:
+                # Failure occurred before processor built a report — write minimal entry
+                from datetime import datetime, timezone
+                from uuid import uuid4
+
+                _minimal = {
+                    "run_id": str(uuid4()),
+                    "pipeline_run_id": self.run_id,
+                    "engine": self.engine,
+                    "contract": title or c.entity,
+                    "dataset": table_name or c.entity,
+                    "data_layer": layer,
+                    "domain": getattr(self.registry, "domain", None),
+                    "system": getattr(self.registry, "system", None),
+                    "environment": (c.contract_dict or {}).get("metadata", {}).get("environment", "unknown"),
+                    "timestamp": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+                    "status": "failed",
+                    **_failure,
+                }
+                # Use processor.contract if available (already constructed);
+                # fall back to building a minimal contract from the raw dict.
+                _dc = None
+                if processor is not None:
+                    _dc = processor.contract  # pragma: no cover
+                if _dc is None and c.contract_dict:
+                    try:
+                        _dc = DataContract(**c.contract_dict)
+                    except Exception:
+                        pass  # Contract itself is invalid — can't construct
+                if _dc:
+                    write_run_log(
+                        _minimal,
+                        _dc,
+                        engine_name=self.engine,
+                        run_log_mode=getattr(processor, "_run_log_mode", None),
+                    )
+                else:
+                    logger.debug(f"Could not write failure run log for {c.entity}: no valid contract available")
+        except Exception as log_exc:
+            logger.debug(f"Could not write failure run log for {c.entity}: {log_exc}")
 
     def _execute_wave_parallel(
         self,
@@ -3761,28 +3915,53 @@ class LakehousePipeline:
         retry_attempts: int = 1,
         retry_base_wait_seconds: int = 30,
         entity_timeout_minutes: Optional[int] = None,
+        finished_earlier: Optional[Set[str]] = None,
+        streak: Optional["_FailureStreak"] = None,
+        resume_from_run: Optional[str] = None,
+        failed_tables: Optional[FailedTables] = None,
     ) -> None:
-        """Execute a wave of independent contracts in parallel using threads."""
-        errors: List[Exception] = []
+        """Execute a wave of independent contracts in parallel using threads. A table that fails is in
+        the summary and in ``failed_tables``; the run carries on with the tables that do not read it."""
+        streak = streak or _FailureStreak()
+        failed_tables = failed_tables if failed_tables is not None else FailedTables()
 
         def _run_contract(c: RegistryContract) -> None:
             with logger.contextualize(entity=c.entity):
-                self._process_contract_with_retry(
+                if self._skip(
                     c,
                     layer,
                     summary,
-                    dry_run,
-                    run_log_mode,
-                    reprocess_from,
-                    reprocess_to,
-                    reprocess_column,
-                    reprocess_values,
-                    lookback_days,
+                    finished_earlier or set(),
+                    streak,
+                    resume_from_run,
+                    failed_tables,
                     layers_with_new_data,
-                    retry_attempts=retry_attempts,
-                    retry_base_wait_seconds=retry_base_wait_seconds,
-                    entity_timeout_minutes=entity_timeout_minutes,
-                )
+                ):
+                    return
+                ok = False
+                try:
+                    _load(c)
+                    ok = True
+                finally:
+                    streak.record(ok)
+
+        def _load(c: RegistryContract) -> None:
+            self._process_contract_with_retry(
+                c,
+                layer,
+                summary,
+                dry_run,
+                run_log_mode,
+                reprocess_from,
+                reprocess_to,
+                reprocess_column,
+                reprocess_values,
+                lookback_days,
+                layers_with_new_data,
+                retry_attempts=retry_attempts,
+                retry_base_wait_seconds=retry_base_wait_seconds,
+                entity_timeout_minutes=entity_timeout_minutes,
+            )
 
         with ThreadPoolExecutor(max_workers=min(max_workers, len(wave))) as executor:
             futures = {executor.submit(_run_contract, c): c for c in wave}
@@ -3791,11 +3970,10 @@ class LakehousePipeline:
                 try:
                     future.result()
                 except Exception as e:
-                    errors.append(e)
-                    logger.error(f"❌ Parallel execution failed for {c.entity}: {e}")
-
-        if errors:
-            raise errors[0]  # Fail fast with first error
+                    failed_tables.add(c)
+                    logger.error(f"❌ {c.entity} [{layer}] failed: {e}")
+                    if not any(r.get("contract") == c.entity and r.get("layer") == layer for r in summary.results):
+                        summary.append(c.entity, layer, "failed", error=_error_text(e))
 
     # ── DAG Visualization ────────────────────────────────────────────────────
 

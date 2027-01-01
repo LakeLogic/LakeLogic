@@ -86,6 +86,9 @@ def retry_call(
                 logger.info(f"✅ {label} succeeded on attempt {attempt}/{max_total_attempts}")
             return result
         except retry_on as e:
+            # An error may say that trying again is unsafe (a table still writing past its limit).
+            if getattr(e, "retryable", True) is False:
+                raise
             tb_str = _tb.format_exc()
             if attempt < max_total_attempts:
                 # Coerce to at least 0 to prevent ValueError on time.sleep if user passes negative

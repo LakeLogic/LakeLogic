@@ -647,6 +647,9 @@ class DomainRegistry(BaseModel):
     # Populated by from_yaml; lets a caller explain why a contract has the owner it has.
     _ownership_provenance: Dict[str, Any] = {}
     _inferred_dependencies: Dict[str, List[str]] = {}
+    # Contracts listed and enabled whose file is not there, with the path looked for. Tools that
+    # only read the registry carry on without them; a pipeline run fails them by name.
+    _missing_contracts: List[Tuple[RegistryContract, str]] = []
 
     @model_validator(mode="after")
     def validate_unique_entities(self) -> "DomainRegistry":
@@ -824,6 +827,7 @@ class DomainRegistry(BaseModel):
 
         # 3. Resolve actual DataContracts and absolute paths
         _ownership_provenance: Dict[str, Any] = {}
+        registry._missing_contracts = []
 
         for c in registry.contracts:
             if not c.enabled:
@@ -851,6 +855,7 @@ class DomainRegistry(BaseModel):
             if not c_path.exists():
                 logger.warning(f"Contract file not found: {c_path}")
                 c.enabled = False
+                registry._missing_contracts.append((c, str(c_path)))
                 continue
 
             c.resolved_path = str(c_path)
