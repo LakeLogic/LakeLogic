@@ -612,7 +612,7 @@ def render_markdown(catalogue: Dict[str, Any]) -> Dict[str, str]:
                 ("Layer", "layer"),
                 ("System", "system"),
                 ("Version", "version"),
-                ("Kept for", "retention"),
+                ("Data retention", "retention"),
             ):
                 facts.append([text, _md(item[key] or "Not set")])
             if item["source_file"]:

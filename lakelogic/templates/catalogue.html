@@ -107,7 +107,7 @@ const item = (x) => {
   const facts = [['Business owner', person(x.owner)], ['Data steward', person(x.steward)]]
   if (x.also_called?.length) facts.push(['Also called', e(x.also_called.join(', '))])
   if (x.unit) facts.push(['Unit', e(x.unit)])
-  if (d) facts.push(['Kept for', d.retention ? e(d.retention) : tag('Not set', 'w')])
+  if (d) facts.push(['Data retention', d.retention ? e(d.retention) : tag('Not set', 'w')])
   if (d?.source_file) facts.push(['Contract', `<code>${e(d.source_file)}</code>`])
   const tags = [x.lifecycle, d?.layer, d?.version && 'v' + d.version].filter(Boolean)
   return `${crumb(domainLink(x.domain), `<a href="#${KINDS[x.kind][1]}">${KINDS[x.kind][0]}</a>`)}<h1>${e(x.name)}</h1><p class="lead">${says(x)}</p>${tags.length ? `<div class="tags">${tags.map((t) => tag(t)).join('')}</div>` : ''}<div class="two"><div>${body[x.kind](x)}</div><aside><dl>${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></aside></div>`
