@@ -4,12 +4,56 @@ Breaking Change Detection gate.
 Detects schema changes that break downstream consumers:
 - Field removals
 - Type changes
-- Required field changes
+- A required field that may now be empty
 """
 
+import subprocess
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from lakelogic.core import types
 from lakelogic.gates.base import ContractGate, GateResult, GateStatus
+
+
+def _type(value: Any) -> str:
+    """One name per type: changing ``int`` to ``integer`` breaks nobody."""
+    name = "".join(str(value or "").lower().split())
+    return types.spec_for(name).logical if types.is_known(name) else name
+
+
+def contract_at(ref: str, path: Path) -> Optional[str]:
+    """The contract file's text at a Git branch, tag or commit, or None if it did not exist there.
+
+    Raises ValueError when the comparison cannot be made: a check that cannot run must not pass.
+    """
+
+    def git(*args: str) -> "subprocess.CompletedProcess[str]":
+        return subprocess.run(
+            ["git", *args], cwd=path.parent, capture_output=True, text=True, encoding="utf-8", timeout=30
+        )
+
+    path = path.resolve()
+    if not ref.strip() or ref.startswith("-"):
+        raise ValueError(f"'{ref}' is not a Git branch, tag or commit.")
+    try:
+        if git("rev-parse", "--is-inside-work-tree").returncode != 0:
+            raise ValueError(f"{path.name} is not in a Git repository, so there is no earlier version to compare with.")
+        if git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode != 0:
+            raise ValueError(
+                f"Git has no '{ref}' here. In a pull request workflow, fetch it first "
+                "(GitHub: fetch-depth: 0) and use its remote name, such as origin/main."
+            )
+        listed = git("ls-tree", "--name-only", ref, "--", f"./{path.name}")
+        if listed.returncode != 0:
+            raise ValueError(f"Git could not look up {path.name} at '{ref}': {listed.stderr.strip()}")
+        if not listed.stdout.strip():
+            return None
+        shown = git("show", f"{ref}:./{path.name}")
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"Git could not be run: {exc}") from exc
+    if shown.returncode != 0:
+        raise ValueError(f"Git could not read {path.name} at '{ref}': {shown.stderr.strip()}")
+    return shown.stdout
 
 
 class BreakingChangeGate(ContractGate):
@@ -19,7 +63,7 @@ class BreakingChangeGate(ContractGate):
     A breaking change is:
     - Removal of a field
     - Type change of an existing field
-    - Removal of a required field constraint
+    - A required field that is no longer required, so readers may now meet empty values
     """
 
     def __init__(self, strict: bool = False):
@@ -40,7 +84,7 @@ class BreakingChangeGate(ContractGate):
             return GateResult(
                 gate_name=self.name,
                 status=GateStatus.SKIPPED,
-                message="No previous contract version provided (skipping comparison).",
+                message="No previous contract version provided. Name one with --against, such as origin/main.",
                 details={"reason": "no_baseline"},
             )
 
@@ -72,13 +116,16 @@ class BreakingChangeGate(ContractGate):
 
             # Simple type comparison (full type matching would be more complex)
             if hasattr(current_field, "type") and hasattr(previous_field, "type"):
-                if current_field.type != previous_field.type:
+                if _type(current_field.type) != _type(previous_field.type):
                     violations.append(f"Type changed: '{field_name}' ({previous_field.type} → {current_field.type})")
+
+            if getattr(previous_field, "required", False) and not getattr(current_field, "required", False):
+                violations.append(f"No longer required: '{field_name}' may now be empty")
 
         if violations:
             return GateResult(
                 gate_name=self.name,
-                status=GateStatus.FAILED if not self.strict else GateStatus.FAILED,
+                status=GateStatus.FAILED,
                 message=f"Breaking changes detected ({len(violations)})",
                 details={
                     "version_current": contract.info.version if contract.info else None,
