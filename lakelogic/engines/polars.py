@@ -10,6 +10,7 @@ from loguru import logger
 from lakelogic.core.markers import CARRIED_MARKERS
 from lakelogic.core.pattern_sql import for_duckdb
 from lakelogic.engines.duckdb_sql import duckdb_candidates, reads_a_list_by_position, unescape_spark_literals
+from lakelogic.engines.polars_rounding import as_decimal
 from lakelogic.engines.polars_sql import SQLContext
 from lakelogic.engines.polars_version import KEEP_EMPTY
 from lakelogic.engines.base import (
@@ -82,6 +83,8 @@ class PolarsAdapter(EngineAdapter):
     Polars execution engine for LakeLogic.
     Supports row-level validation, aggregate metrics, and SQL-first transformations.
     """
+
+    RULES_READ_AS_SPARK = False
 
     _link_cache: Dict[str, pl.LazyFrame] = {}
     engine_name: str = "polars"
@@ -570,6 +573,8 @@ class PolarsAdapter(EngineAdapter):
         or timestamp by parsing: Polars 2 removed that cast."""
         if source == pl.String and (isinstance(target, pl.Datetime) or target in (pl.Datetime, pl.Date)):
             return cls._spark_string_to_datetime(col, pl.Datetime("us") if target is pl.Datetime else target)
+        if isinstance(target, pl.Decimal):
+            return as_decimal(col, source, target)
         return col.cast(target, strict=False)
 
     def _regex_sql(self, field: str, pattern: str) -> str:
@@ -792,7 +797,7 @@ class PolarsAdapter(EngineAdapter):
             return extracted.str.to_date(strict=False)
 
         dtype = self._to_polars_dtype(cfg.cast) or pl.Utf8
-        return extracted.cast(dtype, strict=False)
+        return self._cast_as(extracted, pl.String, dtype)
 
     def _all_as_text(self, schema) -> list:
         """Every column but LakeLogic's own as text, for ``cast_to_string`` (raw Bronze).
@@ -947,7 +952,11 @@ class PolarsAdapter(EngineAdapter):
                     exprs.append(cast_expr.alias(field.name))
                 else:
                     is_decimal = isinstance(dtype, pl.Decimal) or dtype == pl.Decimal
-                    if is_decimal and current_dtype != pl.Utf8 and not isinstance(current_dtype, pl.Decimal):
+                    if isinstance(dtype, pl.Decimal) and (
+                        current_dtype in (pl.String, pl.Float32, pl.Float64) or isinstance(current_dtype, pl.Decimal)
+                    ):
+                        cast_expr = as_decimal(pl.col(field.name), current_dtype, dtype)
+                    elif is_decimal and current_dtype != pl.Utf8 and not isinstance(current_dtype, pl.Decimal):
                         # A number -> Decimal cast RAISES on overflow even with strict=False
                         # ("decimal precision 10 can't fit values with 11 digits"), crashing
                         # the whole contract. Via text, an overflow is a null — quarantined on
@@ -1214,14 +1223,9 @@ class PolarsAdapter(EngineAdapter):
                     .collect()
                     .to_series()
                 )
-                # An empty key gives an unknown result, as NULL IN (...) does in SQL, and an
-                # unknown result rejects the row: the same as on the other engines.
-                lf = lf.with_columns(
-                    pl.when(pl.col(spec["field"]).is_null())
-                    .then(None)
-                    .otherwise(pl.col(spec["field"]).is_in(keys.implode()))
-                    .alias(col)
-                )
+                # An empty value names no record, so it passes: the same as on the other engines.
+                field = pl.col(spec["field"])
+                lf = lf.with_columns((field.is_null() | field.is_in(keys.implode())).alias(col))
             else:
                 ts_type = schema[spec["event_ts"]]
                 window = (
@@ -1267,6 +1271,8 @@ class PolarsAdapter(EngineAdapter):
                 rule_sql = (
                     f'"{native_rule_cols[i]}"'
                     if i in native_rule_cols
+                    else self._normalize_sql(rule.sql)
+                    if self._is_built_rule(rule)
                     else unescape_spark_literals(self._normalize_sql(rule.sql))
                 )
                 rule_exprs.append(f"CAST(({rule_sql}) AS BOOLEAN) as {prefix}{i}")
@@ -1642,6 +1648,8 @@ class PolarsAdapter(EngineAdapter):
                         isinstance(dtype, pl.Datetime) or dtype in (pl.Datetime, pl.Date)
                     ):
                         exprs.append(self._spark_string_to_datetime(pl.col(col), dtype).alias(col))
+                    elif isinstance(dtype, pl.Decimal):
+                        exprs.append(as_decimal(pl.col(col), src, dtype, empty_if_too_big=False).alias(col))
                     else:
                         exprs.append(pl.col(col).cast(dtype, strict=False).alias(col))
                 if exprs:

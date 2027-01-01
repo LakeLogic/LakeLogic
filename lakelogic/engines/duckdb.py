@@ -72,6 +72,8 @@ class DuckDBAdapter(EngineAdapter):
     transformations using DuckDB's in-process SQL engine.
     """
 
+    RULES_READ_AS_SPARK = False
+
     engine_name: str = "duckdb"
 
     def __init__(self, contract, connection=None, trace=None):
@@ -1385,7 +1387,9 @@ class DuckDBAdapter(EngineAdapter):
             # Build rule evaluation expressions
             rule_cols = []
             for i, rule in enumerate(row_rules):
-                rule_sql = self._duck_expr(self._normalize_spark_sql(rule.sql), current_table)
+                rule_sql = self._normalize_spark_sql(rule.sql)
+                if not self._is_built_rule(rule):
+                    rule_sql = self._duck_expr(rule_sql, current_table)
                 rule_cols.append(f"CAST(({rule_sql}) AS BOOLEAN) AS {prefix}{i}")
 
             if rule_cols:

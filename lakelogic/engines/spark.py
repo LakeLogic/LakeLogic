@@ -8,7 +8,7 @@ from lakelogic.core.markers import CARRIED_MARKERS
 from lakelogic.core.models import runtime_category
 from lakelogic.core.plain_values import plain_text
 from lakelogic.core.sql_source import replace_source_table
-from lakelogic.engines.base import EngineAdapter, dataset_rule_verdict, null_means_no_rows
+from lakelogic.engines.base import EngineAdapter, dataset_rule_verdict, null_means_no_rows, spark_literal
 
 from ..core import types as _types
 
@@ -16,6 +16,36 @@ from ..core import types as _types
 def _is_extraction_lineage(column: str) -> bool:
     """A column the extraction engine writes about HOW a row was read (``engines.llm``)."""
     return column.startswith("_lakelogic_llm_") or column == "_lakelogic_extraction_confidence"
+
+
+def _whole_text_end(pattern: str) -> str:
+    """``pattern`` with each ``$`` meaning the end of the text. Java's ``$`` also matches before a
+    final line break, so ``^[A-Z]$`` accepted "A" plus a line break on Spark and nowhere else."""
+    if re.search(r"\(\?[a-z]*m", pattern):  # (?m): the author asked for line ends
+        return pattern
+    out, i, in_class = [], 0, False
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        in_class = c == "[" or (in_class and c != "]")
+        out.append("\\z" if c == "$" and not in_class else c)
+        i += 1
+    return "".join(out)
+
+
+def _not_true(column: str):
+    """A rule failed: its result is false or unknown.
+
+    Written as ``NOT coalesce(rule, false)`` and never ``rule IS NULL OR NOT rule``. Spark turns the
+    second into ``x NOT IN (SELECT ...)`` when the rule reads another table, and one empty key in that
+    table then makes every missing value "unknown", so rows that break the rule passed as good.
+    """
+    from pyspark.sql import functions as F
+
+    return ~F.coalesce(F.col(column), F.lit(False))
 
 
 class SparkAdapter(EngineAdapter):
@@ -37,8 +67,11 @@ class SparkAdapter(EngineAdapter):
 
     def _regex_sql(self, field: str, pattern: str) -> str:
         """Spark SQL regex predicate — Spark has no ``REGEXP_MATCHES``; use RLIKE."""
-        esc = str(pattern).replace("'", "''")
-        return f"{self._quote_ident(field)} RLIKE '{esc}'"
+        return f"{self._quote_ident(field)} RLIKE {spark_literal(_whole_text_end(str(pattern)))}"
+
+    def _format_literal(self, value: Any) -> str:
+        """Text as Spark reads it: ``'O''Brien'`` is ``OBrien`` to Spark."""
+        return spark_literal(value) if isinstance(value, str) else super()._format_literal(value)
 
     def execute(self, df: Any) -> Tuple[Any, Any]:
         """
@@ -141,7 +174,7 @@ class SparkAdapter(EngineAdapter):
             for i, rule in enumerate(pre_rules):
                 col_name = f"_rule_{i}"
                 error_msg = f"[pre] Rule failed: {plain_text(rule.name)} ({rule.sql})"
-                cond = F.col(col_name).isNull() | ~F.col(col_name)
+                cond = _not_true(col_name)
                 error_exprs.append(F.when(cond, F.lit(error_msg)).otherwise(None))
                 category_exprs.append(F.when(cond, F.lit(runtime_category(rule))).otherwise(None))
 
@@ -198,7 +231,7 @@ class SparkAdapter(EngineAdapter):
             for i, rule in enumerate(post_rules):
                 col_id = f"_post_rule_{i}"
                 error_msg = f"[post] Rule failed: {plain_text(rule.name)} ({rule.sql})"
-                cond = F.col(col_id).isNull() | ~F.col(col_id)
+                cond = _not_true(col_id)
                 post_error_exprs.append(F.when(cond, F.lit(error_msg)).otherwise(None))
                 post_cat_exprs.append(F.when(cond, F.lit(runtime_category(rule))).otherwise(None))
 

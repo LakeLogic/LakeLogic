@@ -5,7 +5,8 @@ places (12.34 / 100.00 = 0.12) and two 3-place rates multiply to three (0.175 * 
 one contract gave different numbers on different engines, with no error. :class:`SQLContext` runs:
 
 * ``a / b`` in floating point, as DuckDB does, when either side is (or may be) a decimal;
-* ``a * b`` of two decimals at the sum of their scales, as SQL does.
+* ``a * b`` of two decimals at the sum of their scales, as SQL does;
+* ``ROUND`` and ``CAST(... AS DECIMAL)`` with halves away from zero (``polars_rounding``).
 
 A factor of one is put beside the operator (``a * CAST(1 AS DOUBLE) / b``) and nothing else in the
 query text changes: operators of equal precedence read left to right, so it lands on the operand.
@@ -21,6 +22,7 @@ import polars as pl
 from loguru import logger
 
 from lakelogic.core.pattern_sql import for_polars
+from lakelogic.engines.polars_rounding import FLOAT, ROUNDS, TEXT, round_half_up
 from lakelogic.engines.polars_version import IS_POLARS_2
 
 #: 38 digits in all; past this many decimal places the whole-number part starts to run out.
@@ -59,9 +61,25 @@ class SQLContext(pl.SQLContext):
             raise pl.exceptions.SQLInterfaceError("unsupported function 'regexp_replace'")
         if "~" in query:
             query = for_polars(query)
+        # First, because it writes an expression out twice and each copy's products need their digits.
+        query = round_half_up(query, *self._column_types()) if ROUNDS.search(query) else query
         if "/" in query or "*" in query:
             query = keep_decimals(query, self._decimal_scales())
         return super().execute(query, eager=eager)
+
+    def _column_types(self) -> Tuple[Dict[str, Optional[int]], Dict[str, str]]:
+        """The decimal scales, and which of the other columns are floats or text."""
+        kinds: Dict[str, set] = {}
+        for frame in self._ll_frames.values():
+            try:
+                schema = frame.collect_schema() if hasattr(frame, "collect_schema") else frame.schema
+            except Exception:  # noqa: BLE001 - the query itself reports a broken frame
+                continue
+            for name, dtype in schema.items():
+                kind = FLOAT if dtype in (pl.Float32, pl.Float64) else TEXT if dtype == pl.String else ""
+                kinds.setdefault(name.lower(), set()).add(kind)
+        # Two tables may share a column name: only a type they agree on is used.
+        return self._decimal_scales(), {n: k.copy().pop() for n, k in kinds.items() if len(k) == 1 and "" not in k}
 
     def _decimal_scales(self) -> Dict[str, Optional[int]]:
         """Column name -> decimal scale, or None for a column that is not a decimal."""
