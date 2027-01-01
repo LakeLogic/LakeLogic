@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 from collections.abc import Mapping
+from copy import copy
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -2683,6 +2684,8 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
             max_version = incoming.groupby(primary_key)[version_column].transform("max")
             incoming[current_flag] = incoming[version_column] == max_version
             # Chain effective_to: older versions point to the next version's effective_from
+            # (as objects: a column of empty dates refuses text, even when no row is closed)
+            incoming[effective_to] = incoming[effective_to].astype(object)
             incoming.loc[~incoming[current_flag], effective_to] = now_value
 
         return incoming
@@ -2997,18 +3000,211 @@ def _scd2_frames(existing, incoming, primary_key: List[str], scd2_cfg: Dict[str,
     return merged
 
 
+REPLACE_PARTITIONS = "replace_partitions"
+
+_NO_PARTITION_REPLACE = "cannot replace only some partitions; use a delta, iceberg, ducklake or parquet target"
+
+
+def _as_partition_replace(contract: Any, output_format: Optional[str]) -> Any:
+    """The contract as the write paths see it for ``strategy: replace_partitions``: an overwrite
+    limited to the partitions the batch holds, which is what a reprocess already does.
+
+    Refuses whatever could not keep the other partitions, rather than writing something else.
+    """
+    mat = contract.materialization
+    name = getattr(contract, "dataset", None) or "this table"
+    if not list(getattr(mat, "partition_by", None) or []):
+        raise ValueError(f"{name}: strategy replace_partitions needs partition_by: the columns whose rows are replaced")
+    fmt = str(output_format or getattr(mat, "format", None) or "").lower()
+    if fmt in ("dlt", "database"):
+        raise ValueError(f"{name}: format {fmt} {_NO_PARTITION_REPLACE}")
+    for sec in getattr(mat, "secondary_targets", None) or []:
+        if not _secondary_target_as_mapping(sec).get("strategy"):
+            raise ValueError(
+                f"{name}: a secondary target {_NO_PARTITION_REPLACE}, so give it its own strategy (merge, for example)"
+            )
+    policy = getattr(mat, "reprocess_policy", None)
+    changes = {
+        "strategy": "overwrite",
+        "reprocess_policy": policy if policy == "overwrite_partition_safe" else "overwrite_partition",
+    }
+
+    def with_changes(thing: Any, new: Dict[str, Any]) -> Any:
+        if hasattr(thing, "model_copy"):
+            return thing.model_copy(update=new)
+        copied = copy(thing)
+        for key, value in new.items():
+            setattr(copied, key, value)
+        return copied
+
+    return with_changes(contract, {"materialization": with_changes(mat, changes)})
+
+
+REPLACE_KEYS = "replace_keys"
+_GONE, _ROW = "__ll_key_{}", "__ll_row"
+
+
+def _as_key_replace(contract: Any, output_format: Optional[str]) -> Tuple[Any, List[str]]:
+    """``(the contract as an append, its keys)`` for ``strategy: replace_keys``: every row the table
+    holds for a key this load brings is replaced by the load's rows for it, however many of each.
+
+    An invoice sent again with fewer lines is the case: a merge on the line would leave the old lines,
+    and partitions are for days, not for one folder per invoice.
+    """
+    mat = contract.materialization
+    name = getattr(contract, "dataset", None) or "this table"
+    keys = [str(k) for k in getattr(mat, "replace_keys", None) or []]
+    if not keys:
+        raise ValueError(f"{name}: strategy replace_keys needs replace_keys: the columns whose rows are replaced")
+    fmt = str(output_format or getattr(mat, "format", None) or "").lower()
+    if fmt and fmt not in ("delta", "iceberg", "ducklake"):
+        raise ValueError(f"{name}: format {fmt} cannot replace rows by key; use a delta, iceberg or ducklake target")
+    for sec in getattr(mat, "secondary_targets", None) or []:
+        if not _secondary_target_as_mapping(sec).get("strategy"):
+            raise ValueError(f"{name}: a secondary target cannot replace rows by key, so give it its own strategy")
+    changed = mat.model_copy(update={"strategy": "append"})
+    return contract.model_copy(update={"materialization": changed}), keys
+
+
+def _need_replace_keys(columns: Iterable[str], keys: List[str], target: str) -> None:
+    missing = [k for k in keys if k not in set(columns)]
+    if missing:
+        raise ValueError(
+            f"{target}: replace_keys needs the column(s) {', '.join(missing)} in the data. Nothing was written."
+        )
+
+
+def _replace_keys_delta_rs(table: Any, arrow_data: Any, keys: List[str], add_columns: bool) -> None:
+    """One MERGE: the load's keys delete what the table holds for them, and its rows are inserted.
+    A failure leaves the table as it was. A row with no key replaces nothing and is added."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    held = arrow_data.select(keys).group_by(keys).aggregate([])
+    for k in keys:
+        held = held.filter(pc.is_valid(held.column(k)))
+    gone = {_GONE.format(i): held.column(k).combine_chunks() for i, k in enumerate(keys)}
+    rows = arrow_data.append_column(_ROW, pa.array([True] * arrow_data.num_rows, pa.bool_()))
+    marks = pa.table({**gone, _ROW: pa.array([False] * held.num_rows, pa.bool_())})
+    source = pa.concat_tables([rows, marks], promote_options="default")
+    on = " AND ".join(f'target."{k}" = source."{_GONE.format(i)}"' for i, k in enumerate(keys))
+    (
+        table.merge(source=source, predicate=on, source_alias="source", target_alias="target", merge_schema=add_columns)
+        .when_matched_delete()
+        .when_not_matched_insert(
+            updates={f'"{c}"': f'source."{c}"' for c in arrow_data.schema.names}, predicate=f"source.{_ROW}"
+        )
+        .execute()
+    )
+
+
+def _replace_keys_spark(  # pragma: no cover - needs Spark
+    spark: Any, df: Any, target: str, keys: List[str], output_format: str, contract: Any
+) -> None:
+    """The same single MERGE on Spark, for a catalog table or a Delta path."""
+    from pyspark.sql import functions as F
+
+    _need_replace_keys(df.columns, keys, target)
+    name = target[len("table:") :] if target.startswith("table:") else f"delta.`{target}`"
+    _spark_add_merge_columns(spark, name, spark.table(name).schema, df, contract)
+    # Read once: the keys and the rows must come from the same data. A frame of its own is cached: on
+    # Databricks serverless a released frame cannot be used again, and the caller still counts ``df``.
+    df, cached = df.select("*"), True
+    try:
+        df = df.persist()
+    except Exception as exc:  # older Databricks serverless has no cache at all
+        if "NOT_SUPPORTED" not in str(exc):
+            raise
+        cached = False
+    view = f"_lakelogic_replace_{abs(hash((name, id(df)))) & 0xFFFFFF:06x}"
+    try:
+        marks = df.select(*[F.col(f"`{k}`").alias(_GONE.format(i)) for i, k in enumerate(keys)]).dropna().distinct()
+        rows = df.withColumn(_ROW, F.lit(True))
+        rows.unionByName(marks.withColumn(_ROW, F.lit(False)), allowMissingColumns=True).createOrReplaceTempView(view)
+        on = " AND ".join(f"t.`{k}` = s.`{_GONE.format(i)}`" for i, k in enumerate(keys))
+        names = ", ".join(f"`{c}`" for c in df.columns)
+        values = ", ".join(f"s.`{c}`" for c in df.columns)
+        spark.sql(
+            f"MERGE INTO {name} t USING {view} s ON {on} WHEN MATCHED THEN DELETE "
+            f"WHEN NOT MATCHED AND s.{_ROW} THEN INSERT ({names}) VALUES ({values})"
+        )
+    finally:
+        spark.catalog.dropTempView(view)
+        if cached:
+            df.unpersist()
+
+
+def _need_partition_columns(columns: Iterable[str], partition_by: List[str], target: str) -> None:
+    """A partition column the data lacks is normally dropped from the layout. Here it says which
+    rows go, so going on without it would replace too much."""
+    missing = [c for c in partition_by if c not in set(columns)]
+    if missing:
+        raise ValueError(
+            f"{target}: replace_partitions needs the partition column(s) {', '.join(missing)} in the data. "
+            "Nothing was written."
+        )
+
+
+def _spark_replace_table_partitions(  # pragma: no cover - needs Spark
+    spark: Any, df: Any, table_name: str, output_format: str, add_columns: bool = False
+) -> None:
+    """Replace the partitions ``df`` holds in an existing TABLE.
+
+    ``saveAsTable`` in overwrite mode rebuilds an Iceberg, Parquet or ORC table whatever the
+    partition overwrite mode says, so one reprocessed day used to delete every other day. Delta
+    honours the mode there, but goes through its replace-table command, which can fail while it
+    updates the catalog after the rows are committed; its own partition write does not.
+    """
+    if output_format == "delta":
+        write = df.writeTo(table_name)
+        (write.option("mergeSchema", "true") if add_columns else write).overwritePartitions()
+        return
+    from pyspark.sql import functions as F
+
+    fields = spark.table(table_name).schema.fields
+    known = {f.name.lower() for f in fields}
+    extra = [c for c in df.columns if c.lower() not in known]
+    if extra:
+        raise ValueError(
+            f"Schema Evolution Blocked: new columns in data not in table {table_name}: {', '.join(extra)}. "
+            "Add them to the table first; replacing some partitions cannot."
+        )
+    have = {c.lower(): c for c in df.columns}
+    aligned = df.select(
+        *[
+            (F.col(f"`{have[f.name.lower()]}`") if f.name.lower() in have else F.lit(None))
+            .cast(f.dataType)
+            .alias(f.name)
+            for f in fields
+        ]
+    )
+    if output_format == "iceberg":
+        aligned.writeTo(table_name).overwritePartitions()
+    else:
+        aligned.write.mode("overwrite").insertInto(table_name)
+
+
 @contextmanager
 def _spark_partition_overwrite(spark, window_only: bool):
     """Dynamic partition overwrite for one write, then the session's own setting again. Left on, a
-    later full overwrite in the same session kept partitions it should have replaced."""
+    later full overwrite in the same session kept partitions it should have replaced.
+
+    Gives True when the session took the setting. Databricks serverless does not have it, so there
+    the write has to ask for its own partitions."""
     key = "spark.sql.sources.partitionOverwriteMode"
     if not window_only:
-        yield
+        yield True
         return
-    before = spark.conf.get(key, None)
-    spark.conf.set(key, "dynamic")
     try:
-        yield
+        before = spark.conf.get(key, None)
+        spark.conf.set(key, "dynamic")
+    except Exception as exc:
+        if "CONFIG_NOT_AVAILABLE" not in str(exc):
+            raise
+        yield False
+        return
+    try:
+        yield True
     finally:
         spark.conf.unset(key) if before is None else spark.conf.set(key, before)
 
@@ -4338,6 +4534,8 @@ def _materialize_spark_dataframe(  # pragma: no cover
     output_format: str,
     incremental_metadata: Optional[Dict[str, Any]] = None,
     is_reprocess: bool = False,
+    replace_partitions: bool = False,
+    replace_keys: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Materialize Spark DataFrames to a path (CSV, Parquet, Delta, Iceberg).
@@ -4382,7 +4580,7 @@ def _materialize_spark_dataframe(  # pragma: no cover
 
     # The table follows the contract: added columns are added, widened types widened in place;
     # a type change that needs a rewrite stops the run and names `lakelogic migrate`.
-    if strategy in ("append", "merge", "scd2") and output_format in ("delta", "iceberg"):
+    if (strategy in ("append", "merge", "scd2") or replace_partitions) and output_format in ("delta", "iceberg"):
         _align_existing_spark_table(spark, target_str, output_format, contract)
 
     # Handle merge strategy natively
@@ -4425,9 +4623,10 @@ def _materialize_spark_dataframe(  # pragma: no cover
         _merge_ckpt = None
         if getattr(contract, "transformations", None):
             try:
-                df = df.persist()
-                df.count()
-                _merge_ckpt = df
+                # A frame of its own: on Databricks serverless a released frame cannot be used again,
+                # and the rows are still counted below (2027-01-01).
+                _merge_ckpt = df.select("*").persist()
+                _merge_ckpt.count()
                 logger.debug("incoming_df cached before merge (plan collapsed to a cache scan)")
             except Exception as _persist_err:
                 # Databricks SERVERLESS raises "[NOT_SUPPORTED_WITH_SERVERLESS] PERSIST TABLE is
@@ -4440,7 +4639,7 @@ def _materialize_spark_dataframe(  # pragma: no cover
 
         result = _spark_merge_dataframe(
             spark,
-            df,
+            df if _merge_ckpt is None else _merge_ckpt,
             target_str,
             primary_key,
             output_format,
@@ -4504,14 +4703,42 @@ def _materialize_spark_dataframe(  # pragma: no cover
             _spark_cluster_path_table(spark, target_str, output_format, contract)
         return result
 
+    if replace_keys:
+        _need_replace_keys(df.columns, replace_keys, target_str)
+        if target_str.startswith("table:"):
+            there = spark.catalog.tableExists(target_str[6:])
+        else:
+            from delta.tables import DeltaTable as _SparkDelta
+
+            there = _SparkDelta.isDeltaTable(spark, target_str)
+        if there:
+            _replace_keys_spark(spark, df, target_str, replace_keys, output_format, contract)
+            if target_str.startswith("table:"):
+                _spark_apply_table_metadata(spark, target_str[6:], contract)
+                if incremental_metadata and incremental_metadata.get("strategy") == "delta_version":
+                    tv = incremental_metadata.get("to_version")
+                    if tv is not None:
+                        _spark_update_incremental_version(spark, target_str[6:], tv)
+            return {"target": target_str, "rows_written": df.count(), "format": output_format}
+
     # Standard append/overwrite
     writer = df.write.format(output_format)
     # Prunes columns the data lacks, and keeps an existing Delta table's own layout.
+    declared = [str(c) for c in partition_by]
+    if replace_partitions:
+        _need_partition_columns(df.columns, declared, target_str)
     partition_by = _spark_partition_columns(spark, df, target_str, partition_by, output_format)
+    if replace_partitions and [str(c) for c in partition_by] != declared:
+        raise ValueError(
+            f"{target_str} is partitioned by [{', '.join(partition_by) or 'nothing'}], not by "
+            f"[{', '.join(declared)}], so replace_partitions would replace the wrong rows. Rebuild the table "
+            "(drop it and reprocess) so it takes the contract's partitions. Nothing was written."
+        )
     if partition_by:
         writer = writer.partitionBy(*partition_by)
 
     # Delta schema evolution — driven by contract server.schema_policy
+    evolution = None
     if output_format == "delta" and contract:
         server = contract.effective_server() if hasattr(contract, "effective_server") else None
         from lakelogic.core.models import SchemaPolicy as _SP
@@ -4557,6 +4784,9 @@ def _materialize_spark_dataframe(  # pragma: no cover
     )
     if window_only:
         mode = "overwrite"
+        if output_format == "delta" and evolution == "overwrite":
+            # Delta refuses overwriteSchema with a dynamic partition overwrite; new columns are added.
+            writer = writer.option("overwriteSchema", "false").option("mergeSchema", "true")
 
     if target_str.startswith("table:"):
         table_name = target_str[len("table:") :]
@@ -4572,7 +4802,16 @@ def _materialize_spark_dataframe(  # pragma: no cover
             logger.info(f"Initialize `{table_name}` (overwrite mode)")
             mode = "overwrite"
         with _spark_partition_overwrite(spark, window_only):
-            _spark_save_as_table(writer, table_name, mode, location)
+            if window_only and spark.catalog.tableExists(table_name):
+                _spark_replace_table_partitions(
+                    spark,
+                    df,
+                    table_name,
+                    output_format,
+                    add_columns=evolution not in (None, "strict"),
+                )
+            else:
+                _spark_save_as_table(writer, table_name, mode, location)
         _spark_apply_table_metadata(spark, table_name, contract)
         if incremental_metadata and incremental_metadata.get("strategy") == "delta_version":
             tv = incremental_metadata.get("to_version")
@@ -4585,7 +4824,9 @@ def _materialize_spark_dataframe(  # pragma: no cover
             "format": output_format,
         }
 
-    with _spark_partition_overwrite(spark, window_only):
+    with _spark_partition_overwrite(spark, window_only) as session_set:
+        if not session_set:
+            writer = writer.option("partitionOverwriteMode", "dynamic")
         writer.mode(mode).save(target_str)
     _spark_cluster_path_table(spark, target_str, output_format, contract)
     logger.info(f"Materialized Spark dataframe to {target_str} ({output_format})")
@@ -5356,7 +5597,43 @@ def _iceberg_catalog(table_identifier: str, contract) -> Tuple[Any, str, str]:
     return catalog, identifier, namespace
 
 
-def _write_iceberg_via_catalog(df, table_identifier: str, contract, mat, strategy: str = "append") -> Dict[str, Any]:
+def _reprocesses_partitions(mat: Any, is_reprocess: bool) -> bool:
+    """Whether this write replaces the partitions its rows are in, as Delta and Spark decide it."""
+    return bool(
+        is_reprocess
+        and list(getattr(mat, "partition_by", None) or [])
+        and str(getattr(mat, "strategy", None) or "append").lower() in ("append", "overwrite")
+        and getattr(mat, "reprocess_policy", "overwrite_partition")
+        in ("overwrite_partition", "overwrite_partition_safe")
+    )
+
+
+def _iceberg_partitions_held(data: Any, partition_by: List[str], empty_too: bool = True) -> Any:
+    """A pyiceberg filter for exactly the partitions ``data`` has rows for. ``empty_too``: a missing
+    value is a partition of its own; as a key it matches nothing."""
+    from pyiceberg.expressions import AlwaysFalse, And, EqualTo, IsNull, Or
+
+    held: Any = AlwaysFalse()
+    for row in data.select(partition_by).group_by(partition_by).aggregate([]).to_pylist():
+        if not empty_too and any(row[name] is None for name in partition_by):
+            continue
+        one = None
+        for name in partition_by:
+            test = IsNull(name) if row[name] is None else EqualTo(name, row[name])
+            one = test if one is None else And(one, test)
+        held = Or(held, one)
+    return held
+
+
+def _write_iceberg_via_catalog(
+    df,
+    table_identifier: str,
+    contract,
+    mat,
+    strategy: str = "append",
+    replace_partitions: bool = False,
+    replace_keys: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """Create/update a **catalog-registered** Iceberg table via pyiceberg.
 
     Lets non-Spark engines (polars/duckdb) write the SAME catalog-registered
@@ -5455,7 +5732,16 @@ def _write_iceberg_via_catalog(df, table_identifier: str, contract, mat, strateg
     else:
         tbl = _evolve_iceberg_schema(tbl, data, contract)
         data = _to_iceberg_types(tbl, data)
-        if write_mode == "overwrite":
+        if replace_keys:
+            _need_replace_keys(arrow.schema.names, replace_keys, table_identifier)
+            if data.num_rows:
+                tbl.overwrite(data, overwrite_filter=_iceberg_partitions_held(data, replace_keys, empty_too=False))
+        elif replace_partitions:
+            partition_by = list(mat.partition_by)
+            _need_partition_columns(arrow.schema.names, partition_by, table_identifier)
+            if data.num_rows:
+                tbl.overwrite(data, overwrite_filter=_iceberg_partitions_held(data, partition_by))
+        elif write_mode == "overwrite":
             tbl.overwrite(data)
         else:
             tbl.append(data)
@@ -5537,12 +5823,20 @@ def _configure_ducklake_cloud(con, *paths) -> None:
         )
 
 
-def _duck_type(con, column: str) -> str:
-    """DuckDB type of ``column`` in the registered ``_ll_merged`` relation."""
-    return {r[0]: r[1] for r in con.execute("DESCRIBE _ll_merged").fetchall()}[column]
+def _duck_type(con, column: str, relation: str = "_ll_merged") -> str:
+    """DuckDB type of ``column`` in a registered relation."""
+    return {r[0]: r[1] for r in con.execute(f"DESCRIBE {relation}").fetchall()}[column]
 
 
-def _write_ducklake_via_catalog(df, table_identifier: str, contract, mat, strategy: str = "append") -> Dict[str, Any]:
+def _write_ducklake_via_catalog(
+    df,
+    table_identifier: str,
+    contract,
+    mat,
+    strategy: str = "append",
+    replace_partitions: bool = False,
+    replace_keys: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """Create/update a table in a **DuckLake** catalog (DuckDB's ``ducklake`` extension).
 
     DuckLake is DuckDB's open lakehouse format — a SQL-database catalog (SQLite/DuckDB/
@@ -5677,6 +5971,24 @@ def _write_ducklake_via_catalog(df, table_identifier: str, contract, mat, strate
         elif not exists:
             con.execute(f"CREATE TABLE {fq} AS SELECT * FROM _ll_incoming")
             op = "create"
+        elif replace_partitions or replace_keys:
+            partition_by = list(replace_keys or mat.partition_by)
+            if replace_keys:
+                _need_replace_keys(arrow.schema.names, replace_keys, table_identifier)
+            else:
+                _need_partition_columns(arrow.schema.names, partition_by, table_identifier)
+            equal = "=" if replace_keys else "IS NOT DISTINCT FROM"
+            same = " AND ".join(f't."{c}" {equal} s."{c}"' for c in partition_by)
+            keys = ", ".join(f'"{c}"' for c in partition_by)
+            con.execute("BEGIN")
+            have = {r[0] for r in con.execute(f"DESCRIBE {fq}").fetchall()}
+            for name in arrow.schema.names:
+                if name not in have:
+                    con.execute(f'ALTER TABLE {fq} ADD COLUMN "{name}" {_duck_type(con, name, "_ll_incoming")}')
+            con.execute(f"DELETE FROM {fq} t USING (SELECT DISTINCT {keys} FROM _ll_incoming) s WHERE {same}")
+            con.execute(f"INSERT INTO {fq} BY NAME SELECT * FROM _ll_incoming")
+            con.execute("COMMIT")
+            op = "replace_keys" if replace_keys else "replace_partitions"
         elif strategy == "overwrite":
             con.execute(f"CREATE OR REPLACE TABLE {fq} AS SELECT * FROM _ll_incoming")
             op = "overwrite"
@@ -5730,6 +6042,14 @@ def _materialize_primary(
     if contract is None or contract.materialization is None:
         return {}
 
+    replace_partitions = str(contract.materialization.strategy or "").lower() == REPLACE_PARTITIONS
+    if replace_partitions:
+        contract = _as_partition_replace(contract, output_format or _resolve_target(contract, target_path)[1])
+        is_reprocess = True
+    replace_keys: List[str] = []
+    if str(contract.materialization.strategy or "").lower() == REPLACE_KEYS:
+        contract, replace_keys = _as_key_replace(contract, output_format or _resolve_target(contract, target_path)[1])
+        is_reprocess = False  # the load names its own rows, a reprocess of a day the same way
     mat = contract.materialization
     resolved_target, resolved_format = _resolve_target(contract, target_path)
     _delta_schema_mode = None
@@ -5808,12 +6128,24 @@ def _materialize_primary(
     # falling back to a path-based (Hadoop-catalog) table no catalog can see.
     if engine_name != "spark" and resolved_format == "iceberg" and resolved_str.startswith("table:"):
         return _write_iceberg_via_catalog(
-            df, resolved_str[6:], contract, mat, strategy=(mat.strategy or "append").lower()
+            df,
+            resolved_str[6:],
+            contract,
+            mat,
+            strategy=(mat.strategy or "append").lower(),
+            replace_partitions=replace_partitions or _reprocesses_partitions(mat, is_reprocess),
+            replace_keys=replace_keys,
         )
     # DuckLake (DuckDB's SQL-catalog lakehouse) — a catalog write, not a file path.
     if resolved_format == "ducklake" and resolved_str.startswith("table:"):
         return _write_ducklake_via_catalog(
-            df, resolved_str[6:], contract, mat, strategy=(mat.strategy or "append").lower()
+            df,
+            resolved_str[6:],
+            contract,
+            mat,
+            strategy=(mat.strategy or "append").lower(),
+            replace_partitions=replace_partitions or _reprocesses_partitions(mat, is_reprocess),
+            replace_keys=replace_keys,
         )
     if resolved_str.startswith("table:") and engine_name != "spark":
         from lakelogic.engines.catalog_resolver import local_table_path
@@ -5852,6 +6184,8 @@ def _materialize_primary(
             resolved_format,
             incremental_metadata=incremental_metadata,
             is_reprocess=is_reprocess,
+            replace_partitions=replace_partitions,
+            replace_keys=replace_keys,
         )
 
     strategy = (mat.strategy or "append").lower()
@@ -5860,7 +6194,7 @@ def _materialize_primary(
 
     # The table follows the contract (as on Spark): declared columns added in place; a type
     # change stops the run and names `lakelogic migrate` (delta-rs cannot change a type in place).
-    if resolved_format == "delta" and strategy in ("append", "merge", "scd2"):
+    if resolved_format == "delta" and (strategy in ("append", "merge", "scd2") or replace_partitions):
         _plan = _align_existing_delta_rs_table(str(resolved_target), contract, storage_options)
         if _plan is not None and _plan.kept and _delta_schema_mode is None:
             # Columns the contract dropped stay in the table; new rows write null there, which
@@ -6022,6 +6356,9 @@ def _materialize_primary(
                 "format": resolved_format,
             }
 
+    if replace_partitions:
+        _need_partition_columns(pdf.columns, partition_by, str(target_file))
+    declared_partitions = [col for col in partition_by if col in pdf.columns]
     if partition_by:
         missing = [col for col in partition_by if col not in pdf.columns]
         if missing:
@@ -6185,6 +6522,13 @@ def _materialize_primary(
                                     )
                 except Exception as e:
                     logger.warning(f"Could not cast arrow schema to contract types: {e}")
+
+        if replace_keys:
+            _need_replace_keys(arrow_data.schema.names, replace_keys, target_str)
+            if table_exists:
+                if arrow_data.num_rows:
+                    _replace_keys_delta_rs(_existing_dt, arrow_data, replace_keys, _delta_schema_mode is not None)
+                return {"target": target_str, "rows_written": arrow_data.num_rows, "format": resolved_format}
 
         # ── Merge / SCD2 strategy for non-partitioned Delta tables ────────
         if strategy in ("merge", "scd2") and primary_key:
@@ -6453,14 +6797,18 @@ def _materialize_primary(
             is_reprocess
             and strategy in ("append", "overwrite")
             and table_exists
-            and delta_partition_by
+            and declared_partitions
             and len(arrow_data)
             and reprocess_policy in ("overwrite_partition", "overwrite_partition_safe")
         ):
             # Replace the partitions this batch holds, as Spark's dynamic overwrite does. An append
             # doubled a reprocessed day; an overwrite deleted every other day.
             delta_mode = _write_kwargs["mode"] = "overwrite"
-            _write_kwargs["predicate"] = _partitions_held(arrow_data, delta_partition_by)
+            # By the contract's columns, not the table's layout: a table created without partitions
+            # has none, and the whole table was replaced.
+            _write_kwargs["predicate"] = _partitions_held(arrow_data, declared_partitions)
+            if _write_kwargs["schema_mode"] == "overwrite":
+                _write_kwargs["schema_mode"] = "merge"  # the rows that stay keep their columns
 
         try:
             _safe_write_deltalake(
@@ -6884,6 +7232,22 @@ def _apply_snapshot_reconcile(
     return out, reconciled
 
 
+#: ``replace`` and ``upsert`` are older words some writers still read.
+_STRATEGIES = {"append", "overwrite", "replace", "merge", "upsert", "scd2", REPLACE_PARTITIONS, REPLACE_KEYS}
+
+
+def _known_strategy(contract: Any) -> None:
+    """Refuse a strategy this version does not know. Spark took any such word for an overwrite of
+    the whole table and the other engines took it for an append, both without saying so."""
+    mat = getattr(contract, "materialization", None) if contract is not None else None
+    word = str(getattr(mat, "strategy", None) or "append").lower() if mat is not None else "append"
+    if word not in _STRATEGIES:
+        raise ValueError(
+            f"materialization.strategy '{word}' is not known to this version of LakeLogic; "
+            "use append, overwrite, merge, scd2, replace_partitions or replace_keys. Nothing was written."
+        )
+
+
 def materialize_dataframe(
     df: Any,
     contract,
@@ -6913,6 +7277,7 @@ def materialize_dataframe(
     Returns:
         Metadata about the write (target, rows_written, format, secondary_writes).
     """
+    _known_strategy(contract)
     # A full snapshot that never says what was deleted: compare it with what the table holds.
     if not is_reprocess:
         df, contract = _apply_snapshot_reconcile(df, contract, target_path, engine_name, storage_options)

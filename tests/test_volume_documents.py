@@ -42,12 +42,15 @@ def entry(path, seconds=1):
 def test_nested_documents_without_fuse(documents, root, base):
     dp, reader, collect = documents
     uri = "dbfs:" + base.removeprefix("dbfs:")
-    collect.return_value = [entry(uri + "/y/m/b%20x.PDF", 2.5), entry(uri + "/a.pdf"), entry(uri + "/skip.csv")]
+    collect.return_value = [entry(uri + "/y/m/b x.PDF", 2.5), entry(uri + "/a.pdf"), entry(uri + "/skip.csv")]
     assert dp._matching_source_files(root + "/**/*.pdf") == [
         {"path": root + "/a.pdf", "mtime": 1.0},
         {"path": root + "/y/m/b x.PDF", "mtime": 2.5},
     ]
-    reader.option.assert_called_once_with("recursiveFileLookup", "true")
+    assert [c.args for c in reader.option.call_args_list] == [
+        ("recursiveFileLookup", "true"),
+        ("pathGlobFilter", "*.{[pP][dD][fF]}"),
+    ]
     reader.load.assert_called_once_with(base)
     reader.load.return_value.select.assert_called_once_with("path", "modificationTime")
 
@@ -149,3 +152,45 @@ def test_incremental_watermark(documents, monkeypatch):
     monkeypatch.setattr(dp, "_run_documents", lambda df, path: None)
     dp.run_source()
     read.assert_called_once_with(spark, [root + "/new.pdf"], dp.contract.extraction)
+
+
+@pytest.mark.parametrize("name", ["a b.pdf", "100%.pdf", "a%20b.pdf", "a+b é.pdf"])
+def test_a_file_name_is_used_as_spark_gives_it(documents, name):
+    dp, _, collect = documents
+    collect.return_value = [entry("dbfs:/Volumes/c/s/v/" + name)]
+    assert [f["path"] for f in dp._matching_source_files("/Volumes/c/s/v/*.pdf")] == ["/Volumes/c/s/v/" + name]
+
+
+def test_a_named_pattern_is_not_narrowed_by_the_format(documents):
+    dp, reader, collect = documents
+    collect.return_value = [entry("/Volumes/c/s/v/INV-1.scan")]
+    assert dp._matching_source_files("/Volumes/c/s/v/INV-*.scan")
+    reader.option.assert_called_once_with("recursiveFileLookup", "true")
+
+
+def test_a_folder_that_is_not_there_yet_has_no_files(documents, monkeypatch):
+    dp, _, collect = documents
+    warning = Mock()
+    monkeypatch.setattr(processor.logger, "warning", warning)
+    collect.side_effect = Exception("[PATH_NOT_FOUND] Path does not exist: dbfs:/Volumes/c/s/v. SQLSTATE: 42K03")
+    assert dp._matching_source_files("/Volumes/c/s/v/**/*.pdf") is None
+    assert "does not exist" in str(warning.call_args)
+
+
+@pytest.mark.parametrize("load_mode", ["full", "incremental"])
+def test_a_folder_named_without_a_wildcard_is_listed(documents, monkeypatch, load_mode):
+    dp, _, collect = documents
+    root = "/Volumes/c/s/v"
+    dp.contract.source.path, dp.contract.source.load_mode = root, load_mode
+    collect.return_value = [entry(root + "/a.pdf")]
+    dp._hold_reprocess_request = True
+    monkeypatch.setattr(dp, "_resolve_source_path", lambda p: p)
+    monkeypatch.setattr(dp, "_get_last_source_watermark", lambda: None)
+    spark, session = processor._active_spark(), Mock()
+    session.builder.getOrCreate.return_value = spark
+    monkeypatch.setitem(sys.modules, "pyspark.sql", SimpleNamespace(SparkSession=session))
+    read = Mock(return_value=[])
+    monkeypatch.setattr(dp, "_read_document_files", read)
+    monkeypatch.setattr(dp, "_run_documents", lambda df, path: None)
+    dp.run_source()
+    read.assert_called_once_with(spark, [root + "/a.pdf"], dp.contract.extraction)

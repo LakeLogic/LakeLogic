@@ -1386,7 +1386,9 @@ def _expanded_rules(rule: Any, is_dataset: bool, dataset: Optional[str] = None) 
     from lakelogic.engines.base import EngineAdapter
 
     # Only the expansion is used: no connection is opened, and names stay unquoted for any tool.
-    writer = type("_RuleWriter", (EngineAdapter,), {"_quote_ident": lambda self, name: name})
+    writer = type(
+        "_RuleWriter", (EngineAdapter,), {"_quote_ident": lambda self, name: name, "RULES_READ_AS_SPARK": False}
+    )
     writer.__abstractmethods__ = frozenset()
     engine = writer.__new__(writer)
     engine.contract = SimpleNamespace(dataset=dataset)

@@ -168,3 +168,14 @@ def test_review_report_dump_contains_formatter_keys(tmp_path: Path, monkeypatch:
         assert key in dumped
     # round-trip through JSON
     json.dumps(dumped, default=str)
+
+
+def test_a_long_decimal_is_not_a_card_number(tmp_path):
+    from lakelogic.ai.tier1_runners import scan_pii_patterns
+
+    numbers = tmp_path / "numbers.py"
+    numbers.write_text("a = 0.1234567890123456\nb = 12345678901234.5\n", encoding="utf-8")
+    assert scan_pii_patterns([numbers]) == []
+    sample = " ".join(["4111"] + ["1111"] * 3)
+    numbers.write_text(f"card = '{sample}'\n", encoding="utf-8")
+    assert len(scan_pii_patterns([numbers])) == 1

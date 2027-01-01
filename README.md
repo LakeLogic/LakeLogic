@@ -24,7 +24,7 @@ Test locally, check contract changes in CI and run pipelines in your supported e
 > install extras, running a contract, where output, quarantine and run logs go (files, tables or
 > databases), and every command. For the contract format: `olc guide`.
 
-[**Run the Colab quickstart**](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb) · [Documentation](https://docs.lakelogic.io/) · [Examples](https://docs.lakelogic.io/examples.html)
+[**Open the quickstart notebook**](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb) · [Documentation](https://docs.lakelogic.io/) · [Examples](https://docs.lakelogic.io/examples.html)
 
 ![LakeLogic Architecture](https://raw.githubusercontent.com/LakeLogic/LakeLogic/main/docs/assets/lakelogic_architecture.png)
 
@@ -48,9 +48,9 @@ Install the base package:
 pip install lakelogic
 ```
 
-The fastest complete introduction is the [Google Colab quickstart](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb). It creates sample data, executes a contract, and shows accepted and quarantined records without requiring a local Spark environment.
+The fastest complete introduction is the [quickstart notebook](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb). It creates sample data, executes a contract, and shows accepted and quarantined records without requiring a local Spark environment.
 
-A contract starts with the fields and rules that matter to the data product:
+A contract starts with the fields and rules that matter to the data product. Save this as `orders_contract.yaml`:
 
 ```yaml
 version: 1.0.0
@@ -71,6 +71,7 @@ model:
       required: true
       pii: true
       masking: partial
+      classification: confidential
     - name: amount
       type: float
       required: true
@@ -83,10 +84,13 @@ quality:
       sql: "amount > 0"
 ```
 
-Run it through the Python API:
+Run it through the Python API. The first step makes 100 sample orders from the contract, two of which break its rules:
 
 ```python
-from lakelogic import DataProcessor
+from lakelogic import DataGenerator, DataProcessor
+
+orders = DataGenerator("orders_contract.yaml", seed=10).generate(rows=100, invalid_ratio=0.02)
+orders.select("order_id", "customer_email", "amount").write_csv("orders.csv")
 
 processor = DataProcessor("orders_contract.yaml", engine="polars")
 result = processor.run_source("orders.csv")
@@ -103,10 +107,10 @@ To check a contract before deployment:
 ```bash
 lakelogic validate \
   --contract orders_contract.yaml \
-  --gates breaking_change,pii_classification,lineage_break
+  --gates pii_classification
 ```
 
-CI gates analyse contract declarations and the comparison context supplied to them. Add the command to your pull-request workflow to reject a change when a configured gate fails.
+The `pii_classification` gate fails when a personal data field has no masking or no classification. Add the command to your pull-request workflow to reject a change when a configured gate fails.
 
 ## Core Capabilities
 
@@ -114,7 +118,7 @@ CI gates analyse contract declarations and the comparison context supplied to th
 | :--- | :--- |
 | **Executable contracts** | Strictly parsed YAML for schemas, row rules, dataset rules, service levels, lineage, and materialization. |
 | **Quality and quarantine** | Accepted and failed records, rule-level diagnostics, run counts, and quality scores. |
-| **Contract checks in CI/CD** | Static gates for breaking schema changes, PII declarations, and lineage changes when the required comparison context is available. |
+| **Contract checks in CI/CD** | Checks the structure of a contract, and that personal data fields declare masking and a classification. |
 | **Multiple execution engines** | A common contract model across Polars, DuckDB, and Spark, with documented engine-specific boundaries. |
 | **Lakehouse patterns** | Incremental processing, Delta or Iceberg outputs, merge strategies, SCD Type 2, dependencies, and external transformation logic. |
 | **Operational evidence** | Structured run logs, execution metadata, lineage evidence, and optional notification integrations. |
@@ -148,14 +152,14 @@ LakeLogic does not create organisational ownership, access policies, alert deliv
 
 | Guide | Use it to explore |
 | :--- | :--- |
-| [Quickstart](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb) | Your first contract, generated data, validation, and quarantine. |
-| [Data Quality and Trust](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/01_data_quality_trust.ipynb) | Schema rules, business rules, reconciliation, and medallion flows. |
-| [Compliance and Governance](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/02_compliance_governance.ipynb) | PII-handling and governance patterns that must be combined with organisational controls. |
-| [Engine and Scale](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/03_engine_scale.ipynb) | Polars, DuckDB, Spark, incremental execution, and dimensional modelling. |
-| [Developer Experience](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/04_developer_experience.ipynb) | Validation, diagnostics, CI/CD, and development workflows. |
-| [Data Generation and AI](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/05_data_generation_ai.ipynb) | Synthetic test data and optional AI-assisted workflows. |
-| [Integrations](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/06_integrations.ipynb) | dbt, dlt, databases, streaming sources, and notifications. |
-| [Streaming Benchmark](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/12_streaming_benchmark.ipynb) | Kafka into Delta with Polars, DuckDB and Spark: throughput, freshness, quarantine and rerun safety. |
+| [Quickstart](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb) | Your first contract, generated data, validation, and quarantine. |
+| [Data Quality and Trust](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/01_data_quality_trust.ipynb) | Schema rules, business rules, reconciliation, and medallion flows. |
+| [Compliance and Governance](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/02_compliance_governance.ipynb) | PII-handling and governance patterns that must be combined with organisational controls. |
+| [Engine and Scale](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/03_engine_scale.ipynb) | Polars, DuckDB, Spark, incremental execution, and dimensional modelling. |
+| [Developer Experience](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/04_developer_experience.ipynb) | Validation, diagnostics, CI/CD, and development workflows. |
+| [Data Generation and AI](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/05_data_generation_ai.ipynb) | Synthetic test data and optional AI-assisted workflows. |
+| [Integrations](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/06_integrations.ipynb) | dbt, dlt, databases, streaming sources, and notifications. |
+| [Streaming Benchmark](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/12_streaming_benchmark.ipynb) | Kafka into Delta with Polars, DuckDB and Spark: throughput, freshness, quarantine and rerun safety. |
 
 ## Documentation
 

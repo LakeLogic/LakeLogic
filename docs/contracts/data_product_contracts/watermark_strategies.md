@@ -3,7 +3,7 @@
 !!! abstract "Open Lakehouse Contract - the standard"
     LakeLogic implements the **[Open Lakehouse Contract (OLC)](https://olc.lakelogic.io/)**, the open
     standard for lakehouse data contracts. The authoritative field-level spec for
-    **incremental / watermark strategies** is the OLC reference: **[incremental / watermark strategies reference →](https://olc.lakelogic.io/reference/ingestion/)**.
+    **incremental / watermark strategies** is the OLC reference: **[incremental / watermark strategies reference →](https://olc.lakelogic.io/reference/ingestion.html)**.
     This page shows how the LakeLogic runtime *applies* that spec (engine behavior,
     examples, and runtime-specific notes).
 

@@ -28,6 +28,9 @@ class _ServerlessFrame:
         self.sparkSession = types.SimpleNamespace()
         self.persist_attempted = False
 
+    def select(self, *columns):
+        return self
+
     def localCheckpoint(self, eager=True):
         raise RuntimeError("checkpointDir has not been set")
 
@@ -107,6 +110,9 @@ class _FabricFrame:
         self.sparkSession = types.SimpleNamespace()
         self.persisted = self.unpersisted = False
 
+    def select(self, *columns):
+        return self
+
     def localCheckpoint(self, eager=True):  # pragma: no cover - must never be called
         raise AssertionError("localCheckpoint drops lineage: a released executor loses the block")
 
@@ -131,3 +137,65 @@ def test_the_merge_caches_instead_of_local_checkpointing(merge_spy):
 
     assert df.persisted and df.unpersisted
     assert len(merge_spy) == 1
+
+
+class _ReleasedFrame:
+    """Newer serverless caches, but a frame that was released can never be used again."""
+
+    def __init__(self):
+        self.columns = ["id", "country_code"]
+        self.sparkSession = types.SimpleNamespace()
+        self.released = False
+        self.child = None
+
+    def select(self, *columns):
+        self.child = _ReleasedFrame()
+        return self.child
+
+    def persist(self):
+        return self
+
+    def unpersist(self):
+        self.released = True
+
+    def count(self):
+        if self.released:
+            raise RuntimeError("[CACHE_DATAFRAME_ACCESS_AFTER_UNCACHE]")
+        return 2
+
+
+def test_the_frame_given_to_a_merge_can_still_be_read_afterwards(merge_spy):
+    df = _ReleasedFrame()
+    mat._materialize_spark_dataframe(df, _contract(), mat.URIPath("table:cat.sch.trips"), "delta")
+    assert merge_spy[0][1] is df.child and df.child.released
+    assert df.count() == 2
+
+
+class _Conf:
+    def __init__(self, error=None):
+        self.values, self.error = {}, error
+
+    def get(self, key, default=None):
+        if self.error:
+            raise RuntimeError(self.error)
+        return self.values.get(key, default)
+
+    def set(self, key, value):
+        self.values[key] = value
+
+    def unset(self, key):
+        del self.values[key]
+
+
+def test_a_session_without_the_partition_setting_leaves_it_to_the_write():
+    spark = types.SimpleNamespace(conf=_Conf("[CONFIG_NOT_AVAILABLE.WITHOUT_SUGGESTION]"))
+    with mat._spark_partition_overwrite(spark, True) as session_set:
+        assert session_set is False
+    spark.conf = _Conf()
+    with mat._spark_partition_overwrite(spark, True) as session_set:
+        assert session_set is True and len(spark.conf.values) == 1
+    assert spark.conf.values == {}
+    spark.conf = _Conf("connection lost")
+    with pytest.raises(RuntimeError, match="connection lost"):
+        with mat._spark_partition_overwrite(spark, True):
+            pass

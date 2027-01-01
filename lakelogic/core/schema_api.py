@@ -128,7 +128,7 @@ _KNOWN_SERVER_TYPES = {
 }
 _KNOWN_MODES = {"validate", "ingest"}
 _KNOWN_EVOLUTION = {"strict", "append", "merge", "overwrite", "compatible", "allow"}
-_KNOWN_STRATEGIES = {"append", "merge", "scd2", "overwrite"}
+_KNOWN_STRATEGIES = {"append", "merge", "scd2", "overwrite", "replace_partitions", "replace_keys"}
 _KNOWN_LOAD_MODES = {"full", "incremental", "cdc"}
 #: The first four are the words to write; error, warning and info are older words for high, medium
 #: and low, still read everywhere (``quality_standard.band_of``).

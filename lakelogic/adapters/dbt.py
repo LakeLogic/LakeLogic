@@ -12,7 +12,7 @@ dbt test                   LakeLogic equivalent
 not_null                   ``field.required = True``
 unique                     ``quality.dataset_rules`` uniqueness check
 accepted_values            ``quality.row_rules`` accepted_values
-relationships              ``quality.row_rules`` SQL IS NOT NULL (soft)
+relationships              ``quality.row_rules`` referential_integrity + a ``links`` entry
 expression_is_true         ``quality.row_rules`` raw SQL pass-through
 dbt_utils.expression_is_true  same
 =========================  ===============================================
@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 import yaml
+from loguru import logger
 
 from lakelogic.core.models import (
     DataContract,
@@ -60,6 +61,7 @@ from lakelogic.core.models import (
     Model,
     Quality,
     QualityRule,
+    RowRuleReferentialIntegrity,
 )
 
 
@@ -227,19 +229,20 @@ class DbtAdapter:
         name = node.get("name", "unnamed")
         description = node.get("description", "")
         columns = node.get("columns", [])
-        node_tests = node.get("tests", [])  # model-level tests (rare)
+        node_tests = _tests_of(node)  # model-level tests (rare)
 
         fields: List[FieldDefinition] = []
         row_rules: List[QualityRule] = []
         dataset_rules: List[QualityRule] = []
         primary_key: List[str] = []
+        links: Dict[str, Dict[str, str]] = {}
 
         tbl = name  # table alias used in SELECT … FROM <table>
 
         for col in columns:
             col_name = col.get("name", "col")
             col_desc = col.get("description", "")
-            col_tests = col.get("tests", [])
+            col_tests = _tests_of(col)
             col_meta = col.get("meta", {}) or {}
             col_tags = col.get("tags", []) or []
             col_type = col.get("data_type") or col_meta.get("type") or "string"
@@ -265,6 +268,17 @@ class DbtAdapter:
                     )
                     primary_key.append(col_name)
                 row_rules.extend(parsed_rules)
+                linked = _relationship(test, name)
+                if linked:
+                    links[linked["name"]] = {
+                        "name": linked["name"],
+                        "path": f"table:{linked['table']}",
+                        "type": "table",
+                    }
+                    logger.info(
+                        f"{name}.{col_name}: the link check reads table '{linked['table']}'. "
+                        f"Set `links: {linked['name']}` to where that table lives."
+                    )
 
             fields.append(
                 FieldDefinition(
@@ -295,6 +309,7 @@ class DbtAdapter:
             ),
             model=Model(fields=fields) if fields else None,
             quality=quality,
+            links=list(links.values()),
         )
 
     # ------------------------------------------------------------------
@@ -403,6 +418,57 @@ def _normalise_type(dbt_type: str) -> str:
     return _MAP.get(base, "string")
 
 
+def _tests_of(node: Dict[str, Any]) -> List[Any]:
+    """A column's or model's tests: ``data_tests:`` (dbt 1.8 and later) and the older ``tests:``."""
+    return [*(node.get("data_tests") or []), *(node.get("tests") or [])]
+
+
+def _test_parts(test: Any) -> tuple[str, Dict[str, Any]]:
+    """``(test name, its arguments)`` for a test written in any of dbt's forms: ``unique``,
+    ``{accepted_values: {values: [...]}}``, or with the values under ``arguments:`` (dbt 1.10.5)."""
+    if isinstance(test, str):
+        return test, {}
+    if not isinstance(test, dict) or not test:
+        return "", {}
+    if "test_name" in test:  # {name: my_name, test_name: accepted_values, values: [...]}
+        name, cfg = str(test["test_name"]), test
+    else:
+        name = str(next(iter(test)))
+        cfg = test[name]
+    if not isinstance(cfg, dict):
+        return name, {"expression": cfg} if cfg else {}
+    return name, {**cfg, **(cfg.get("arguments") or {})}
+
+
+def _condition(cfg: Dict[str, Any]) -> Optional[str]:
+    """The ``where`` that limits a dbt test to some rows, or ``None``."""
+    return cfg.get("where") or (cfg.get("config") or {}).get("where")
+
+
+def _relationship(test: Any, model: str) -> Optional[Dict[str, str]]:
+    """What a ``relationships`` test links to: ``{name, table, key}``, or ``None`` when the test is
+    another kind or does not say. ``name`` is the ``links:`` entry."""
+    kind, cfg = _test_parts(test)
+    if kind not in ("relationships", "dbt_utils.relationships") or not cfg.get("field") or _condition(cfg):
+        return None
+    m = re.match(r"^\W*(ref|source)\s*\((.*)\)\W*$", str(cfg.get("to") or ""), re.DOTALL)
+    names = re.findall(r"['\"]([^'\"]+)['\"]", m.group(2)) if m else []
+    if not m or not names:
+        return None
+    if m.group(1) == "source":
+        if len(names) != 2:
+            return None
+        table, name = ".".join(names), "_".join(names)
+    else:
+        version = re.search(r"\bv(?:ersion)?\s*=\s*['\"]?(\w+)", m.group(2))
+        # ref('model'), ref('package', 'model'), each with an optional version.
+        named = [n for n in names if not (version and n == version.group(1))]
+        table = name = named[-1] + (f"_v{version.group(1)}" if version else "")
+    name = re.sub(r"\W+", "_", name)
+    # A table that links to itself (parent_id) needs a second name for the reference.
+    return {"name": f"{name}_ref" if name == model else name, "table": table, "key": str(cfg["field"])}
+
+
 def _parse_column_test(
     col_name: str,
     test: Any,
@@ -426,20 +492,17 @@ def _parse_column_test(
     is_required = False
     is_unique = False
 
-    # Simple string test: "not_null", "unique"
-    if isinstance(test, str):
-        if test == "not_null":
-            is_required = True
-        elif test == "unique":
-            is_unique = True
+    test_name, cfg = _test_parts(test)
+    if not test_name:
         return rules, is_required, is_unique
 
-    if not isinstance(test, dict):
+    if _condition(cfg):
+        # Applied to every row it would reject rows dbt accepts.
+        logger.warning(
+            f"{table_name}.{col_name}: the dbt test '{test_name}' was NOT imported, because its `where` "
+            "limits it to some rows. Add the rule to the contract by hand."
+        )
         return rules, is_required, is_unique
-
-    # Dict test: {"not_null": {...}} or {"accepted_values": {"values": [...]}}
-    test_name = next(iter(test))
-    cfg = test.get(test_name) or {}
 
     if test_name == "not_null":
         is_required = True
@@ -448,7 +511,7 @@ def _parse_column_test(
         is_unique = True
 
     elif test_name == "accepted_values":
-        values = cfg.get("values", []) if isinstance(cfg, dict) else []
+        values = cfg.get("values") or []
         if values and col_name != "__model__":
             # Row rules use bare expressions — the engine wraps these in its
             # own SELECT … WHERE NOT (<expr>) evaluation.
@@ -456,25 +519,34 @@ def _parse_column_test(
             rules.append(
                 QualityRule(
                     name=f"{col_name}_accepted_values",
-                    sql=f"{col_name} IN ({quoted})",
+                    # dbt's test passes an empty value; so does this.
+                    sql=f"({col_name} IS NULL OR {col_name} IN ({quoted}))",
                     description=f"{col_name} must be one of: {values}",
                 )
             )
 
     elif test_name in ("relationships", "dbt_utils.relationships"):
-        # Soft referential integrity — row rule (bare expression)
-        if col_name != "__model__":
+        linked = _relationship(test, table_name) if col_name != "__model__" else None
+        if linked:
             rules.append(
-                QualityRule(
-                    name=f"{col_name}_fk_not_null",
-                    sql=f"{col_name} IS NOT NULL",
-                    description=f"{col_name} must have a valid FK reference",
+                RowRuleReferentialIntegrity(
+                    referential_integrity={
+                        "field": col_name,
+                        "reference": linked["name"],
+                        "key": linked["key"],
+                        "description": f"Every {col_name} exists in {linked['table']}",
+                    }
                 )
+            )
+        else:
+            logger.warning(
+                f"{table_name}.{col_name}: the dbt test '{test_name}' was NOT imported. It needs `to:` as a "
+                "ref() or source(), and `field:`. Add a `referential_integrity` rule to the contract by hand."
             )
 
     elif test_name in ("expression_is_true", "dbt_utils.expression_is_true"):
         # Row rule — bare SQL expression evaluated per-row
-        expression = cfg.get("expression") if isinstance(cfg, dict) else str(cfg)
+        expression = cfg.get("expression")
         if expression:
             safe_name = re.sub(r"\W+", "_", str(expression))[:40]
             rules.append(
@@ -486,7 +558,14 @@ def _parse_column_test(
             )
 
     elif test_name in ("dbt_utils.not_null_proportion",):
-        # No direct SQL equivalent — skip gracefully
-        pass
+        logger.warning(
+            f"{table_name}.{col_name}: the dbt test '{test_name}' was NOT imported. Use `null_ratio` in the contract."
+        )
+
+    else:
+        logger.warning(
+            f"{table_name}.{col_name}: the dbt test '{test_name}' was NOT imported, because LakeLogic has no "
+            "matching rule. Add one to the contract by hand if it still matters."
+        )
 
     return rules, is_required, is_unique

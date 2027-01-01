@@ -49,8 +49,14 @@ Job 3: Silver → Gold   (aggregations, business logic)
 
 ```yaml
 # bronze_customers.yaml — Job 1
+version: 1.0.0
 dataset: bronze_crm_customers
+
+metadata:
+  run_log_table: "main._run_logs"
+
 source:
+  type: landing
   path: "abfss://landing@acct.dfs.core.windows.net/crm/customers/"
   load_mode: incremental
   watermark_strategy: pipeline_log
@@ -72,7 +78,12 @@ materialization:
 
 ```yaml
 # silver_customers.yaml — Job 2
+version: 1.0.0
 dataset: silver_crm_customers
+
+metadata:
+  run_log_table: "main._run_logs"
+
 source:
   type: table
   path: "abfss://lake@acct.dfs.core.windows.net/bronze/crm_customers"
@@ -81,7 +92,10 @@ source:
   watermark_field: "_lakelogic_processed_at"
 
 transformations:
-  - deduplicate: [customer_id]
+  - deduplicate:
+      "on": [customer_id]
+      sort_by: [updated_at]
+      order: desc
   - sql: "SELECT *, LOWER(TRIM(email)) AS email FROM source"
     phase: pre
 
@@ -98,7 +112,8 @@ model:
 
 quality:
   row_rules:
-    - sql: "email LIKE '%@%.%'"
+    - name: valid_email
+      sql: "email LIKE '%@%.%'"
 
 materialization:
   strategy: merge
@@ -114,13 +129,18 @@ Single contract, single execution. Data flows from source through validation to 
 
 ```yaml
 # crm_pipeline.yaml — everything in one contract
+version: 1.0.0
 dataset: silver_crm_customers
 
 source:
+  type: landing
   path: "data/customers.csv"
 
 transformations:
-  - deduplicate: [customer_id]
+  - deduplicate:
+      "on": [customer_id]
+      sort_by: [updated_at]
+      order: desc
 
 model:
   fields:
@@ -134,7 +154,8 @@ model:
 
 quality:
   row_rules:
-    - sql: "email LIKE '%@%.%'"
+    - name: valid_email
+      sql: "email LIKE '%@%.%'"
 
 materialization:
   strategy: merge
@@ -164,7 +185,7 @@ proc = DataProcessor(contract="events.yaml")
 
 # Use LakeLogic inside foreachBatch
 def validate_batch(batch_df, batch_id):
-    result = proc.run_dataframe(batch_df)
+    result = proc.run(batch_df)
     result.good.write.format("delta").mode("append").save(silver_path)
     result.bad.write.format("delta").mode("append").save(quarantine_path)
 
@@ -199,7 +220,7 @@ LakeLogic works with any orchestrator. Use the CLI or Python API:
 === "CLI (Any Orchestrator)"
 
     ```bash
-    lakelogic run contracts/crm/customers_silver.yaml \
+    lakelogic-driver --registry contracts/crm/_registry.yaml \
       --window last_success \
       --summary-table run_logs.pipeline_summaries
     ```
@@ -211,7 +232,7 @@ LakeLogic works with any orchestrator. Use the CLI or Python API:
 
     validate_customers = BashOperator(
         task_id="validate_customers",
-        bash_command="lakelogic run contracts/crm/customers_silver.yaml",
+        bash_command="lakelogic-driver --registry contracts/crm/_registry.yaml",
     )
     ```
 
@@ -221,7 +242,7 @@ LakeLogic works with any orchestrator. Use the CLI or Python API:
     # Databricks notebook cell
     from lakelogic import DataProcessor
 
-    result = DataProcessor(contract="/Workspace/contracts/customers_silver.yaml", engine="spark").run()
+    result = DataProcessor(contract="/Workspace/contracts/customers_silver.yaml", engine="spark").run_source()
     ```
 
 === "Prefect / Dagster"
@@ -233,10 +254,12 @@ LakeLogic works with any orchestrator. Use the CLI or Python API:
 
     @flow
     def validate_customers():
-        return DataProcessor("contracts/customers.yaml").run()
+        return DataProcessor("contracts/customers.yaml").run_source()
     ```
 
 ### CLI Flags for Production
+
+These belong to `lakelogic-driver`, which runs every contract in a registry.
 
 | Flag | Purpose |
 |:---|:---|

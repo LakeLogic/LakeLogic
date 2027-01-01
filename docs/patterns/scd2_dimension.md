@@ -8,17 +8,6 @@ Build Slowly Changing Dimension Type 2 tables to track historical changes.
 - Audit trail requirements
 - Point-in-time reporting ("What was the status on Jan 1?")
 
-## Files
-
-```
-examples/03_patterns/scd2_dimension/
-├── contract.yaml
-├── README.md
-└── data/
-    ├── dim_customers_snapshot1.csv
-    └── dim_customers_snapshot2.csv
-```
-
 ## The Pattern
 
 SCD2 adds tracking columns to your dimension:
@@ -26,12 +15,16 @@ SCD2 adds tracking columns to your dimension:
 | Column | Purpose |
 |--------|---------|
 | `effective_from` | When this version became active |
-| `effective_to` | When this version was superseded (NULL = current) |
+| `effective_to` | When this version was superseded (9999-12-31 = current) |
 | `is_current` | Boolean flag for current version |
 
 ## Contract
 
 ```yaml
+version: 1.0.0
+info:
+  title: Customer Dimension (Gold)
+
 dataset: gold_dim_customers
 primary_key: ["customer_id"]
 
@@ -58,9 +51,11 @@ materialization:
   target_path: output/gold_dim_customers
   format: csv
   scd2:
-    effective_from_field: updated_at
-    effective_to_field: effective_to
+    timestamp_field: updated_at
+    start_date_field: effective_from
+    end_date_field: effective_to
     current_flag_field: is_current
+    track_columns: [name, status]
 ```
 
 ## Example Output
@@ -69,9 +64,11 @@ After processing two snapshots:
 
 | customer_id | status | effective_from | effective_to | is_current |
 |-------------|--------|----------------|--------------|------------|
-| 1 | active | 2024-01-01 | 2024-06-01 | false |
-| 1 | inactive | 2024-06-01 | NULL | true |
-| 2 | active | 2024-01-01 | NULL | true |
+| 1 | active | 1900-01-01 | 2026-06-01 | false |
+| 1 | inactive | 2026-06-01 | 9999-12-31 | true |
+| 2 | active | 1900-01-01 | 9999-12-31 | true |
+
+The first version of each record starts at 1900-01-01, so older facts still find it. The current version ends at 9999-12-31, not at an empty value.
 
 ## Query Patterns
 
@@ -79,24 +76,30 @@ After processing two snapshots:
 -- Current state
 SELECT * FROM gold_dim_customers WHERE is_current = true
 
--- Point-in-time (as of 2024-03-01)
+-- Point-in-time (as of 2026-03-01)
 SELECT * FROM gold_dim_customers
-WHERE effective_from <= '2024-03-01'
-  AND (effective_to IS NULL OR effective_to > '2024-03-01')
+WHERE effective_from <= '2026-03-01'
+  AND effective_to > '2026-03-01'
 ```
 
 ## Run It
 
-```bash
-cd examples/03_patterns/scd2_dimension
-python -c "
+Save the contract above as `contract.yaml`, then run this script beside it. It makes its own sample data. Writing this table as CSV also needs pandas: `pip install pandas`.
+
+```python title="run.py"
+import polars as pl
 from lakelogic import DataProcessor
-proc = DataProcessor(contract='contract.yaml')
-# Load initial snapshot
-proc.run('data/dim_customers_snapshot1.csv')
-# Load changes - SCD2 handles versioning
-proc.run('data/dim_customers_snapshot2.csv')
-"
+
+
+def load(name, rows):
+    pl.DataFrame(rows, schema=["customer_id", "name", "status", "updated_at"], orient="row").write_csv(name)
+    processor = DataProcessor("contract.yaml", engine="polars")
+    good, bad = processor.run_source(name)
+    processor.materialize(good, bad)
+
+
+load("snapshot1.csv", [(1, "Ana", "active", "2026-01-01"), (2, "Ben", "active", "2026-01-01")])
+load("snapshot2.csv", [(1, "Ana", "inactive", "2026-06-01"), (2, "Ben", "active", "2026-01-01")])
 ```
 
 ## Engine Notes

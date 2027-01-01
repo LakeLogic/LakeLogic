@@ -10,7 +10,7 @@ from loguru import logger
 from lakelogic.core.markers import CARRIED_MARKERS
 from lakelogic.core.models import runtime_category
 from lakelogic.core.plain_values import plain_text
-from lakelogic.engines.base import EngineAdapter, dataset_rule_verdict, null_means_no_rows
+from lakelogic.engines.base import EngineAdapter, dataset_rule_verdict, null_means_no_rows, spark_literal
 from ..core import types as _types
 
 
@@ -162,7 +162,15 @@ class BigQueryAdapter(EngineAdapter):
     # Strategies the native writer implements. Anything else is refused rather than
     # quietly downgraded — writing an append where the contract asked for a merge is
     # a data error, not a performance one.
-    _NATIVE_WRITE_STRATEGIES = {"append", "overwrite", "replace", "merge", "upsert"}
+    _NATIVE_WRITE_STRATEGIES = {
+        "append",
+        "overwrite",
+        "replace",
+        "merge",
+        "upsert",
+        "replace_partitions",
+        "replace_keys",
+    }
 
     def materialize_native(self, target_table: str, strategy: str = "overwrite") -> Dict[str, Any]:
         """Write this run's accepted rows to ``target_table`` INSIDE BigQuery.
@@ -192,6 +200,8 @@ class BigQueryAdapter(EngineAdapter):
 
         if strategy in ("merge", "upsert"):
             sql = self._merge_sql(client, target)
+        elif strategy in ("replace_partitions", "replace_keys"):
+            sql = self._replace_partitions_sql(client, target, by_key=strategy == "replace_keys")
         elif strategy == "append":
             sql = f"INSERT INTO {target} SELECT * FROM {self.good_table}"
         else:  # overwrite / replace
@@ -212,6 +222,36 @@ class BigQueryAdapter(EngineAdapter):
             "strategy": strategy,
             "server_side": True,
         }
+
+    def _replace_partitions_sql(self, client: Any, target: str, by_key: bool = False) -> str:
+        """Replace the partitions this run's rows are in. One ``MERGE`` does both halves, so a
+        failure leaves the table as it was. An empty partition value is a partition of its own,
+        which is why the values are compared as JSON text and not with ``=``. ``by_key``: the
+        contract's ``replace_keys`` instead, where an empty value matches nothing."""
+        setting = "replace_keys" if by_key else "partition_by"
+        held = list(getattr(getattr(self.contract, "materialization", None), setting, None) or [])
+        schema = client.query(f"SELECT * FROM {self.good_table} LIMIT 0", job_config=self._job_config()).result().schema
+        cols = [f.name for f in schema]
+        missing = [c for c in held if c not in cols]
+        if not held or missing:
+            raise ValueError(
+                f"{'replace_keys' if by_key else 'replace_partitions'} needs {setting} column(s) the data has; "
+                f"missing: {missing or 'all'}"
+            )
+        self._execute(client, f"CREATE TABLE IF NOT EXISTS {target} AS SELECT * FROM {self.good_table} LIMIT 0")
+        names = ", ".join(f"`{c}`" for c in cols)
+
+        def value(alias: str) -> str:
+            return "TO_JSON_STRING(STRUCT(" + ", ".join(f"{alias}.`{c}`" for c in held) + "))"
+
+        given = f" WHERE {' AND '.join(f's.`{c}` IS NOT NULL' for c in held)}" if by_key else ""
+        return (
+            f"DECLARE held ARRAY<STRING> DEFAULT (SELECT ARRAY_AGG(DISTINCT {value('s')}) "
+            f"FROM {self.good_table} s{given}); "
+            f"MERGE {target} t USING {self.good_table} s ON FALSE "
+            f"WHEN NOT MATCHED BY SOURCE AND {value('t')} IN UNNEST(held) THEN DELETE "
+            f"WHEN NOT MATCHED BY TARGET THEN INSERT ({names}) VALUES ({', '.join(f's.`{c}`' for c in cols)})"
+        )
 
     def _merge_sql(self, client: Any, target: str) -> str:
         """``MERGE`` of this run's accepted rows into ``target`` on the contract's primary key,
@@ -368,6 +408,10 @@ class BigQueryAdapter(EngineAdapter):
         """
         job = client.query(sql, job_config=self._job_config())
         job.result()
+
+    def _regex_sql(self, field: str, pattern: str) -> str:
+        """Written as Spark, like every rule this engine is given, and translated with it."""
+        return f"{self._quote_ident(field)} RLIKE {spark_literal(pattern)}"
 
     def _quote_ident(self, name: str) -> str:
         """

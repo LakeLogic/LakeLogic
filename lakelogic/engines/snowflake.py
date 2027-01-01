@@ -11,7 +11,7 @@ from loguru import logger
 from lakelogic.core.markers import CARRIED_MARKERS
 from lakelogic.core.models import runtime_category
 from lakelogic.core.plain_values import plain_text
-from lakelogic.engines.base import EngineAdapter, dataset_rule_verdict, null_means_no_rows
+from lakelogic.engines.base import EngineAdapter, dataset_rule_verdict, null_means_no_rows, spark_literal
 from ..core import types as _types
 
 _ENV_PATTERN = re.compile(r"^\${ENV:([A-Z0-9_]+)}$")
@@ -322,7 +322,15 @@ class SnowflakeAdapter(EngineAdapter):
     # Strategies the native writer implements. Anything else is refused rather than
     # quietly downgraded — writing an append where the contract asked for a merge is
     # a data error, not a performance one.
-    _NATIVE_WRITE_STRATEGIES = {"append", "overwrite", "replace", "merge", "upsert"}
+    _NATIVE_WRITE_STRATEGIES = {
+        "append",
+        "overwrite",
+        "replace",
+        "merge",
+        "upsert",
+        "replace_partitions",
+        "replace_keys",
+    }
 
     def write_in_place(
         self,
@@ -333,6 +341,7 @@ class SnowflakeAdapter(EngineAdapter):
         merge_keys: Optional[List[str]] = None,
         columns: Optional[List[Tuple[str, str]]] = None,
         scd2: Optional[Dict[str, Any]] = None,
+        partition_by: Optional[List[str]] = None,
     ) -> int:
         """Write the rows of ``source_sql`` to ``target`` without leaving Snowflake.
 
@@ -342,6 +351,9 @@ class SnowflakeAdapter(EngineAdapter):
 
         ``append`` inserts, ``overwrite``/``replace`` rebuilds, ``merge``/``upsert`` updates
         rows whose ``merge_keys`` match and inserts the rest (one row per key from the source).
+        ``replace_partitions`` deletes the target's rows whose ``partition_by`` values the source
+        holds and inserts the source, in one transaction. ``replace_keys`` is the same with keys in
+        ``merge_keys``, where an empty value matches nothing.
         The target is created on first write, and columns the source has but the target lacks
         are added, so a contract that gains a field does not fail its next run. Columns are
         written by name, never by position. Returns the number of rows the source held.
@@ -385,6 +397,32 @@ class SnowflakeAdapter(EngineAdapter):
             if strategy == "append":
                 cur.execute(f"INSERT INTO {target} ({q}) SELECT {q} FROM ({source_sql})")
                 return int(cur.rowcount or 0)
+            if strategy in ("replace_partitions", "replace_keys"):
+                by_key = strategy == "replace_keys"
+                held = [_fold(c) for c in ((merge_keys if by_key else partition_by) or [])]
+                missing = [c for c in held if c not in cols]
+                if not held or missing:
+                    raise ValueError(
+                        f"{strategy} needs {'replace_keys' if by_key else 'partition_by'} column(s) the data has; "
+                        f"missing: {missing or 'all'}"
+                    )
+                equal = "=" if by_key else "IS NOT DISTINCT FROM"
+                same = " AND ".join(f't."{c}" {equal} s."{c}"' for c in held)
+                names = ", ".join(f'"{c}"' for c in held)
+                # Read once: the delete and the insert must see the same rows.
+                batch = f"LL_BATCH_{uuid.uuid4().hex[:8].upper()}"
+                cur.execute(f"CREATE TEMPORARY TABLE {batch} AS {source_sql}")
+                cur.execute("BEGIN")
+                try:
+                    cur.execute(f"DELETE FROM {target} t USING (SELECT DISTINCT {names} FROM {batch}) s WHERE {same}")
+                    cur.execute(f"INSERT INTO {target} ({q}) SELECT {q} FROM {batch}")
+                    rows = int(cur.rowcount or 0)
+                    cur.execute("COMMIT")
+                except Exception:
+                    cur.execute("ROLLBACK")
+                    raise
+                cur.execute(f"DROP TABLE IF EXISTS {batch}")
+                return rows
             keys = [_fold(k) for k in (merge_keys or [])]
             if not keys:
                 raise ValueError("merge needs the contract's primary_key.")
@@ -583,7 +621,12 @@ class SnowflakeAdapter(EngineAdapter):
             f"SELECT * FROM {self.good_table}",
             target,
             strategy,
-            merge_keys=list(getattr(self.contract, "primary_key", None) or []),
+            merge_keys=list(
+                getattr(getattr(self.contract, "materialization", None), "replace_keys", None) or []
+                if strategy == "replace_keys"
+                else getattr(self.contract, "primary_key", None) or []
+            ),
+            partition_by=list(getattr(getattr(self.contract, "materialization", None), "partition_by", None) or []),
         )
 
         logger.info(
@@ -737,6 +780,16 @@ class SnowflakeAdapter(EngineAdapter):
 
         out = to_snowflake(sql, fragment=fragment, upper_quoted=not _preserve_case())
         return sql if out is None else out
+
+    def _rule_as_snowflake(self, rule: Any, *, fragment: bool = False) -> str:
+        """A rule's SQL as Snowflake runs it. A rule Core built is already Snowflake SQL. Read as
+        Spark, its ``"NAME"`` is a piece of text and not a column, so "must not be empty" always
+        passed and "allowed values" refused every row (found 2026-12-30)."""
+        return rule.sql if self._is_built_rule(rule) else self._to_snowflake(rule.sql, fragment=fragment)
+
+    def _regex_sql(self, field: str, pattern: str) -> str:
+        """As a written ``RLIKE``: found anywhere in the text. ``REGEXP_LIKE`` needs the whole text."""
+        return f"REGEXP_INSTR({self._quote_ident(field)}, {spark_literal(pattern)}) > 0"
 
     def _quote_ident(self, name: str) -> str:
         """
@@ -1228,8 +1281,9 @@ class SnowflakeAdapter(EngineAdapter):
             category_exprs.append("IFF(TRUE, 'schema', NULL)")
 
         for rule in row_rules:
-            err = f"Rule failed: {plain_text(rule.name)} ({rule.sql})".replace("'", "''")
-            cond = f"NOT COALESCE(({self._to_snowflake(rule.sql, fragment=True)}), FALSE)"
+            # Snowflake reads a backslash in text as an escape, as Spark does.
+            err = f"Rule failed: {plain_text(rule.name)} ({rule.sql})".replace("\\", "\\\\").replace("'", "''")
+            cond = f"NOT COALESCE(({self._rule_as_snowflake(rule, fragment=True)}), FALSE)"
             error_exprs.append(f"IFF({cond}, '{err}', NULL)")
             cat = runtime_category(rule).replace("'", "''")
             category_exprs.append(f"IFF({cond}, '{cat}', NULL)")
@@ -1304,7 +1358,9 @@ class SnowflakeAdapter(EngineAdapter):
                 # `{dataset}` / `{source}` name the table under test, as on every other engine;
                 # unreplaced, Snowflake fails at the brace (live run 2026-10-18: "unexpected
                 # 'dataset'" on every fact with an orphan-key rule).
-                _rule_sql = self._to_snowflake(rule.sql.replace("{dataset}", view).replace("{source}", view))
+                _rule_sql = rule.sql.replace("{dataset}", view).replace("{source}", view)
+                if not self._is_built_rule(rule):
+                    _rule_sql = self._to_snowflake(_rule_sql)
                 cursor.execute(_rule_sql)
                 val = cursor.fetchone()[0] if cursor.rowcount != 0 else None
 

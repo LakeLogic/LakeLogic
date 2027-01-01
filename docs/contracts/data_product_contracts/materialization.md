@@ -3,7 +3,7 @@
 !!! abstract "Open Lakehouse Contract - the standard"
     LakeLogic implements the **[Open Lakehouse Contract (OLC)](https://olc.lakelogic.io/)**, the open
     standard for lakehouse data contracts. The authoritative field-level spec for
-    **materialization** is the OLC reference: **[materialization reference →](https://olc.lakelogic.io/reference/materialization/)**.
+    **materialization** is the OLC reference: **[materialization reference →](https://olc.lakelogic.io/reference/materialization.html)**.
     This page shows how the LakeLogic runtime *applies* that spec (engine behavior,
     examples, and runtime-specific notes).
 
@@ -22,6 +22,8 @@ Materialization controls **how validated data is written** to the target Delta t
 | `merge` | Upsert by primary key (SCD1) | Silver, Gold (dims) | Always current, deduplication built in |
 | `scd2` | Track every change with history | Silver, Gold (dims) | Point-in-time analytics, regulatory compliance |
 | `overwrite` | Daily snapshots, full refreshes | Gold (aggregates) | Clean slate, simple to reason about |
+| `replace_partitions` | Reloading whole days or regions | Silver, Gold (facts) | A corrected day replaces only that day |
+| `replace_keys` | Documents sent again in full | Bronze, Silver | An invoice sent with fewer lines loses the old ones |
 
 ---
 

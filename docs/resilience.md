@@ -12,7 +12,7 @@ Production data pipelines face transient failures daily — cloud storage thrott
 | Feature | What it does | Analogy |
 | :--- | :--- | :--- |
 | **Retry** | Re-attempts failed entities with exponential backoff | *A delivery driver tries a second time if nobody answers the door* |
-| **Timeout** | Kills entities that run longer than expected | *A chef pulls a burnt dish off the stove instead of waiting forever* |
+| **Timeout** | Fails entities that run longer than expected and moves on | *A chef pulls a burnt dish off the stove instead of waiting forever* |
 | **Circuit Breaker** | Stops trying when infrastructure is clearly down | *A fire alarm evacuates the building instead of checking each room* |
 | **Checkpointing** | Resumes from where a previous run left off | *A bookmark lets you continue reading instead of starting from page 1* |
 
@@ -20,9 +20,26 @@ All four features are **opt-in with sensible defaults** — existing pipelines s
 
 ### A "Best-Effort" Philosophy
 
-LakeLogic's pipeline runner is designed specifically as a **"best-effort" wave mechanism**. This means that entity processing continues independent of individual timeouts or errors.
+LakeLogic's pipeline runner is designed specifically as a **"best-effort" wave mechanism**. One failed entity does not stop the others, whether entities run one at a time or with `parallel=True`.
 
-If `table_a` hits an unexpected extraction error or exhausts its `entity_timeout_minutes`, the runner safely catches the exception, registers a failure in the run summary, and immediately moves to the next contract in the queue (`table_b`). The pipeline only stops entirely if you explicitly trip the infrastructure Circuit Breaker.
+If `table_a` hits an extraction error or passes its `entity_timeout_minutes`, the runner records the failure in the run summary and the run log (and with LakeLogic, when connected) and carries on. Entities that read `table_a` are left out, and so is anything that reads those, so Gold is never built from data that did not load:
+
+| Status in the run summary | Meaning |
+| :--- | :--- |
+| `failed` | The entity did not load. Its error says why. |
+| `skipped_upstream_failed` | Not run, because an entity it reads did not load. Its error names which one. |
+
+What an entity reads is taken from `depends_on`, `source`, `links` and the tables named in its transformation SQL. A table read only inside your own Python code needs a `depends_on` line.
+
+A contract that `_system.yaml` lists but whose file is missing is a `failed` entity too, and its error names the file. Set `enabled: false` on an entry you want left out.
+
+`pipeline.run()` returns the summary and does not raise when an entity fails. End your job with a check, so the orchestrator sees the failure:
+
+```python
+summary = pipeline.run(target_layers="bronze,silver,gold", parallel=True)
+if summary.has_failures():
+    raise RuntimeError(summary.failure_details())
+```
 
 ---
 
@@ -32,7 +49,7 @@ If `table_a` hits an unexpected extraction error or exhausts its `entity_timeout
 
 ```python
 pipeline.run(
-    layers="bronze,silver",
+    target_layers="bronze,silver",
     retry_attempts=3,  # Try each entity up to 3 times
     retry_base_wait_seconds=30,  # 30s → 60s → 120s between attempts
 )
@@ -87,33 +104,42 @@ Every failed attempt logs the **full exception type, message, and traceback**. N
 
 ```python
 pipeline.run(
-    layers="bronze,silver",
+    target_layers="bronze,silver",
     entity_timeout_minutes=10,  # 10 minutes per entity
 )
 ```
 
 ### Retry Sequence
 
-Each entity runs inside a monitored thread. If it exceeds the timeout, LakeLogic raises an `EntityTimeoutError` — which then triggers the retry mechanism if configured:
+Each entity runs inside a monitored thread. If it exceeds the timeout, LakeLogic records the entity as **failed** straight away, so the run ends as a failure, and raises an `EntityTimeoutError`.
+
+A running thread cannot be killed, so LakeLogic makes sure two attempts never write the same table:
+
+| When the limit passed, the attempt | What happens |
+| :--- | :--- |
+| had not written anything yet | It stops before its first write. The entity is retried if you set `retry_attempts`. |
+| had started writing | It is left to finish and is **not** retried. Its result is logged with `finished_after_time_limit: true`. |
+
+The platform may keep working on a query that was already sent until it finishes. To stop the whole job, set a timeout on the job in your orchestrator as well.
 
 ```python
 # Combined: timeout + retry
 pipeline.run(
-    layers="bronze,silver",
+    target_layers="bronze,silver",
     entity_timeout_minutes=10,  # 10 min per entity attempt
-    retry_attempts=2,  # Retry once if timed out
+    retry_attempts=2,  # Retry once if it timed out before writing
     retry_base_wait_seconds=60,
 )
 ```
 
 ### Timeout Recommendations
 
-| Scenario | Recommended timeout |
+| Scenario | Recommended `entity_timeout_minutes` |
 | :--- | :--- |
-| Bronze (file ingestion) | 300–600s (5–10 min) |
-| Silver (transformations) | 600–1800s (10–30 min) |
-| Gold (aggregations/SCD2) | 1200–3600s (20–60 min) |
-| Development / testing | 120s (2 min) — fail fast |
+| Bronze (file ingestion) | 5–10 |
+| Silver (transformations) | 10–30 |
+| Gold (aggregations/SCD2) | 20–60 |
+| Development / testing | 2 (fail fast) |
 
 !!! tip
     Start with generous timeouts and tighten them as you learn your pipeline's normal execution profile. The run log captures execution duration per entity, giving you the data to set informed thresholds.
@@ -126,7 +152,7 @@ pipeline.run(
 
 ```python
 pipeline.run(
-    layers="bronze,silver,gold",
+    target_layers="bronze,silver,gold",
     retry_attempts=3,
     retry_base_wait_seconds=30,
     max_consecutive_failures=3,  # Stop after 3 entities fail in a row
@@ -145,7 +171,7 @@ flowchart LR
     D -->|🔴 Tripped| G[orders ⏭️ SKIPPED]
 ```
 
-The failure counter **resets to zero on any success**. So if `events` fails but `sessions` succeeds, the counter goes back to 0. The circuit breaker only trips on *consecutive* failures — indicating a systemic infrastructure problem, not an entity-specific bug.
+The failure counter **resets to zero on any success**. So if `events` fails but `sessions` succeeds, the counter goes back to 0. The circuit breaker only trips on *consecutive* failures — indicating a systemic infrastructure problem, not an entity-specific bug. With `parallel=True`, entities already running are allowed to finish.
 
 ### Circuit Breaker Log Output
 
@@ -175,12 +201,12 @@ In a data mesh with multiple domains, the circuit breaker becomes essential:
 
 ```python
 # First run fails partway through
-summary = pipeline.run(layers="bronze,silver")
+summary = pipeline.run(target_layers="bronze,silver")
 # summary.run_id = "abc123-def456-..."
 
 # Resume from where it failed — skip already-succeeded entities
 summary = pipeline.run(
-    layers="bronze,silver",
+    target_layers="bronze,silver",
     resume_from_run="abc123-def456-...",
 )
 ```
@@ -192,17 +218,19 @@ sequenceDiagram
     participant R as Run Log (Delta)
     participant P as Pipeline
 
-    P->>R: Query: pipeline_run_id = "abc123" AND stage = "succeeded"
+    P->>R: Query: pipeline_run_id = "abc123" AND status = "succeeded"
     R-->>P: {bronze:events ✅, bronze:sessions ✅}
     Note over P: Skip events, sessions
     P->>P: Process pageviews (failed last time)
     P->>P: Process users (never attempted)
 ```
 
-1. The pipeline queries the **run log** for entities that succeeded in the previous run
+1. The pipeline queries the **run log** (`run_log_table`: on Spark a table name such as `catalog.schema.run_log`, never a path; on Polars and DuckDB a Delta or Parquet path) for entities that succeeded in the previous run
 2. Builds a set of `"layer:entity"` keys (e.g., `"bronze:events"`)
-3. Skips any entity that already has `stage=succeeded` for that run
+3. Skips any entity that already has `status=succeeded` for that run
 4. Processes only failed and never-attempted entities
+
+Skipped entities are not logged again. If a resumed run fails too, a second resume from it loads the entities the first run finished once more.
 
 ### Checkpoint Log Output
 
@@ -232,7 +260,7 @@ For production data mesh pipelines, use all four together:
 
 ```python
 pipeline.run(
-    layers="bronze,silver,gold",
+    target_layers="bronze,silver,gold",
     # Retry: recover from transient failures
     retry_attempts=3,
     retry_base_wait_seconds=30,
@@ -257,9 +285,10 @@ flowchart TD
     F --> G{Succeeded?}
     G -->|Yes| H[Reset failure counter]
     G -->|No| I{Timeout?}
-    I -->|Yes| J[⏱️ EntityTimeoutError]
+    I -->|Yes| J{Started writing?}
     I -->|No| K[Exception]
-    J --> L{Retries left?}
+    J -->|Yes| N
+    J -->|No| L{Retries left?}
     K --> L
     L -->|Yes| M[Wait exponential backoff]
     M --> F
@@ -299,7 +328,7 @@ def upload_to_storage(data, path): ...
 | :--- | :--- | :--- | :--- |
 | `retry_attempts` | `int` | `1` (no retry) | Max attempts per entity. Set to 3 for production. |
 | `retry_base_wait_seconds` | `int` | `30` | Base wait between retries. Doubles each attempt: 30s → 60s → 120s. |
-| `entity_timeout_minutes` | `int` | `None` (no limit) | Timeout per entity attempt. Raises `EntityTimeoutError`. |
+| `entity_timeout_minutes` | `int` | `None` (no limit) | Timeout per entity attempt, in minutes. The entity is recorded as failed. |
 | `max_consecutive_failures` | `int` | `0` (disabled) | Circuit breaker threshold. Skips remaining entities after N consecutive failures. |
 | `resume_from_run` | `str` | `None` (disabled) | Pipeline run ID to resume from. Skips already-succeeded entities. |
 

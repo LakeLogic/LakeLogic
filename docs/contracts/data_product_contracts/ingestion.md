@@ -3,7 +3,7 @@
 !!! abstract "Open Lakehouse Contract - the standard"
     LakeLogic implements the **[Open Lakehouse Contract (OLC)](https://olc.lakelogic.io/)**, the open
     standard for lakehouse data contracts. The authoritative field-level spec for
-    **ingestion & sources** is the OLC reference: **[ingestion & sources reference →](https://olc.lakelogic.io/reference/ingestion/)**.
+    **ingestion & sources** is the OLC reference: **[ingestion & sources reference →](https://olc.lakelogic.io/reference/ingestion.html)**.
     This page shows how the LakeLogic runtime *applies* that spec (engine behavior,
     examples, and runtime-specific notes).
 
@@ -46,18 +46,15 @@ For ingesting raw files (CSV, JSON, Parquet, etc.) from cloud storage or local f
     ```yaml
     source:
       type: "landing"
-      path: "s3://bronze-bucket/customers/*.parquet"
+      path: "s3://bronze-bucket/customers/*.csv"
       format: "csv"                  # parquet | csv | json | delta | avro | orc | xml
-      pattern: "*.parquet"           # File glob filter
+      pattern: "*.csv"               # File glob filter
       load_mode: "incremental"       # full | incremental | cdc
 
-      # Reader options (passed to engine: Spark, Polars, DuckDB)
+      # Reader options (the same names on Spark, Polars and DuckDB)
       options:
-        header: "true"
-        inferSchema: "true"
+        has_header: true
         delimiter: ","
-        multiLine: "true"
-        recursiveFileLookup: "true"
     ```
 
 ### Date-Partitioned Landing

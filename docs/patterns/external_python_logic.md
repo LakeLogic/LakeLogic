@@ -9,21 +9,6 @@ Extend LakeLogic with custom Python functions or Jupyter notebooks.
 - API calls during transformation
 - Reusable Python libraries
 
-## Files
-
-```
-examples/03_patterns/external_python_logic/
-├── contract_python.yaml
-├── contract_notebook.yaml
-├── README.md
-├── data/
-│   └── sales.csv
-├── gold/
-│   └── build_sales_gold.py
-├── run_python.py
-└── run_notebook.py
-```
-
 ## Option 1: Python Function
 
 ### Contract
@@ -31,6 +16,7 @@ examples/03_patterns/external_python_logic/
 ```yaml
 external_logic:
   type: python
+  engine: polars
   path: ./gold/build_sales_gold.py
   entrypoint: build_sales_gold
 ```
@@ -43,13 +29,16 @@ import polars as pl
 
 def build_sales_gold(df: pl.DataFrame) -> pl.DataFrame:
     """Custom business logic for Gold layer."""
+    amount = pl.col("amount").cast(pl.Float64)
     return df.with_columns(
         [
-            (pl.col("amount") * 1.1).alias("amount_with_tax"),
-            pl.col("sale_date").dt.month().alias("sale_month"),
+            (amount * 1.1).alias("amount_with_tax"),
+            pl.col("sale_date").cast(pl.String).str.to_date().dt.month().alias("sale_month"),
         ]
-    ).filter(pl.col("amount") > 100)
+    ).filter(amount > 100)
 ```
+
+The function runs before the contract applies its types and rules, so columns from a CSV arrive as text. Cast the ones you calculate with. The contract then checks what the function returns.
 
 ## Option 2: Jupyter Notebook
 
@@ -58,6 +47,7 @@ def build_sales_gold(df: pl.DataFrame) -> pl.DataFrame:
 ```yaml
 external_logic:
   type: notebook
+  engine: polars
   path: ./gold/build_sales_gold.ipynb
 ```
 
@@ -92,6 +82,7 @@ quality:
 
 external_logic:
   type: python
+  engine: polars
   path: ./gold/build_sales_gold.py
   entrypoint: build_sales_gold
 
@@ -103,14 +94,24 @@ materialization:
 
 ## Run It
 
-```bash
-cd examples/03_patterns/external_python_logic
+Save the full contract as `contract.yaml` and the Python function as `gold/build_sales_gold.py`, then run this script beside them. It makes its own sample data.
 
-# Python function approach
-python run_python.py
+```python title="run.py"
+import polars as pl
+from lakelogic import DataProcessor
 
-# Notebook approach
-python run_notebook.py
+pl.DataFrame(
+    {
+        "sale_id": [1, 2, 3],
+        "sale_date": ["2026-01-05", "2026-02-10", "2026-02-11"],
+        "amount": [250.0, 80.0, 120.0],
+        "salesperson_id": [7, 8, 7],
+    }
+).write_csv("sales.csv")
+
+processor = DataProcessor("contract.yaml", engine="polars")
+good, bad = processor.run_source("sales.csv")
+print(good)
 ```
 
 ## Best Practices

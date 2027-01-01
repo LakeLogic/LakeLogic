@@ -32,7 +32,10 @@ FLAGSHIP_EXAMPLES = [
     {
         "notebook": "colab/04_developer_experience.ipynb",
         "dest_name": "04_developer_experience.ipynb",
-        "supporting_files": [],
+        "supporting_files": [
+            ("colab/assets/slack_slo_alert.png", "assets/slack_slo_alert.png"),
+            ("colab/assets/slack_quarantine_alert.png", "assets/slack_quarantine_alert.png"),
+        ],
     },
     {
         "notebook": "colab/05_data_generation_ai.ipynb",

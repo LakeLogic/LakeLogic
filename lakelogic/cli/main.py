@@ -368,6 +368,12 @@ def validate(
         help="Comma-separated list of gates to enforce (e.g., 'breaking_change,pii_classification'). "
         "If not specified, runs structural validation only.",
     ),
+    against: Optional[str] = typer.Option(
+        None,
+        "--against",
+        help="Git branch, tag or commit holding the earlier version that the breaking_change gate "
+        "compares with (e.g., 'origin/main').",
+    ),
     strict: bool = typer.Option(
         False,
         "--strict",
@@ -399,6 +405,16 @@ def validate(
             f"ℹ️  Skipping {contract.name} — data mesh config file, not a data contract.",
             fg=typer.colors.CYAN,
         )
+        if contract.name.lower() == "_domain.yaml" and contract.exists():
+            from lakelogic.core.concept_names import warnings_for
+            from lakelogic.core.contract_yaml import load_contract_yaml
+
+            try:
+                found = warnings_for(load_contract_yaml(contract.read_text(encoding="utf-8")), contract)
+            except Exception:  # Not a contract, so a file that will not parse is still only skipped.
+                found = []
+            for warn in found:
+                typer.secho(f"  ⚠️  {warn}", fg=typer.colors.YELLOW)
         raise typer.Exit(0)
 
     start_time = time.time()
@@ -456,7 +472,7 @@ def validate(
             raise typer.Exit(1)
 
         # Settings a run would ignore (a wrong rule key, an unknown strategy), each with its fix.
-        from lakelogic.core.contract_mistakes import contract_mistakes
+        from lakelogic.core.contract_mistakes import alerts_never_sent, contract_mistakes
 
         errors = contract_mistakes(contract_data)
         warnings = []
@@ -467,6 +483,11 @@ def validate(
             warnings.append("Missing recommended field: info.owner")
         if not dc.info or not dc.info.version:
             warnings.append("Missing recommended field: info.version")
+
+        from lakelogic.core.concept_names import warnings_for
+
+        warnings += warnings_for(contract_data, contract)
+        warnings += alerts_never_sent(contract_data)
 
         if errors:
             for err in errors:
@@ -488,6 +509,16 @@ def validate(
 
             gate_names = [g.strip() for g in gates.split(",")]
             any_failed = False
+            gate_context = {"contract_root": contract.parent}
+            if against is not None and "breaking_change" in gate_names:
+                from lakelogic.gates.breaking_change import contract_at
+
+                try:
+                    before = contract_at(against, contract)
+                    gate_context["previous_contract"] = DataContract(**load_contract_yaml(before)) if before else None
+                except Exception as exc:
+                    typer.secho(f"  ❌ Cannot compare with '{against}': {exc}", fg=typer.colors.RED)
+                    raise typer.Exit(1)
 
             for gate_name in gate_names:
                 gate_cls = GATE_REGISTRY.get(gate_name)
@@ -501,7 +532,7 @@ def validate(
 
                 typer.echo(f"  → {gate_name}...", nl=False)
                 try:
-                    result = gate_cls(strict=strict).run(dc, context={"contract_root": contract.parent})
+                    result = gate_cls(strict=strict).run(dc, context=gate_context)
                 except Exception as exc:
                     typer.secho(f" ERROR — {exc}", fg=typer.colors.RED)
                     any_failed = True
@@ -1751,6 +1782,91 @@ def catalogue(
     typer.echo(f"{len(loaded['contracts'])} contracts, {len(built['items'])} catalogue entries")
     typer.echo(f"{done['written']} files written, {done['unchanged']} unchanged, {done['removed']} removed")
     typer.echo(f"Open {out / {'html': 'index.html', 'md': 'README.md', 'json': 'catalogue.json'}[chosen[0]]}")
+
+
+@app.command("check-relationships", rich_help_panel="Contract Execution")
+def check_relationships(
+    contracts: Path = typer.Argument(..., help="Folder of contracts holding one or more _domain.yaml files."),
+    table: Optional[List[str]] = typer.Option(
+        None, "--table", "-t", help="Where a dataset is: name=path. Repeat for several."
+    ),
+    database: Optional[Path] = typer.Option(None, "--database", help="A DuckDB file holding the datasets."),
+    schema: Optional[str] = typer.Option(None, "--schema", help="Schema of the datasets in --database."),
+    output: str = typer.Option("table", "--output", help="table or json"),
+):
+    """
+    Check the data against the relationships people agreed in _domain.yaml.
+
+    Runs the checks listed on each relationship: every order line belongs to a real order, every
+    order has a line, no order has two. It only reports: no row is removed or quarantined.
+    Exits 1 when a check failed or could not run. For Databricks, Fabric or Snowflake, call
+    lakelogic.core.relationship_checks.check_domain in a notebook.
+
+    Examples
+    --------
+    lakelogic check-relationships contracts/ --database lake.duckdb --schema silver
+    lakelogic check-relationships contracts/ -t silver_orders=out/orders -t silver_order_lines=out/lines
+    """
+    import json as _json
+
+    import duckdb
+
+    from lakelogic.core import relationship_checks as rc
+    from lakelogic.core.catalogue import CatalogueError, load_folder
+    from lakelogic.core.rule_check import DuckDBExecutor
+
+    try:
+        named = dict(t.split("=", 1) for t in table or [])
+    except ValueError:
+        typer.echo("Write each --table as name=path.", err=True)
+        raise typer.Exit(code=1)
+    if not contracts.is_dir() or not (named or database):
+        why = "Say where the data is: --database or --table." if contracts.is_dir() else f"Not a folder: {contracts}"
+        typer.echo(why, err=True)
+        raise typer.Exit(code=1)
+    if database and not database.exists():
+        typer.echo(f"No database at {database}", err=True)
+        raise typer.Exit(code=1)
+    con = duckdb.connect(str(database), read_only=True) if database else duckdb.connect()
+    try:
+        try:
+            loaded = load_folder(str(contracts))
+            rc.local_tables(con, named)
+        except (CatalogueError, ValueError) as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1)
+        known = {n.lower(): n for n in named}
+
+        def where(dataset: str) -> str:
+            if dataset.lower() in known:
+                return known[dataset.lower()]
+            if database is None:
+                raise ValueError(f"Say where {dataset} is: --table {dataset}=path")
+            return f"{schema}.{dataset}" if schema else dataset
+
+        found = [
+            {"domain": name, **r}
+            for name, doc in sorted(loaded["domains"].items())
+            for r in rc.check_domain(doc, DuckDBExecutor(con), where, contracts=loaded["contracts"])
+        ]
+    finally:
+        con.close()
+    if output == "json":
+        typer.echo(_json.dumps(found, indent=2, default=str))
+    elif not found:
+        typer.echo("No relationship has approved checks yet. Add checks to it in _domain.yaml.")
+    else:
+        for r in found:
+            for c in r["results"]:
+                says = c["says"]
+                if c["status"] == rc.PASSED:
+                    typer.echo(f"PASSED         {says} ({c['checked']:,} checked)")
+                elif c["status"] == rc.FAILED:
+                    typer.echo(f"FAILED         {says} ({c['failed']:,} of {c['checked']:,} do not)")
+                else:
+                    typer.echo(f"{c['status'].replace('_', ' ').upper():<14} {says}: {c['reason']}")
+    if any(r["status"] in (rc.FAILED, rc.COULD_NOT_RUN) for r in found):
+        raise typer.Exit(code=1)
 
 
 @app.command("export-odcs", rich_help_panel="Data Tooling")

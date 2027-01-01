@@ -55,6 +55,8 @@ class GenericSQLAdapter(EngineAdapter):
         trace: Optional trace steps.
     """
 
+    RULES_READ_AS_SPARK = False
+
     def __init__(
         self,
         contract: DataContract,

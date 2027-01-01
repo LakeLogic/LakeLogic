@@ -565,11 +565,18 @@
 }
 
 /* Copy button on code blocks */
-.md-clipboard {
+.md-clipboard,
+.md-typeset .md-code__button {
   color: var(--ll-text-muted);
 }
-.md-clipboard:hover {
+.md-clipboard:hover,
+.md-typeset .md-code__button:hover {
   color: var(--ll-accent-strong);
+}
+
+/* Text straight after a code box sat against its edge. */
+.md-typeset .highlight + p {
+  margin-top: 1em;
 }
 
 /* Line highlight (hl_lines) */

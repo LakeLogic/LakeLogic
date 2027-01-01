@@ -62,15 +62,14 @@ class PIIClassificationGate(ContractGate):
                     violations.append(f"Field '{field.name}' marked as PII/PHI but has no masking rule defined")
                     continue
 
-                # Validate masking type if it's a dict with 'type' key
-                if isinstance(masking_rule, dict):
-                    mask_type = masking_rule.get("type")
-                    if mask_type and mask_type not in self.VALID_MASKING_TYPES:
-                        violations.append(
-                            f"Field '{field.name}' has invalid masking type: {mask_type}. "
-                            f"Must be one of: {', '.join(self.VALID_MASKING_TYPES)}"
-                        )
-                        continue
+                # A contract writes the masking type as a plain name; a dict with 'type' works too
+                mask_type = masking_rule.get("type") if isinstance(masking_rule, dict) else masking_rule
+                if mask_type and mask_type not in self.VALID_MASKING_TYPES:
+                    violations.append(
+                        f"Field '{field.name}' has invalid masking type: {mask_type}. "
+                        f"Must be one of: {', '.join(sorted(self.VALID_MASKING_TYPES))}"
+                    )
+                    continue
 
                 # Check classification metadata
                 classification = getattr(field, "classification", None)

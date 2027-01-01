@@ -197,7 +197,7 @@ df = adapter.read("s3://bucket/table/")
 
 ```python
 # Azure AD (no keys in code!)
-az login
+# Run once in a terminal: az login
 adapter = DeltaAdapter()
 
 # AWS IAM role (no keys in code!)
@@ -205,7 +205,7 @@ adapter = DeltaAdapter()
 adapter = DeltaAdapter()
 
 # GCP service account (no keys in code!)
-gcloud auth application-default login
+# Run once in a terminal: gcloud auth application-default login
 adapter = DeltaAdapter()
 ```
 

@@ -20,6 +20,7 @@ produces changes what a run executes.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -172,6 +173,83 @@ def infer_dependencies(contracts: Sequence[Any]) -> Dict[str, List[str]]:
             if c.entity in added:
                 c.depends_on = deps[c.entity]
     return added
+
+
+_READS_IN_SQL = re.compile(r"\b(?:from|join)\s+([`\"\w.{}\-]+)", re.IGNORECASE)
+
+
+def _strings(node: Any) -> Iterable[str]:
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _strings(value)
+    elif isinstance(node, (list, tuple)):
+        for value in node:
+            yield from _strings(value)
+
+
+def _location(ref: Any) -> str:
+    """A storage path in one form, for path mode: ``C:\\lake\\out\\a\\`` -> ``c:/lake/out/a``."""
+    text = str(ref or "").strip().replace("\\", "/").rstrip("/")
+    return text.lower() if "/" in text else ""
+
+
+class FailedTables:
+    """The tables of a run that failed or were left out, and which later tables read them.
+
+    Loading a table from one that did not load publishes old or half-updated figures as new. Reads
+    are taken from ``depends_on``, ``source``, ``links`` and the tables named in transformation SQL,
+    across layers.
+    """
+
+    def __init__(self) -> None:
+        self._names: Dict[str, str] = {}
+        self._locations: Dict[str, str] = {}
+
+    def add(self, contract: Any) -> None:
+        entity = contract.entity
+        doc = getattr(contract, "contract_dict", None) or {}
+        names = _own_names(contract)
+        if not doc:
+            # Its file is missing, so its table name is unknown: go by the names files usually carry.
+            stem = re.sub(r"_v\d.*$", "", re.split(r"[\\/]", str(getattr(contract, "path", "") or ""))[-1])
+            names += [re.sub(r"\.ya?ml$", "", stem), f"{getattr(contract, 'layer', '')}_{entity}"]
+        mat = doc.get("materialization") or {}
+        for ref in (mat.get("target_path"), mat.get("location")):
+            names.append(_table_name(ref))
+            if _location(ref):
+                self._locations.setdefault(_location(ref), entity)
+        for name in names:
+            if name:
+                self._names.setdefault(str(name).lower(), entity)
+
+    def read_by(self, contract: Any) -> Optional[str]:
+        """The failed table *contract* reads, or None."""
+        if not self._names:
+            return None
+        doc = getattr(contract, "contract_dict", None) or {}
+        refs: List[Any] = list(getattr(contract, "depends_on", None) or [])
+        sources = doc.get("source") or []
+        for block in sources if isinstance(sources, list) else [sources]:
+            if isinstance(block, dict):
+                paths = block.get("path")
+                refs += paths if isinstance(paths, list) else [paths]
+                refs.append(block.get("table"))
+        for link in doc.get("links") or []:
+            if isinstance(link, dict):
+                refs += [link.get("path"), link.get("table"), link.get("name")]
+        for text in _strings([doc.get("transformations"), doc.get("source")]):
+            refs += _READS_IN_SQL.findall(text)
+        for ref in refs:
+            failed = (
+                self._names.get(_table_name(ref).lower())
+                or self._names.get(str(ref or "").lower())
+                or self._locations.get(_location(ref))
+            )
+            if failed and failed != contract.entity:
+                return failed
+        return None
 
 
 def topological_order(contracts: Sequence[Any]) -> List[Any]:

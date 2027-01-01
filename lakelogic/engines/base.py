@@ -201,6 +201,12 @@ def _checked_unique_columns(sql: Optional[str]) -> Optional[set]:
     return None
 
 
+def spark_literal(text: Any) -> str:
+    """``text`` as a Spark SQL string literal. Spark reads a backslash as an escape, and ``''`` inside
+    a literal as nothing at all: ``'O''Brien'`` is ``OBrien``."""
+    return "'" + str(text).replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
 def matched_rows_sql(sql: str, dialect: str = "duckdb") -> Optional[str]:
     """``SELECT COUNT(*)`` over the same FROM/WHERE as a single-aggregate dataset rule, or None
     when the rule is not that simple shape. A rule like ``SELECT SUM(amt) FROM source WHERE
@@ -476,6 +482,8 @@ class EngineAdapter(ABC):
         Returns all rules that should trigger row-level quarantine.
         """
         rules: List[QualityRule] = []
+        built: set = set()
+        self._built_rule_sql = built
 
         enforce_required = True
         if self.contract.quality is not None:
@@ -492,6 +500,8 @@ class EngineAdapter(ABC):
                 expanded = self._expand_row_rule(spec)
                 if not expanded:
                     continue
+                if not isinstance(spec, QualityRule):
+                    built.update(r.sql for r in (expanded if isinstance(expanded, list) else [expanded]))
                 if isinstance(expanded, list):
                     declared.extend(expanded)
                 else:
@@ -526,6 +536,7 @@ class EngineAdapter(ABC):
                             description=f"{field.name} is required",
                         )
                     )
+                    built.add(rules[-1].sql)
                     owner[id(rules[-1])] = field.name
                 if field.rules:
                     for r in field.rules:
@@ -570,7 +581,7 @@ class EngineAdapter(ABC):
         q = self._quote_ident(field.name)
         values = getattr(field, "accepted_values", None)
         if values and field.name.lower() not in covered["accepted_values"]:
-            listed = ", ".join(self._format_literal(v) for v in values)
+            listed = ", ".join(self._rule_literal(v) for v in values)
             out.append(
                 QualityRule(
                     name=f"{field.name}_accepted_values",
@@ -583,9 +594,9 @@ class EngineAdapter(ABC):
         if (lo is not None or hi is not None) and field.name.lower() not in covered["range"]:
             bounds = []
             if lo is not None:
-                bounds.append(f"{q} >= {self._format_literal(lo)}")
+                bounds.append(f"{q} >= {self._rule_literal(lo)}")
             if hi is not None:
-                bounds.append(f"{q} <= {self._format_literal(hi)}")
+                bounds.append(f"{q} <= {self._rule_literal(hi)}")
             span = (
                 f"between {lo} and {hi}"
                 if lo is not None and hi is not None
@@ -609,6 +620,8 @@ class EngineAdapter(ABC):
                     description=f"{field.name} is at most {int(limit)} characters",
                 )
             )
+        if hasattr(self, "_built_rule_sql"):
+            self._built_rule_sql.update(r.sql for r in out)
         return out
 
     def _place_in_phase(self, rules: List[QualityRule], owner: Dict[int, str]) -> List[QualityRule]:
@@ -743,14 +756,18 @@ class EngineAdapter(ABC):
         ``primary_key`` implies (``_primary_key_rule``).
         """
         rules: List[QualityRule] = []
+        built = self._built_dataset_sql = set()
         specs = list(self.contract.quality.dataset_rules) if self.contract.quality else []
         for spec in specs:
             expanded = self._expand_dataset_rule(spec)
             if expanded:
                 rules.append(expanded)
+                if not isinstance(spec, QualityRule):
+                    built.add(expanded.sql)
         implied = self._primary_key_rule(rules)
         if implied is not None:
             rules.append(implied)
+            built.add(implied.sql)
         return rules
 
     def _primary_key_rule(self, declared: List[QualityRule]) -> Optional[QualityRule]:
@@ -926,6 +943,23 @@ class EngineAdapter(ABC):
         text = str(value).replace("'", "''")
         return f"'{text}'"
 
+    #: True where a rule's SQL is read as Spark SQL before it runs. Rules people write are Spark SQL,
+    #: so a rule Core builds must escape its text the same way. Polars and DuckDB run built rules as
+    #: they are (``_is_built_rule``), and the generic SQL adapter reads standard SQL.
+    RULES_READ_AS_SPARK = True
+
+    def _rule_literal(self, value: Any) -> str:
+        """A value from the contract, as text inside a rule Core builds."""
+        if self.RULES_READ_AS_SPARK and isinstance(value, str):
+            return spark_literal(value)
+        return self._format_literal(value)
+
+    def _is_built_rule(self, rule: Any) -> bool:
+        """Core built this rule's SQL for this engine, so its text is not Spark's to unescape:
+        ``^\\d{2}$`` lost its backslash and refused "12" (found 2026-12-30)."""
+        sql = getattr(rule, "sql", None)
+        return sql in getattr(self, "_built_rule_sql", ()) or sql in getattr(self, "_built_dataset_sql", ())
+
     def _regex_sql(self, field: str, pattern: str) -> str:
         """
         Build an engine-specific regex SQL clause.
@@ -942,7 +976,8 @@ class EngineAdapter(ABC):
         """
         qfield = self._quote_ident(field)
         # Write in DuckDB dialect, let sqlglot transpile to target
-        duckdb_sql = f"REGEXP_MATCHES({qfield}, '{pattern}')"
+        escaped = str(pattern).replace("'", "''")
+        duckdb_sql = f"REGEXP_MATCHES({qfield}, '{escaped}')"
         return self._transpile(duckdb_sql, read_dialect="duckdb")
 
     def _quote_ident(self, name: str) -> str:
@@ -1394,7 +1429,7 @@ class EngineAdapter(ABC):
             values = cfg.get("values")
             if not field or not values:
                 return None
-            value_sql = ", ".join(self._format_literal(v) for v in values)
+            value_sql = ", ".join(self._rule_literal(v) for v in values)
             name = cfg.get("name") or f"{field}_accepted_values"
             qfield = self._quote_ident(field)
             return QualityRule(
@@ -1432,10 +1467,10 @@ class EngineAdapter(ABC):
             qfield = self._quote_ident(field)
             if minimum is not None:
                 op = ">=" if inclusive else ">"
-                clauses.append(f"{qfield} {op} {self._format_literal(minimum)}")
+                clauses.append(f"{qfield} {op} {self._rule_literal(minimum)}")
             if maximum is not None:
                 op = "<=" if inclusive else "<"
-                clauses.append(f"{qfield} {op} {self._format_literal(maximum)}")
+                clauses.append(f"{qfield} {op} {self._rule_literal(maximum)}")
             if not clauses:
                 return None
             name = cfg.get("name") or f"{field}_range"
@@ -1482,7 +1517,9 @@ class EngineAdapter(ABC):
             }
             return QualityRule(
                 name=name,
-                sql=f"{qfield} IN (SELECT {qkey} FROM {reference})",
+                # An empty value names no record, so it is not a broken link (as in SQL foreign
+                # keys, dbt and OLC's conformance suite). ``not_null`` is the rule for "must have one".
+                sql=f"({qfield} IS NULL OR {qfield} IN (SELECT {qkey} FROM {reference} WHERE {qkey} IS NOT NULL))",
                 category=cfg.get("category", "consistency"),
                 description=cfg.get("description"),
                 severity=cfg.get("severity", "high"),
@@ -1638,7 +1675,12 @@ class EngineAdapter(ABC):
                 # and chr() do not).
                 # CAST AS STRING (not VARCHAR) — works on DuckDB, Polars AND Spark
                 # (Spark rejects a bare VARCHAR).
-                parts = ", ".join(f"CAST({self._quote_ident(c)} AS STRING)" for c in columns)
+                # An empty part is marked: CONCAT_WS skips it, so (k, empty) and (empty, k) were
+                # read as the same pair and reported as a duplicate.
+                parts = ", ".join(
+                    f"CASE WHEN {q} IS NULL THEN '0' ELSE CONCAT('1', CAST({q} AS STRING)) END"
+                    for q in map(self._quote_ident, columns)
+                )
                 distinct_expr = f"CONCAT_WS('|#|', {parts})"
             return QualityRule(
                 name=name,
@@ -1663,7 +1705,12 @@ class EngineAdapter(ABC):
             qfield = self._quote_ident(field)
             # 1.0, not 1: integer / integer is whole-number division on Polars (2 / 4 = 0), so the
             # ratio was always 0 there and the rule could not fail.
-            sql = f"SELECT SUM(CASE WHEN {qfield} IS NULL THEN 1.0 ELSE 0.0 END) / NULLIF(COUNT(*), 0) FROM {dataset}"
+            # No rows, no empty values: 0. As NULL it failed every batch with nothing in it;
+            # ``row_count_between`` is the rule for "there must be rows".
+            sql = (
+                f"SELECT COALESCE(SUM(CASE WHEN {qfield} IS NULL THEN 1.0 ELSE 0.0 END) / NULLIF(COUNT(*), 0), 0.0) "
+                f"FROM {dataset}"
+            )
             return QualityRule(
                 name=name,
                 sql=sql,

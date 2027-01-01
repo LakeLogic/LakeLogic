@@ -5,18 +5,21 @@ description: The open-source reference framework for Open Lakehouse Contracts.
 
 <div class="hero-banner"><img src="assets/lakelogic_core_banner_dark.png#only-dark" alt="LakeLogic Core: run pipelines from YAML contracts. Rows that pass configured checks go to target storage; failed rows go to quarantine with reasons. Polars, DuckDB or Spark."><img src="assets/lakelogic_core_banner_light.png#only-light" alt="LakeLogic Core: run pipelines from YAML contracts. Rows that pass configured checks go to target storage; failed rows go to quarantine with reasons. Polars, DuckDB or Spark."></div>
 
-<div class="hero-cta"><a class="md-button md-button--primary" href="https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb" target="_blank">Get started →</a> <a class="md-button md-button--secondary" href="examples.html">Browse examples</a> <a class="md-button" href="installation.html">Install locally</a> <a class="md-button" href="https://github.com/lakelogic/LakeLogic" target="_blank">★ Star on GitHub</a></div>
+<div class="hero-cta"><a class="md-button md-button--primary" href="#start-in-five-minutes">Get started →</a> <a class="md-button md-button--secondary" href="examples.html">Browse examples</a> <a class="md-button" href="installation.html">Install locally</a> <a class="md-button" href="https://github.com/lakelogic/LakeLogic" target="_blank">★ Star on GitHub</a></div>
 
 *The open-source reference framework for Open Lakehouse Contracts.*
 
 Validate and execute OLC contracts across Polars, DuckDB and Spark, from local development through CI and production pipelines.
 
-!!! abstract "Built on the Open Lakehouse Contract"
-    LakeLogic is the reference framework for the **[Open Lakehouse Contract (OLC)](https://olc.lakelogic.io/)** — the open, engine-neutral standard for lakehouse data contracts. Your `.yaml` contracts are portable OLC documents; LakeLogic executes them identically across Polars, DuckDB, and Spark. See the [OLC reference](https://olc.lakelogic.io/reference/anatomy/) for the full spec.
+## Start in Five Minutes
 
-## How it works
+Install the base package:
 
-Four steps, one contract file — from a YAML definition to an enforced check in CI.
+```bash
+pip install lakelogic
+```
+
+Then copy these four steps. They need no Spark, cloud account or data of your own.
 
 <div class="ll-howitworks" markdown>
 === "1. Define"
@@ -26,6 +29,7 @@ Four steps, one contract file — from a YAML definition to an enforced check in
     dataset: orders
 
     info:
+      title: Orders
       owner: data-team@company.com
       target_layer: silver
 
@@ -39,6 +43,7 @@ Four steps, one contract file — from a YAML definition to an enforced check in
           required: true
           pii: true
           masking: partial
+          classification: confidential
         - name: amount
           type: float
           required: true
@@ -53,28 +58,34 @@ Four steps, one contract file — from a YAML definition to an enforced check in
 
 === "2. Run"
 
-    ```python title="Python"
-    from lakelogic import DataProcessor
+    ```python title="quickstart.py"
+    from lakelogic import DataGenerator, DataProcessor
 
-    processor = DataProcessor(
-        "orders_contract.yaml",
-        engine="polars",
+    # Make 100 sample orders from the contract. Two of them break its rules.
+    orders = DataGenerator("orders_contract.yaml", seed=10).generate(
+        rows=100,
+        invalid_ratio=0.02,
     )
+    orders.select("order_id", "customer_email", "amount").write_csv("orders.csv")
+
+    processor = DataProcessor("orders_contract.yaml", engine="polars")
     result = processor.run_source("orders.csv")
 
     print(f"Accepted: {result.good_count}")
     print(f"Quarantined: {result.bad_count}")
+    for reasons in result.bad["_lakelogic_errors"]:
+        print("-", reasons[0])
     ```
+
+    Save both files in the same folder, then run `python quickstart.py`. To use your own data, skip the first step and pass your file to `run_source`.
 
 === "3. Inspect"
 
     ```text title="Result"
     Accepted: 98
     Quarantined: 2
-
-    Failed records retain diagnostic context:
-    - valid_email: customer_email is invalid
-    - positive_amount: amount must be greater than 0
+    - Rule failed: positive_amount (amount > 0)
+    - Rule failed: customer_email_required ("customer_email" IS NOT NULL)
     ```
 
     Row-level failures can be inspected or written to a quarantine target. Dataset-level rules can stop downstream processing when a configured threshold is breached.
@@ -84,24 +95,19 @@ Four steps, one contract file — from a YAML definition to an enforced check in
     ```bash title="Pre-deployment validation"
     lakelogic validate \
       --contract orders_contract.yaml \
-      --gates breaking_change,pii_classification,lineage_break
+      --gates pii_classification
     ```
 
-    Add the command to your pull-request workflow to reject changes when a configured gate fails. Some gates require comparison or lineage context from your repository.
+    Add the command to your pull-request workflow to reject changes when a configured gate fails. The `pii_classification` gate fails when a personal data field has no masking or no classification.
 
 </div>
 
+Prefer a notebook? [Open the quickstart on GitHub](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb).
+
 ---
 
-## Start in Five Minutes
-
-Install the base package:
-
-```bash
-pip install lakelogic
-```
-
-Then open the [five-minute Colab quickstart](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb). It creates sample data, runs a contract, and shows accepted and quarantined records without requiring Spark or cloud credentials.
+!!! abstract "Built on the Open Lakehouse Contract"
+    LakeLogic is the reference framework for the **[Open Lakehouse Contract (OLC)](https://olc.lakelogic.io/)** — the open, engine-neutral standard for lakehouse data contracts. Your `.yaml` contracts are portable OLC documents; LakeLogic executes them identically across Polars, DuckDB, and Spark. See the [OLC reference](https://olc.lakelogic.io/reference/anatomy.html) for the full spec.
 
 ## Choose an Execution Engine
 
@@ -189,4 +195,4 @@ The contract is the same portable OLC document in both — start on open source,
 
 ---
 
-**Ready to try it?** [Run the quickstart](https://colab.research.google.com/github/lakelogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb){: target="_blank" } or [install LakeLogic locally](installation.md).
+**Ready to try it?** [Run the quickstart](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb){: target="_blank" } or [install LakeLogic locally](installation.md).

@@ -63,9 +63,7 @@ Messages longer than `max_line_length` are automatically split at word boundarie
 
 ## Customizing Line Length
 
-### **Option 1: Edit main.py (Permanent)**
-
-Edit `lakelogic/cli/main.py` line 125:
+The length is set in Core itself, not by an option or an environment variable. To change it in your own copy, edit `max_line_length` in `lakelogic/cli/main.py`:
 
 ```python
 max_line_length = 80  # Narrow terminals (80 chars)
@@ -79,52 +77,6 @@ max_line_length = 160  # Wide terminals (160 chars)
 - `160` - Wide terminals, modern displays
 - `200` - Very wide terminals, minimal splitting
 - `999999` - Effectively no splitting (single-line logs)
-
----
-
-### **Option 2: Environment Variable (Dynamic)**
-
-Add support for environment variable configuration:
-
-```python
-# In lakelogic/cli/main.py
-import os
-
-max_line_length = int(os.getenv("LAKELOGIC_MAX_LINE_LENGTH", "120"))
-```
-
-**Usage:**
-```bash
-# Windows
-set LAKELOGIC_MAX_LINE_LENGTH=160
-lakelogic run --contract bronze_customers.yaml --source customers.csv
-
-# Linux/Mac
-export LAKELOGIC_MAX_LINE_LENGTH=160
-lakelogic run --contract bronze_customers.yaml --source customers.csv
-```
-
----
-
-### **Option 3: CLI Flag (Per-Run)**
-
-Add a `--max-log-length` flag:
-
-```python
-# In lakelogic/cli/main.py
-@app.command()
-def run(
-    # ... existing parameters ...
-    max_log_length: int = typer.Option(500, "--max-log-length", help="Maximum log message length (characters)."),
-):
-    # ... existing code ...
-    max_message_length = max_log_length
-```
-
-**Usage:**
-```bash
-lakelogic run --contract bronze_customers.yaml --source customers.csv --max-log-length 1000
-```
 
 ---
 

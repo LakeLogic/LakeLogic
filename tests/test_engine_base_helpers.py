@@ -185,7 +185,10 @@ def test_expand_row_rules_for_supported_structured_types():
             referential_integrity={"field": "customer_id", "reference": "dim_customers", "key": "id"}
         )
     )
-    assert ref_rule.sql == '"customer_id" IN (SELECT "id" FROM dim_customers)'
+    assert (
+        ref_rule.sql
+        == '("customer_id" IS NULL OR "customer_id" IN (SELECT "id" FROM dim_customers WHERE "id" IS NOT NULL))'
+    )
 
     lifecycle = adapter._expand_row_rule(
         RowRuleLifecycleWindow(
@@ -309,4 +312,7 @@ def test_referential_integrity_with_the_correct_keys_still_builds():
         )
     )
     assert rule is not None
-    assert rule.sql == '"customer_id" IN (SELECT "id" FROM dim_customers)'
+    assert (
+        rule.sql
+        == '("customer_id" IS NULL OR "customer_id" IN (SELECT "id" FROM dim_customers WHERE "id" IS NOT NULL))'
+    )

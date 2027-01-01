@@ -3,7 +3,7 @@
 !!! abstract "Open Lakehouse Contract - the standard"
     LakeLogic implements the **[Open Lakehouse Contract (OLC)](https://olc.lakelogic.io/)**, the open
     standard for lakehouse data contracts. The authoritative field-level spec for
-    **contract anatomy** is the OLC reference: **[contract anatomy reference →](https://olc.lakelogic.io/reference/anatomy/)**.
+    **contract anatomy** is the OLC reference: **[contract anatomy reference →](https://olc.lakelogic.io/reference/anatomy.html)**.
     This page shows how the LakeLogic runtime *applies* that spec (engine behavior,
     examples, and runtime-specific notes).
 
@@ -30,6 +30,9 @@ info:
   system: "{system}"
   status: "production"
 
+metadata:
+  run_log_table: "{domain_catalog}._run_logs"
+
 source:
   type: "landing"
   path: "{data_root}/landing/{system}/{entity}/"
@@ -39,10 +42,10 @@ source:
     format: "y_%Y/m_%m/d_%d"
     lookback_days: 3
 
-server:
-  cast_to_string: true                    # Ingest everything as strings (schema-on-read)
-  schema_evolution: "append"              # Allow new columns from source
-  allow_schema_drift: true
+# To read every Bronze column as text, set server.bronze.cast_to_string in _system.yaml.
+schema_policy:
+  evolution: "append"                     # Allow new columns from source
+  unknown_fields: "allow"
 
 materialization:
   strategy: "append"
@@ -66,6 +69,9 @@ info:
   status: "production"
   classification: "internal"
 
+metadata:
+  run_log_table: "{domain_catalog}._run_logs"
+
 source:
   type: "table"
   path: "{data_root}/{bronze_layer}_{system}_{entity}"
@@ -78,7 +84,6 @@ model:
     - name: "{entity_id}"
       type: "long"
       required: true
-      primary_key: true
       description: "Primary key"
     - name: "email"
       type: "string"
@@ -94,13 +99,15 @@ primary_key: ["{entity_id}"]
 transformations:
   - phase: "pre"
     deduplicate:
-      columns: ["{entity_id}"]
-      order_by: "_lakelogic_loaded_at"
+      "on": ["{entity_id}"]
+      sort_by: ["_lakelogic_loaded_at"]
+      order: "desc"
 
 quality:
   row_rules:
     - not_null: "{entity_id}"
-    - sql: "{entity_id} > 0"
+    - name: "{entity_id}_positive"
+      sql: "{entity_id} > 0"
   dataset_rules:
     - unique: "{entity_id}"
 
@@ -148,12 +155,13 @@ transformations:
       FROM source o
       LEFT JOIN customers c ON o.customer_id = c.customer_id
 
+primary_key: ["order_id"]
+
 model:
   fields:
     - name: "order_id"
       type: "long"
       required: true
-      primary_key: true
     - name: "customer_id"
       type: "long"
       required: true
@@ -357,6 +365,7 @@ For complex transformations that can't be expressed in SQL/YAML:
 ```yaml
 external_logic:
   type: "python"
+  engine: "polars"
   path: "./gold/build_customer_gold.py"
   entrypoint: "build_gold"
   args:
@@ -365,7 +374,7 @@ external_logic:
   handles_output: false   # LakeLogic materializes the returned DataFrame
 ```
 
-The function receives the validated DataFrame and must return a DataFrame:
+The function receives the rows as read, before the contract applies its types and rules, and must return a DataFrame:
 
 ```python
 def build_gold(df, *, contract, engine, **kwargs):

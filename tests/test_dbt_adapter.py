@@ -41,6 +41,7 @@ models:
         tests:
           - relationships:
               to: ref('parents')
+              field: id
 """,
     )
 
@@ -57,10 +58,12 @@ models:
     assert contract.model.fields[0].type == "integer"
     assert contract.model.fields[0].required is True
     assert contract.model.fields[2].pii is True
-    row_sql = [rule.sql for rule in contract.quality.row_rules]
+    row_sql = [getattr(rule, "sql", None) for rule in contract.quality.row_rules]
     dataset_sql = [rule.sql for rule in contract.quality.dataset_rules]
-    assert "status IN ('active', 'inactive', 1)" in row_sql
-    assert "parent_id IS NOT NULL" in row_sql
+    assert "(status IS NULL OR status IN ('active', 'inactive', 1))" in row_sql
+    links = [r.referential_integrity for r in contract.quality.row_rules if hasattr(r, "referential_integrity")]
+    assert [(r["field"], r["reference"], r["key"]) for r in links] == [("parent_id", "parents", "id")]
+    assert [(link.name, link.path) for link in contract.links] == [("parents", "table:parents")]
     assert "status <> 'deleted'" in row_sql
     assert "count(*) > 0" in dataset_sql
     assert "SELECT COUNT(*) - COUNT(DISTINCT id) FROM customers" in dataset_sql
@@ -208,13 +211,13 @@ def test_dbt_private_helpers():
         {"accepted_values": {"values": ["new", -1]}},
         "orders",
     )
-    assert accepted_rules[0].sql == "status IN ('new', -1)"
+    assert accepted_rules[0].sql == "(status IS NULL OR status IN ('new', -1))"
 
     model_rules, _, _ = dbt._parse_column_test("__model__", {"accepted_values": {"values": ["x"]}}, "orders")
     assert model_rules == []
 
     relationship_rules, _, _ = dbt._parse_column_test("customer_id", {"dbt_utils.relationships": {}}, "orders")
-    assert relationship_rules[0].sql == "customer_id IS NOT NULL"
+    assert relationship_rules == [], "without `to` and `field` there is nothing to check"
 
     dict_not_null, is_required, is_unique = dbt._parse_column_test("id", {"not_null": {}}, "orders")
     assert dict_not_null == []
