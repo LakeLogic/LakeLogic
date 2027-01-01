@@ -2500,7 +2500,7 @@ def _scd2_check_interval(from_value, to_value, context: str) -> None:
 
 
 def _scd2_differ(old, new) -> bool:
-    """Whether a tracked value changed. -3.41 and -3.4100000000000006 are one number, computed twice."""
+    """Whether a tracked value changed. 0.3 and 0.1 + 0.2 are one number, computed twice."""
     if str(old) == str(new):
         return False
     if isinstance(old, float) and isinstance(new, float):
