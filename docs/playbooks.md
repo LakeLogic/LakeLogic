@@ -2,21 +2,21 @@
 
 Patterns are reusable recipes for common data engineering problems. Each pattern includes:
 
-- A working contract YAML
-- Sample data you can run locally
-- A README explaining when and how to use it
+- A working contract
+- A script that makes its own sample data and runs it
+- When to use it, and when not to
 
 Note: Some patterns use SQL window functions (e.g., `ROW_NUMBER`) and are best run with the DuckDB or Spark engine.
 
 ## Available Patterns
 
-| Pattern | What it Solves | Location |
-| --- | --- | --- |
-| [Bronze Quality Gate](patterns/bronze_quality_gate.md) | Reject bad data at ingestion | `examples/03_patterns/bronze_quality_gate/` |
-| [Dedup & Survivorship](patterns/dedup_survivorship.md) | Handle duplicate records | `examples/03_patterns/dedup_survivorship/` |
-| [SCD2 Dimension](patterns/scd2_dimension.md) | Track historical changes | `examples/03_patterns/scd2_dimension/` |
-| [Late Arriving Reprocess](patterns/late_arriving_reprocess.md) | Safe partition backfill | `examples/03_patterns/late_arriving_reprocess/` |
-| [External Python Logic](patterns/external_python_logic.md) | Custom Python/notebook hooks | `examples/03_patterns/external_python_logic/` |
+| Pattern | What it Solves |
+| --- | --- |
+| [Bronze Quality Gate](patterns/bronze_quality_gate.md) | Reject bad data at ingestion |
+| [Dedup & Survivorship](patterns/dedup_survivorship.md) | Handle duplicate records |
+| [SCD2 Dimension](patterns/scd2_dimension.md) | Track historical changes |
+| [Late Arriving Reprocess](patterns/late_arriving_reprocess.md) | Safe partition backfill |
+| [External Python Logic](patterns/external_python_logic.md) | Custom Python/notebook hooks |
 
 ## When to Use Each Pattern
 
@@ -30,5 +30,5 @@ Note: Some patterns use SQL window functions (e.g., `ROW_NUMBER`) and are best r
 
 ## See Also
 
-- [Tutorials](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb) - Start with the basics first
+- [Tutorials](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb) - Start with the basics first
 - [Production Examples](https://github.com/lakelogic/LakeLogic/tree/main/examples) - Complete end-to-end pipeline

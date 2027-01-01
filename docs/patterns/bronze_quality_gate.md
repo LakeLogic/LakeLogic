@@ -8,19 +8,13 @@ Apply quality rules at the Bronze layer to reject obviously bad data early.
 - Filter out records with missing required fields
 - Apply dataset-level sanity checks (e.g., "at least 1 record")
 
-## Files
-
-```
-examples/03_patterns/bronze_quality_gate/
-├── contract.yaml
-├── README.md
-└── data/
-    └── raw_signups.csv
-```
-
 ## Contract
 
 ```yaml
+version: 1.0.0
+info:
+  title: Web Signups (Bronze)
+
 dataset: bronze_web_signups
 
 schema_policy:
@@ -69,12 +63,22 @@ quality:
 
 ## Run It
 
-```bash
-cd examples/03_patterns/bronze_quality_gate
-python -c "
+Save the contract above as `contract.yaml`, then run this script beside it. It makes its own sample data.
+
+```python title="run.py"
+import polars as pl
 from lakelogic import DataProcessor
-proc = DataProcessor(contract='contract.yaml')
-good, bad = proc.run('data/raw_signups.csv')
-print(f'Passed: {len(good)}, Rejected: {len(bad)}')
-"
+
+pl.DataFrame(
+    {
+        "signup_id": ["s1", "s2", "s3", "s4"],
+        "email": ["ana@example.com", "not-an-email", "cy@example.com", "dee@example.com"],
+        "event_date": ["2026-01-01", "2026-01-01", "2026-01-02", "2026-01-02"],
+        "source": ["web", "web", "ad", "ad"],
+        "age": [34, 28, -5, None],
+    }
+).write_csv("raw_signups.csv")
+
+good, bad = DataProcessor("contract.yaml").run_source("raw_signups.csv")
+print(f"Passed: {len(good)}, Rejected: {len(bad)}")
 ```

@@ -130,6 +130,8 @@ After processing, LakeLogic writes results to your target format. Choose the rig
 | **`merge`** | Updating existing records (SCD Type 1) | Editing a contact in your phone |
 | **`scd2`** | Keeping full history of changes | A filing cabinet with every version |
 | **`overwrite`** | Daily snapshots or small summaries | Replacing yesterday's newspaper |
+| **`replace_partitions`** | Reloading whole days or regions | Swapping one month's folder in a cabinet |
+| **`replace_keys`** | Documents sent again in full, such as an invoice with its lines | Replacing one customer's file |
 
 ```yaml
 materialization:
@@ -138,6 +140,31 @@ materialization:
   target_path: output/silver_customers
   format: parquet
 ```
+
+### Replacing only what a load brings
+
+`replace_partitions` replaces each partition the batch has rows for. Every other partition stays as it is:
+
+```yaml
+materialization:
+  strategy: replace_partitions
+  partition_by: [order_date]
+  format: delta
+```
+
+`replace_keys` removes every stored row whose key the batch brings, then adds the batch. An invoice sent
+again with fewer lines loses the old ones, which a merge on the line would keep:
+
+```yaml
+materialization:
+  strategy: replace_keys
+  replace_keys: [invoice_id]
+  format: delta
+```
+
+A batch with no rows changes nothing. Both are tested on Polars, DuckDB, Spark, Databricks and Microsoft
+Fabric. They have not yet run on a real Snowflake or BigQuery, so try them on a copy first there. The
+[OLC reference](https://olc.lakelogic.io/reference/materialization.html) has the full rules.
 
 ---
 
@@ -148,6 +175,7 @@ For advanced Gold layer processing, some teams prefer dedicated Python scripts o
 ```yaml
 external_logic:
   type: python
+  engine: polars
   path: ./gold/build_sales_gold.py
   entrypoint: build_gold
 ```
@@ -185,4 +213,4 @@ LakeLogic will call your function, then optionally validate and materialize the 
 
 - **[Architecture Overview](architecture_diagram.md)** — Visual guide to Bronze → Silver → Gold
 - **[Contract Organization](organization.md)** — Structuring contracts for enterprise scale
-- **[Tutorials & Examples](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb)** — Get hands-on in 5 minutes
+- **[Tutorials & Examples](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/00_quickstart.ipynb)** — Get hands-on in 5 minutes

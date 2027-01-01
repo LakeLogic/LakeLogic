@@ -8,17 +8,6 @@ Safely backfill partitions when late-arriving data comes in.
 - Need to reprocess a specific date partition
 - Backfill without affecting other partitions
 
-## Files
-
-```
-examples/03_patterns/late_arriving_reprocess/
-├── contract.yaml
-├── README.md
-└── data/
-    ├── events_run1.csv
-    └── events_run2.csv
-```
-
 ## The Pattern
 
 ```yaml
@@ -38,6 +27,10 @@ materialization:
 ## Contract
 
 ```yaml
+version: 1.0.0
+info:
+  title: POS Sales Events (Silver)
+
 dataset: silver_pos_sales_events
 primary_key: ["event_id"]
 
@@ -79,21 +72,23 @@ materialization:
 
 ## Run It
 
-```bash
-cd examples/03_patterns/late_arriving_reprocess
-python -c "
+Save the contract above as `contract.yaml`, then run this script beside it. It makes its own sample data. Writing this table as CSV also needs pandas: `pip install pandas`.
+
+```python title="run.py"
+import polars as pl
 from lakelogic import DataProcessor
-proc = DataProcessor(contract='contract.yaml')
 
-# Run 1: Load initial events
-proc.run('data/events_run1.csv')
-# Creates: event_date=2024-01-01/, event_date=2024-01-02/
 
-# Run 2: Late data arrives for 2024-01-01
-proc.run('data/events_run2.csv')
-# Overwrites: event_date=2024-01-01/
-# Untouched:  event_date=2024-01-02/
-"
+def load(name, rows):
+    pl.DataFrame(rows, schema=["event_id", "event_date", "amount", "customer_id"], orient="row").write_csv(name)
+    processor = DataProcessor("contract.yaml", engine="polars")
+    good, bad = processor.run_source(name)
+    processor.materialize(good, bad)
+
+
+load("events_run1.csv", [(1, "2026-01-01", 10.0, 1), (2, "2026-01-02", 20.0, 2)])
+# A late event arrives for 1 January, in a full copy of that day.
+load("events_run2.csv", [(1, "2026-01-01", 10.0, 1), (3, "2026-01-01", 30.0, 3)])
 ```
 
 ## Partition Safety

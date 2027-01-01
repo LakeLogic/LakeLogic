@@ -4,7 +4,7 @@ Profile a table before you write its rules. A profile is a summary of what is ac
 per column: type, how much is empty, how many distinct values, the range — plus **findings**: what a
 person should look at. Only counts and summaries leave the engine, never rows.
 
-[**Try it in Colab**](https://colab.research.google.com/github/LakeLogic/LakeLogic/blob/main/examples/colab/11_profile_and_test_a_table.ipynb):
+[**See the notebook**](https://github.com/LakeLogic/LakeLogic/blob/main/examples/colab/11_profile_and_test_a_table.ipynb):
 profile a claims table, agree its rules as a contract, and test every row — no warehouse needed.
 
 ## From the command line

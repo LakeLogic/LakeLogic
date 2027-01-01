@@ -160,15 +160,10 @@ source:
   # Business value: Explicit format when auto-detection isn't sufficient
   
   options:
-    header: "true"
-    inferSchema: "true"
-    recursiveFileLookup: "true"
-    multiLine: "true"
+    has_header: true
     delimiter: ","
-  # OPTIONAL: Reader options passed directly to the engine (Spark, Polars, etc.)
-  # Common CSV options: header, inferSchema, delimiter, quote, escape, encoding
-  # Common JSON options: multiLine, allowComments
-  # Common Parquet options: mergeSchema
+  # OPTIONAL: Typed reader options for this format, the same on every engine.
+  # An older contract with Spark names (header, inferSchema): run `lakelogic migrate-options`.
   # Business value: Fine-grained control over file parsing behavior
 
   cdc_op_field: "operation"
@@ -1206,7 +1201,7 @@ notifications:
 # OPTIONAL: How to write output data
 materialization:
   strategy: "merge"
-  # Options: append, merge, scd2, overwrite
+  # Options: append, merge, scd2, overwrite, replace_partitions, replace_keys
   # append: Add new rows (e.g. Bronze raw logs, Gold fact tables)
   #         (Add fact: block below to enable Kimball auto-governance and structural validations)
   # strategy: merge
@@ -1222,6 +1217,8 @@ materialization:
   #   # Default: false (fail loudly on duplicate PKs).
   # scd2: Slowly Changing Dimension Type 2 (history tracking - Configured via scd2: block below)
   # overwrite: Replace all data (e.g. daily snapshots)
+  # replace_partitions: Replace only the partitions the batch has rows for (needs partition_by)
+  # replace_keys: Replace every stored row for the keys the batch brings (needs replace_keys: [...])
   # Business value: Choose appropriate write pattern across all Medallion layers
   
   partition_by:
@@ -1598,6 +1595,9 @@ external_logic:
   type: "python"
   # Options: python, notebook
 
+  engine: "polars"
+  # REQUIRED: The engine the code is written for (polars, duckdb or spark)
+
   path: "./gold/build_customer_gold.py"
   # Path to Python file or Jupyter notebook
 
@@ -1608,7 +1608,7 @@ external_logic:
   # def build_gold(df, *, contract, engine, **kwargs):
   #     """
   #     Args:
-  #         df:       Validated good DataFrame (Polars/Spark)
+  #         df:       Rows as read, before types and rules are applied (Polars/Spark)
   #         contract: DataContract instance (read-only)
   #         engine:   Engine name ("polars", "spark")
   #         **kwargs: Values from args: below (e.g. apply_ml_scoring)
@@ -1839,6 +1839,9 @@ info:
   target_layer: "bronze"
 
 # ── The Reader: Defines WHAT and WHEN to read (State Tracking) ────
+metadata:
+  run_log_table: "{domain_catalog}._run_logs"
+
 source:
   type: "landing"
   path: "s3://landing/crm/*.csv"
@@ -1878,6 +1881,9 @@ info:
   title: "Silver Customers"
   table_name: "{silver_layer}_{system}_customers"
   target_layer: "silver"
+
+metadata:
+  run_log_table: "{domain_catalog}._run_logs"
 
 source:
   type: "table"
@@ -1959,6 +1965,9 @@ info:
   table_name: "{gold_layer}_{system}_customer_metrics"
   target_layer: "gold"
 
+metadata:
+  run_log_table: "{domain_catalog}._run_logs"
+
 source:
   type: "table"
   path: "{domain_catalog}.{silver_layer}_{system}_customers"
@@ -2015,6 +2024,9 @@ info:
   table_name: "{gold_layer}_{system}_fact_revenue"
   target_layer: "gold"
 
+metadata:
+  run_log_table: "{domain_catalog}._run_logs"
+
 source:
   type: "table"
   path: "{domain_catalog}.{silver_layer}_{system}_transactions"
@@ -2028,7 +2040,6 @@ model:
   fields:
     - name: "transaction_id"
       type: "string"
-      primary_key: true
     - name: "user_pseudo_id"
       type: "string"
       foreign_key:
@@ -2070,6 +2081,9 @@ info:
   table_name: "{gold_layer}_{system}_fact_order_timeline"
   target_layer: "gold"
 
+metadata:
+  run_log_table: "{domain_catalog}._run_logs"
+
 source:
   type: "table"
   path: "{domain_catalog}.{silver_layer}_{system}_orders"
@@ -2083,7 +2097,6 @@ model:
   fields:
     - name: "order_id"
       type: "string"
-      primary_key: true
     - name: "customer_id"
       type: "string"
       foreign_key:
@@ -2134,6 +2147,9 @@ info:
   table_name: "{gold_layer}_{system}_fact_account_balance"
   target_layer: "gold"
 
+metadata:
+  run_log_table: "{domain_catalog}._run_logs"
+
 source:
   type: "table"
   path: "{domain_catalog}.{silver_layer}_{system}_accounts"
@@ -2147,13 +2163,11 @@ model:
   fields:
     - name: "account_id"
       type: "string"
-      primary_key: true
       foreign_key:
         contract: "gold_sales_dim_accounts"
         column: "account_id"
     - name: "snapshot_date"
       type: "date"
-      primary_key: true
     - name: "ending_balance"
       type: "double"
     - name: "account_surrogate_key"
@@ -2187,6 +2201,9 @@ info:
   title: "Gold Student Attendance"
   table_name: "{gold_layer}_{system}_fact_attendance"
   target_layer: "gold"
+
+metadata:
+  run_log_table: "{domain_catalog}._run_logs"
 
 source:
   type: "table"
@@ -2241,6 +2258,9 @@ info:
   table_name: "{silver_layer}_{system}_dim_products"
   target_layer: "silver"
 
+metadata:
+  run_log_table: "{domain_catalog}._run_logs"
+
 source:
   type: "table"
   path: "{domain_catalog}.{bronze_layer}_{system}_products"
@@ -2254,7 +2274,6 @@ model:
   fields:
     - name: "product_id"
       type: "string"
-      primary_key: true
     - name: "product_name"
       type: "string"
     - name: "category"
@@ -2282,6 +2301,9 @@ info:
   table_name: "{silver_layer}_{system}_dim_customers"
   target_layer: "silver"
 
+metadata:
+  run_log_table: "{domain_catalog}._run_logs"
+
 source:
   type: "table"
   path: "{domain_catalog}.{bronze_layer}_{system}_customers"
@@ -2295,7 +2317,6 @@ model:
   fields:
     - name: "customer_key"
       type: "string"
-      primary_key: true
       generated: true
       description: "Surrogate key - SHA2 hash of customer_id + valid_from"
     - name: "customer_id"
@@ -2340,6 +2361,9 @@ info:
   target_layer: "bronze"
   domain: "marketing"
   system: "klaviyo"
+
+metadata:
+  run_log_table: "{domain_catalog}._run_logs"
 
 source:
   type: "landing"

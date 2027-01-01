@@ -8,16 +8,6 @@ Handle duplicate records by keeping the "winner" based on survivorship rules.
 - Need to pick the most recent record
 - Merge records from multiple sources
 
-## Files
-
-```
-examples/03_patterns/dedup_survivorship/
-├── contract.yaml
-├── README.md
-└── data/
-    └── customer_updates.csv
-```
-
 ## The Pattern
 
 ```sql
@@ -35,6 +25,10 @@ WHERE rn = 1
 ## Contract
 
 ```yaml
+version: 1.0.0
+info:
+  title: Customer Updates (Silver)
+
 dataset: silver_crm_customer_updates
 
 transformations:
@@ -77,12 +71,21 @@ quality:
 
 ## Run It
 
-```bash
-cd examples/03_patterns/dedup_survivorship
-python -c "
+Save the contract above as `contract.yaml`, then run this script beside it. It makes its own sample data.
+
+```python title="run.py"
+import polars as pl
 from lakelogic import DataProcessor
-proc = DataProcessor(contract='contract.yaml')
-good, bad = proc.run('data/customer_updates.csv')
-print(f'Unique customers: {len(good)}')
-"
+
+pl.DataFrame(
+    {
+        "customer_id": [1, 1, 2],
+        "email": ["old@example.com", "new@example.com", "ben@example.com"],
+        "status": ["active", "active", "inactive"],
+        "updated_at": ["2026-01-01", "2026-02-01", "2026-01-15"],
+    }
+).write_csv("customer_updates.csv")
+
+good, bad = DataProcessor("contract.yaml", engine="duckdb").run_source("customer_updates.csv")
+print(f"Unique customers: {len(good)}")
 ```

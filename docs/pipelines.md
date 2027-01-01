@@ -12,6 +12,7 @@ LakeLogic helps you define the network of table dependencies. Your orchestrator 
 Each contract declares its `upstream` dependencies, creating a clear lineage graph:
 
 ```yaml
+version: 1.0.0
 info:
   title: Silver Customers (CRM)
   target_layer: silver

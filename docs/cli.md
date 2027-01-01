@@ -69,6 +69,7 @@ the most-used ones are described in detail below.
 | | `scaffold` | Scaffold a runnable medallion project (registry + contracts + entrypoint). |
 | | `import-dbt` | Import dbt `schema.yml` / `sources.yml` as LakeLogic contract YAML. |
 | | `export-odcs` | Export a contract as an Open Data Contract Standard (ODCS v3.x) document. |
+| | `check-relationships` | Check the data against the relationships agreed in `_domain.yaml`. |
 | | `catalogue` | Write a data catalogue from your contracts: website, Markdown and JSON. |
 | Governance | `lint` | Review data contracts for governance gaps ([rules](contracts/lint_rules.md)). |
 | | `registry` | Validate and inspect the mesh registry (`_domain.yaml` / `_system.yaml`). |
@@ -297,6 +298,45 @@ lakelogic import-dbt \
   --dry-run
 ```
 
+**How dbt tests come across:**
+
+| dbt test | In the contract |
+|:---------|:----------------|
+| `not_null` | `required: true` on the field |
+| `unique` | A dataset rule, and the column joins `primary_key` |
+| `accepted_values` | A row rule. An empty value passes, as in dbt. |
+| `relationships` | A `referential_integrity` rule and a `links` entry. An empty value passes, as in dbt. |
+| `expression_is_true` | A row rule with the same SQL |
+
+Both `tests:` and `data_tests:` are read. dbt files do not say where a linked table is stored, so check
+each `links` path before you run the contract. A test that cannot be imported is named in a warning:
+one with a `where`, or one with no matching rule.
+
+#### `lakelogic check-relationships`
+
+Checks the data against the relationships people agreed in `_domain.yaml`: every order line belongs to a real order,
+every order has at least one line, no order has two invoices. Only the checks listed on a relationship run.
+
+```bash
+lakelogic check-relationships contracts/ --database lake.duckdb --schema silver
+lakelogic check-relationships contracts/ -t silver_orders=out/orders -t silver_order_lines=out/lines
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `--table`, `-t` | | Where a dataset is, as `name=path` (Parquet, CSV, JSON or Delta). Repeat for several |
+| `--database` | | A DuckDB file holding the datasets |
+| `--schema` | | Schema of the datasets in `--database` |
+| `--output` | `table` | `table` or `json` |
+
+- Run it after both datasets have loaded. It only reports: no row is removed or quarantined.
+- Exits 1 when a check failed or could not run. A side with no rows is "could not run", never a pass or a fail.
+- A line with no order number is not reported: "must not be empty" is a separate rule.
+- When a key has several columns, `join` lists them all: `column: [policy_id, version_no]`. A key with an empty
+  part is not reported.
+- On Databricks, Fabric or Snowflake, call `lakelogic.core.relationship_checks.check_domain` in a notebook. Pass the
+  last results back as `last` and a check waits until both datasets have loaded again.
+
 #### `lakelogic catalogue`
 
 A data catalogue built from your contracts: what every metric, business term, data product, dataset
@@ -401,7 +441,27 @@ LakeLogic.
 
 > Validating an individual **contract** (not the registry)? Use `lakelogic validate
 > --contract path.yaml` for structural + gate checks, or the portable `olc validate` from
-> the [Open Lakehouse Contract CLI](https://olc.lakelogic.io/reference/cli/).
+> the [Open Lakehouse Contract CLI](https://olc.lakelogic.io/reference/cli.html).
+>
+> `lakelogic validate` also warns when a contract uses a business concept that no
+> `_domain.yaml` defines, such as a metric's `of`. The contract still passes and still runs.
+
+To stop a pull request that would break the people who read a table, compare its contract with
+the version on your main branch:
+
+```bash
+lakelogic validate --contract path.yaml \
+  --gates breaking_change,pii_classification,lineage_break --against origin/main
+```
+
+| Gate | Fails when |
+| :--- | :--- |
+| `breaking_change` | A field was removed, changed type, or is no longer required. Skipped without `--against` |
+| `pii_classification` | A personal data field has no masking or no classification |
+| `lineage_break` | A named contract file does not exist, or tables depend on each other in a loop. An upstream table no contract in the project defines is a warning; `--strict` makes it fail |
+
+The command also fails when it cannot find the version to compare with. On GitHub, check out
+with `fetch-depth: 0` so that `origin/main` is there.
 
 ---
 

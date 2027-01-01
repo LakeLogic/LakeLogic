@@ -295,6 +295,12 @@ A failing **row** rule quarantines the row. A failing **dataset** rule does what
 - A run refuses a setting it would otherwise ignore (a rule key, masking value, type or duration it
   does not know). A key OLC does not define is one warning, kept in the run log as `contract_warnings`.
   `LAKELOGIC_ON_CONTRACT_MISTAKE=warn` only warns about both; `=strict` stops on both.
+- A business concept that no `_domain.yaml` defines (a metric's `of`, for example) is a warning, never a stop.
+  `lakelogic validate --contract <file>` shows it. Use the name of a defined concept, or add it under `concepts:`.
+- A relationship in `_domain.yaml` can state `at_least_one`, `join` and `checks` (`to_exists`, `from_has_one`, `only_one`).
+  `lakelogic check-relationships contracts/ -t <dataset>=<path>` checks the data against them after both have loaded. It
+  only reports. Suggest `checks` for a person to approve; never add them as agreed. When a key has several columns,
+  `join` lists them all on both sides (`column: [policy_id, version_no]`); part of a key gives false failures.
 - Masking needs `pii`, `phi` or `sensitive` on the field; `encrypt` needs `LAKELOGIC_PII_KEY`.
 - `service_levels.row_count: {min_rows: 100, max_rows: 5000}` is measured on every run.
 - `lookup` and `join` see the rows after `select` has run: leave the looked-up column out of `select`.

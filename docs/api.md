@@ -61,7 +61,7 @@ Use a YAML file or a dict. Key sections:
 - `source`: ingestion metadata for pipelines (`type`, `path`, `load_mode`, `pattern`, `watermark_field`, `cdc_op_field`, `cdc_delete_values`)
 - `quarantine`: quarantine settings + notifications (supports file paths or `table:` targets)
 - `lineage`: lineage injection settings (`enabled`, source path, timestamp, run id)
-- `materialization`: append/merge/scd2/overwrite + partitioning (CSV/Parquet locally, Delta/Iceberg on Spark)
+- `materialization`: append/merge/scd2/overwrite/replace_partitions/replace_keys + partitioning (CSV/Parquet locally, Delta/Iceberg on Spark)
 - `external_logic`: optional python/notebook hook for advanced processing (gold patterns)
 - `metadata.run_log_path` or `metadata.run_log_dir`: write run logs to JSON
 - `metadata.run_log_table`: append run logs to a table (Spark, DuckDB, or SQLite backend)

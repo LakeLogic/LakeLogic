@@ -51,11 +51,9 @@ server:
 LakeLogic detects unknown or missing fields during ingestion and can trigger alerts:
 
 ```yaml
-server:
-  mode: ingest
-  schema_policy:
-    evolution: append
-    unknown_fields: quarantine  # Alert when drift is detected
+schema_policy:
+  evolution: append
+  unknown_fields: quarantine  # Alert when drift is detected
 
 quarantine:
   notifications:
@@ -118,12 +116,12 @@ No quality rules here — we want an exact copy of the source. But we still defi
 
 > **Think of this as "photograph the evidence before you touch it."**
 
-Many high-scale teams read every column as a `string` in Bronze:
+Many high-scale teams read every column as a `string` in Bronze. Set it once for the whole system, in `_system.yaml`:
 
 ```yaml
 server:
-  mode: ingest
-  cast_to_string: true
+  bronze:
+    cast_to_string: true
 ```
 
 **Why this works:**
