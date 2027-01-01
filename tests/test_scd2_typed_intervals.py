@@ -64,3 +64,23 @@ def test_two_loads_give_typed_ordered_history_without_false_warnings(tmp_path):
     assert ann["address"].to_list() == ["1 High St", "9 New Ave"]  # version 1 is the oldest
     assert ann["is_current"].to_list() == [False, True]
     assert not [w for w in warnings if "not in the contract" in w], warnings
+
+
+def test_open_versions_with_an_empty_end_date_load_the_first_time(tmp_path):
+    """`end_date_default: null` failed on the very first load: a column of empty dates refused text."""
+    from deltalake import DeltaTable
+    from lakelogic import DataProcessor
+
+    contract = _contract(str(tmp_path / "dim"))
+    contract["materialization"]["scd2"].update({"end_date_default": None, "start_date_default": None})
+    for name, address in (("a.csv", "Old Road"), ("b.csv", "New Road")):
+        day = "2026-01-01" if name == "a.csv" else "2026-02-01"
+        (tmp_path / name).write_text(
+            f"customer_id,name,address,updated_at\n1,Ann,{address},{day}T00:00:00\n", encoding="utf-8"
+        )
+        proc = DataProcessor(contract, engine="polars")
+        result = proc.run_source(str(tmp_path / name))
+        proc.materialize(result.good, result.bad)
+    rows = pl.from_arrow(DeltaTable(str(tmp_path / "dim")).to_pyarrow_table()).sort("effective_from")
+    assert rows["is_current"].to_list() == [False, True]
+    assert [v is None for v in rows["effective_to"].to_list()] == [False, True]

@@ -475,6 +475,7 @@ def test_materialize_spark_dataframe_merge_scd2_and_table_writes(monkeypatch, tm
                 set=lambda key, value: config_calls.append((key, value)),
                 unset=lambda key: config_calls.append(("unset", key)),
             )
+            self.catalog = types.SimpleNamespace(tableExists=lambda name: False)
             self.table_calls = []
 
         def table(self, name):
