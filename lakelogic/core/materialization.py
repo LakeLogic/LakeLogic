@@ -1664,6 +1664,21 @@ def _delete_time_now(*columns) -> Any:
     return now.isoformat()
 
 
+def _update_by_key(table: Any, rows: Any) -> None:
+    """``table.update(rows)``, matching keys by value when the two hold them as different number types.
+
+    A stored key reads back as a plain integer and an arriving one can be nullable (``int64`` and
+    ``Int64``). From pandas 3, ``update`` refuses that pair as "duplicate labels". The arriving rows
+    take the table's own labels, so no key is converted and a long number keeps every digit.
+    """
+    if rows.index.nlevels == 1 and rows.index.dtype != table.index.dtype:
+        labels = table.index.unique()
+        found = labels.get_indexer(rows.index)
+        rows = rows[found >= 0]
+        rows.index = labels[found[found >= 0]]
+    table.update(rows)
+
+
 def _merge_frames(
     existing,
     incoming,
@@ -1759,7 +1774,7 @@ def _merge_frames(
     incoming = incoming.set_index(primary_key)
 
     # 2. Apply Updates/Inserts
-    existing.update(incoming)
+    _update_by_key(existing, incoming)
     # ``update`` skips blanks, so a value cleared in the source stayed in the table for ever. A Delta
     # merge clears it, and so does this. A column that did not arrive at all is left as it is.
     for col in arrived:
@@ -1806,7 +1821,7 @@ def _merge_frames(
         deletes = deletes.set_index(primary_key)
 
         # Update existing records with the delete flag and metadata
-        existing.update(deletes)
+        _update_by_key(existing, deletes)
 
         # If deleted record didn't exist, we might still want to insert it as a "tombstone"
         new_deletes = deletes.loc[~deletes.index.isin(existing.index)]

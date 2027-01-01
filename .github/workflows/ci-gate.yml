@@ -63,9 +63,10 @@ jobs:
           # Without google-cloud-bigquery those two tests fail on the import inside it.
           # The optional extras the suite exercises: sql/postgresql (batched reads, db writer),
           # synthetic (Faker-backed generator rules), documents (PDF/Office/OCR extraction),
-          # ai (Azure OpenAI client) and fsspec (cloud "holds data" checks). Without them those
+          # ai (Azure OpenAI client), matching (RapidFuzz, for record matching) and fsspec
+          # (cloud "holds data" checks). Without them those
           # tests failed on import, which hid real failures among the noise.
-          uv pip install --system -e ".[dev,cli,engines,bigquery,sql,postgresql,synthetic,documents,ai]" fsspec
+          uv pip install --system -e ".[dev,cli,engines,bigquery,sql,postgresql,synthetic,documents,ai,matching]" fsspec
           uv pip install --system pytest pytest-cov
 
       - name: Run Tests
