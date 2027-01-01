@@ -6,6 +6,36 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [2.22.0] — 2027-01-01
+
+### Added
+
+- **materialization**: Replace whole partitions or keys, on every engine
+- **relationships**: Check the links between two datasets
+- **validate**: Compare a contract with the version on another branch
+
+### Documentation
+
+- **examples**: Notebooks 03 and 05 run on the current release
+- **materialization**: List the two replace strategies
+- **merge**: Write two notes as comments
+- **merge**: Reword a comment the review read as a card number
+- Every example runs, and links open on GitHub
+- Name only the engines Core runs, and remove unmeasured speed figures
+- Update changelog for v2.21.0
+
+### Fixed
+
+- **merge**: Update a Parquet or CSV table whose key type differs from the arriving rows
+- **pipeline**: Retries, resume and time limits keep their promises
+- **quality**: Rules give the same answer on every engine
+- **review**: A long decimal is not a card number
+- **spark**: Wide tables finish, and documents in a Databricks volume are found
+- List Volume documents through Spark when driver glob finds nothing
+
+### Testing
+
+- **review**: Build the sample card number
 ## [2.21.0] — 2026-12-28
 
 ### Added
@@ -1697,6 +1727,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ---
 
 <!-- Link definitions -->
+[2.22.0]: https://github.com/lakelogic/LakeLogic/compare/v2.21.0...v2.22.0
 [2.21.0]: https://github.com/lakelogic/LakeLogic/compare/v2.20.0...v2.21.0
 [2.20.0]: https://github.com/lakelogic/LakeLogic/compare/v2.19.0...v2.20.0
 [2.19.0]: https://github.com/lakelogic/LakeLogic/compare/v2.18.0...v2.19.0
