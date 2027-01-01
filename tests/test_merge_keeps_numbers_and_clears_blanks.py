@@ -85,3 +85,25 @@ def test_a_stored_surrogate_key_never_changes(tmp_path, strategy, fmt, made_by):
         _write(pl.DataFrame({"k": [1], "v": ["a"], "ts": [day]}), target, strategy, fmt, **extra)
         keys.append(read(str(target)).filter(pl.col("k") == 1)["sk"].to_list())
     assert len(keys[0]) == 1 and keys[0] == keys[1] == keys[2]
+
+
+@pytest.mark.parametrize("stored", ["int64", "int32", "Int64", "Int32"])
+@pytest.mark.parametrize("arriving", ["int64", "int32", "Int64", "Int32"])
+@pytest.mark.parametrize("deleting", [False, True])
+def test_a_key_matches_whichever_whole_number_type_each_side_holds(stored, arriving, deleting):
+    """pandas 3 refused to update a table whose key was ``int64`` from rows whose key was ``Int64``."""
+    import pandas as pd
+
+    from lakelogic.core.materialization import _merge_frames
+
+    # Past 2**53 a key survives only if it is never turned into a decimal number on the way.
+    low = 2**53 if "64" in stored and "64" in arriving else 1
+    table = pd.DataFrame({"k": pd.Series([low, low + 1], dtype=stored), "v": ["a", "b"], "gone": [False, False]})
+    rows = pd.DataFrame({"k": pd.Series([low + 1, low + 2], dtype=arriving), "v": ["B", "c"], "op": ["U", "U"]})
+    if deleting:
+        rows["op"] = ["D", "U"]
+    merged = _merge_frames(
+        table, rows, ["k"], soft_delete_col="gone", soft_delete_val=True, cdc_op_field="op", cdc_delete_values=["D"]
+    )
+    got = {int(k): (v, bool(g)) for k, v, g in zip(merged["k"], merged["v"], merged["gone"])}
+    assert got == {low: ("a", False), low + 1: ("B", deleting), low + 2: ("c", False)}
